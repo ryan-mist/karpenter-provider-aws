@@ -60,6 +60,9 @@ spec:
   # May be omitted when using an `alias` amiSelectorTerm, otherwise required.
   amiFamily: AL2
 
+  # Optional, how nodes drifted only by their AMI are updated, ReplaceInstance when unset
+  amiDriftPolicy: ReplaceInstance
+
   # Required, discovers subnets to attach to instances
   # Each term in the array of subnetSelectorTerms is ORed together
   # Within a single term, all conditions are ANDed
@@ -1035,6 +1038,81 @@ Specify using custom ssm parameter name or ARN:
 When using a custom SSM parameter, you'll need to expand the `ssm:GetParameter` permissions on the Karpenter IAM role to include your custom parameter, as the default policy only allows access to the AWS public parameters.
 {{% /alert %}}
 
+## spec.amiDriftPolicy
+
+`amiDriftPolicy` controls how Karpenter updates nodes that are [drifted]({{<ref "./disruption/#drift" >}}) only because the EC2NodeClass resolves a new AMI.
+
+- `ReplaceInstance` (used when the field is unset): Karpenter replaces the node, as it does for every other drift.
+- `ReplaceRootVolume`: Karpenter drains the node and replaces the root volume of the running instance with one restored from the new AMI, through a reboot. The instance, its instance-store volumes, its other EBS volumes and its capacity reservation are kept.
+
+```yaml
+spec:
+  amiDriftPolicy: ReplaceRootVolume
+```
+
+Changing `amiDriftPolicy` doesn't drift nodes on its own.
+
+{{% alert title="Note" color="warning" %}}
+Replacing the root volume keeps the instance at the cost of a longer pod outage.
+When Karpenter replaces a node, it launches the replacement first, so evicted pods can start right away.
+When it replaces the root volume, pods are drained or the node's `terminationGracePeriod` elapses, the instance reboots, and pods can only schedule on the node again once it is `Ready`.
+{{% /alert %}}
+
+{{% alert title="Warning" color="warning" %}}
+Replacing the root volume resets the instance's NitroTPM state and generates new keys, so anything sealed to the TPM is lost.
+For example, a Bottlerocket node that encrypts its data volume with TPM-backed storage encryption can't unlock that volume after the swap.
+Bottlerocket AMIs otherwise work well with this policy: only the root volume is replaced, and the data volume keeps container images and state across the swap.
+{{% /alert %}}
+
+### When the root volume is replaced
+
+Karpenter replaces the root volume only when AMI drift is the node's only drift and every check below passes. The target is the AMI a new node of the same instance type would launch with, so it has the same architecture and variant (standard, NVIDIA or Neuron) as the node.
+
+The AMI checks are reported per AMI in [`status.amis`]({{< ref "#statusamis" >}}) and run again every time Karpenter refreshes the EC2NodeClass AMIs:
+
+- The AMI family isn't `Custom` or a Windows family (`UnsupportedAMIFamily`). Karpenter can't tell which Kubernetes version a `Custom` AMI runs; custom AMIs built from AL2023 or Bottlerocket can set that `amiFamily` instead.
+- The AMI has no AWS Marketplace product codes (`ProductCodes`).
+- The account can create a volume from the AMI's root snapshot (`SnapshotNotReadable`). AMIs shared from another account need their snapshots shared too: launch permission on the AMI is not enough.
+- The controller's role may make the calls the replacement needs (`PermissionDenied`). See [Permissions](#permissions).
+
+The node checks compare the AMI with the running instance. When one fails, Karpenter replaces the node and records an `InPlaceUpgradeFallback` event on the NodeClaim naming the check:
+
+- The instance is running (`InstanceNotRunning`) and isn't bare metal (`BareMetal`).
+- The instance has no AWS Marketplace product codes (`InstanceProductCodes`).
+- The node's kubelet runs the same Kubernetes minor version as the AMI (`KubernetesVersion`, or `KubernetesVersionUnknown` when either can't be determined, for example for AMIs whose name doesn't carry the version).
+- The AMI supports NitroTPM when the instance has it enabled (`InstanceNitroTPM`).
+- The AMI supports ENA when the instance has it enabled (`ENA`), and enhanced networking with the Intel 82599 VF interface when the instance has it enabled (`SriovNet`).
+- The AMI's boot mode matches the instance's current boot mode when the AMI sets it to `uefi` or `legacy-bios` (`BootMode`).
+- The last replacement toward the same AMI didn't fail (`PreviousAttemptFailed`).
+
+While an AMI's checks haven't run yet or couldn't complete, for example because EC2 throttled a call, drifted nodes wait.
+If the checks are still incomplete after 15 minutes, Karpenter replaces the nodes and records an `InPlaceUpgradeIncomplete` event on the EC2NodeClass naming the check.
+Nodes in an availability zone with an active zonal shift also wait.
+
+### What happens during the replacement
+
+Karpenter drains the node, then checks again before starting the replacement, since the EC2NodeClass or the instance may have changed during the drain:
+
+- When the node is no longer drifted, for example because the EC2NodeClass was reverted, Karpenter reboots it without replacing the root volume.
+- When the node is still drifted but its root volume can't be replaced, because a check now fails, the policy was switched to `ReplaceInstance`, or EC2 rejects the replacement, the reboot fails and Karpenter replaces the drained node. The NodeClaim gets an `InPlaceUpgradeRebootFailed` event naming the cause.
+
+Once the replacement starts, the node counts against the `Drifted` [disruption budget]({{<ref "./disruption#nodepool-disruption-budgets" >}}) until it is initialized again, and Karpenter doesn't consider it for drift until the replacement's outcome is known.
+When the replacement succeeds, Karpenter updates the NodeClaim's `status.imageID` to the new AMI and deletes the replaced root volume.
+When it fails and the instance boots its original root volume, Karpenter replaces the node through drift.
+When it fails and leaves the instance without a root volume, Karpenter replaces the node right away and records a `RootVolumeReplacementDetached` event.
+
+Nodes that use [`instanceStorePolicy: RAID0`]({{< ref "#specinstancestorepolicy" >}}) on older AL2023 AMIs may not rejoin the cluster after the swap. See [Node doesn't become Ready after its root volume is replaced]({{<ref "../troubleshooting#node-doesnt-become-ready-after-its-root-volume-is-replaced" >}}).
+
+### Permissions
+
+Replacing root volumes requires additional IAM permissions, see [`AllowScopedReplaceRootVolume`]({{<ref "../reference/cloudformation#allowscopedreplacerootvolume" >}}) and the statements after it.
+Karpenter tags each replace root volume task like the instances it launches, so IAM policies can scope the task by the same tags.
+
+Before it drains any node, Karpenter checks the permissions with `DryRun` calls to `CreateReplaceRootVolumeTask`, against a running node of each AMI's architecture, and to `DescribeReplaceRootVolumeTasks` and `DescribeSnapshots`.
+The result is reported in the [`RootVolumeReplacementAuthorized`]({{< ref "#statusconditions" >}}) condition, and a denied call marks the AMIs it affects `PermissionDenied`, so drifted nodes are replaced instead.
+If EC2 denies a real replacement anyway, that node is replaced, and other nodes drifting to the same AMI are replaced instead of drained until the next check.
+With `--disable-dry-run`, the checks are skipped and the condition is `True`.
+
 ## spec.capacityReservationSelectorTerms
 
 <i class="fa-solid fa-circle-info"></i> <b>Feature State: </b> [Beta]({{<ref "../reference/settings#feature-gates" >}})
@@ -1921,6 +1999,26 @@ status:
 
 [`status.amis`]({{< ref "#statusamis" >}}) contains the resolved `id`, `name`, `requirements`, and the `deprecated` status of either the default AMIs for the [`spec.amiFamily`]({{< ref "#specamifamily" >}}) or the AMIs selected by the [`spec.amiSelectorTerms`]({{< ref "#specamiselectorterms" >}}) if this field is specified. The `deprecated` status will be shown for resolved AMIs that are deprecated.
 
+When [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume`, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which.
+
+```yaml
+status:
+  amis:
+  - id: ami-0abc
+    name: custom-ami-amd64
+    requirements: [...]
+    inPlaceUpgrade:
+      supported: true
+      lastTransitionTime: "2026-12-01T10:00:00Z"
+  - id: ami-0def
+    name: custom-ami-arm64
+    requirements: [...]
+    inPlaceUpgrade:
+      supported: false
+      reason: SnapshotNotReadable
+      lastTransitionTime: "2026-12-01T10:00:00Z"
+```
+
 #### Examples
 
 AMIs resolved with an AL2 alias:
@@ -2063,6 +2161,7 @@ NodeClasses have the following status conditions:
 | ValidationSucceeded  | EC2NodeClass validation succeeded.                                                                                                                                                                                                |
 | PlacementGroupReady  | Referenced placement groups are discovered.                                                                                                                                                                                       |
 | CapacityReservationsReady | Referenced capacity reservations are discovered. Only present when the capacity reservation feature is enabled.                                                                                                                   |
+| RootVolumeReplacementAuthorized | The controller may make the calls an in-place root volume replacement needs. Only present when [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume`, and not part of `Ready`.                         |
 | Ready                | Top level condition that indicates if the nodeClass is ready. If any of the underlying conditions is `False` then this condition is set to `False` and `Message` on the condition indicates the dependency that was not resolved. |
 
 The following `ValidationSucceeded=False` reasons are specific to [`spec.kubelet`]({{< ref "#speckubelet" >}}):
@@ -2074,5 +2173,18 @@ The following `ValidationSucceeded=False` reasons are specific to [`spec.kubelet
 | KubeletExpressionInvalid            | A kubelet expression fails to compile or type-check.                                                                                                              |
 | UnsupportedKubeletConfiguration     | `spec.kubelet` sets a field the NodeClass's AMI family doesn't apply. See [AMI Family Support]({{< ref "#ami-family-support" >}}).                               |
 | KubeletExpressionEvaluationFailed   | A kubelet expression fails to evaluate, or produces an unusable value, for at least one known instance type.                                                     |
+
+The `RootVolumeReplacementAuthorized` condition has the following reasons:
+
+| Status    | Reason                                         | Description                                                                                          |
+|-----------|------------------------------------------------|------------------------------------------------------------------------------------------------------|
+| `True`    |                                                | Every permission check that ran passed.                                                              |
+| `True`    | `DryRunDisabled`                               | The checks are skipped because of `--disable-dry-run`.                                               |
+| `False`   | `CreateReplaceRootVolumeTaskAuthCheckFailed`   | `CreateReplaceRootVolumeTask`, or tagging the task, was denied. The message names the action and AMI. |
+| `False`   | `DescribeReplaceRootVolumeTasksAuthCheckFailed` | `DescribeReplaceRootVolumeTasks` was denied.                                                        |
+| `False`   | `DescribeSnapshotsAuthCheckFailed`             | `DescribeSnapshots` was denied.                                                                      |
+| `Unknown` | `NoRunningInstance`                            | There is no running node to check the permissions against yet.                                      |
+| `Unknown` | `AuthCheckIncomplete`                          | A check failed for another reason, such as throttling, and is retried.                               |
+| `Unknown` | `NoAMIToCheck`                                 | No AMI passed the other in-place checks, so there was nothing to check.                              |
 
 If a NodeClass is not ready, NodePools that reference it through their `nodeClassRef` will not be considered for scheduling.
