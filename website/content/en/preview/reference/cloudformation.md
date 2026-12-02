@@ -291,13 +291,15 @@ The AllowScopedDeletion Sid allows [TerminateInstances](https://docs.aws.amazon.
 }
 ```
 
-#### AllowScopedRootVolumeReplacement
+#### AllowScopedReplaceRootVolume
 
-The AllowScopedRootVolumeReplacement Sid allows [CreateReplaceRootVolumeTask](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateReplaceRootVolumeTask.html) on instances that carry the same `kubernetes.io/cluster/${ClusterName}` and `karpenter.sh/nodepool` tags as AllowScopedDeletion, so Karpenter can only replace the root volume of instances it manages. Karpenter uses it to resolve AMI drift in place by replacing a node's root volume from the new AMI. Before draining a node for this, Karpenter makes the same call with `DryRun` set against one of the EC2NodeClass's running instances. If that dry run is denied, the AMI is reported in `status.amis[].inPlaceUpgrade` with reason `PermissionDenied` and a message naming the denied action, and drifted nodes are replaced instead.
+The AllowScopedReplaceRootVolume Sid allows [CreateReplaceRootVolumeTask](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateReplaceRootVolumeTask.html) on instances that carry the same `kubernetes.io/cluster/${ClusterName}` and `karpenter.sh/nodepool` tags as AllowScopedDeletion, so Karpenter can only replace the root volume of instances it manages. Karpenter uses it to resolve AMI drift in place when an EC2NodeClass sets [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "../concepts/nodeclasses#specamidriftpolicy" >}}).
+
+Before draining a node for this, Karpenter makes the same call with `DryRun` set against a running instance of the EC2NodeClass, along with `DryRun` calls to DescribeReplaceRootVolumeTasks and DescribeSnapshots. If one of them is denied, the AMIs are reported in `status.amis[].inPlaceUpgrade` with reason `PermissionDenied` and a message naming the denied action, the EC2NodeClass `RootVolumeReplacementAuthorized` condition is `False`, and drifted nodes are replaced instead. A real call that EC2 denies fails that node's reboot, so it is replaced, and other nodes drifting to the same AMI are replaced instead of drained.
 
 ```json
 {
-  "Sid": "AllowScopedRootVolumeReplacement",
+  "Sid": "AllowScopedReplaceRootVolume",
   "Effect": "Allow",
   "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:*:instance/*",
   "Action": "ec2:CreateReplaceRootVolumeTask",
@@ -312,38 +314,63 @@ The AllowScopedRootVolumeReplacement Sid allows [CreateReplaceRootVolumeTask](ht
 }
 ```
 
-#### AllowRootVolumeReplacementResources
+#### AllowReplaceRootVolumeResources
 
-The AllowRootVolumeReplacementResources Sid allows CreateReplaceRootVolumeTask on the other resources the request names: the AMI and its snapshot that the replacement volume is restored from, the volumes involved, and the task itself. The instance statement above is what scopes the action to Karpenter's instances.
+The AllowReplaceRootVolumeResources Sid allows CreateReplaceRootVolumeTask on the other resources the request names: the AMI and its snapshot that the replacement volume is restored from, and the volumes involved. The volumes don't exist before the call, so they can't carry a tag condition. The image resource allows any AMI, like AllowScopedEC2InstanceAccessActions does for `RunInstances`; you can narrow it with an `ec2:Owner` condition.
 
 ```json
 {
-  "Sid": "AllowRootVolumeReplacementResources",
+  "Sid": "AllowReplaceRootVolumeResources",
   "Effect": "Allow",
   "Resource": [
     "arn:${AWS::Partition}:ec2:${AWS::Region}::image/*",
     "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*",
-    "arn:${AWS::Partition}:ec2:${AWS::Region}:*:volume/*",
-    "arn:${AWS::Partition}:ec2:${AWS::Region}:*:replace-root-volume-task/*"
+    "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
   ],
   "Action": "ec2:CreateReplaceRootVolumeTask"
 }
 ```
 
-#### AllowScopedRootVolumeReplacementTagging
+#### AllowScopedReplaceRootVolumeTaskWithTags
 
-The AllowScopedRootVolumeReplacementTagging Sid allows [CreateTags](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateTags.html) on replace root volume tasks only as part of CreateReplaceRootVolumeTask, and only when the request tags the task with `kubernetes.io/cluster/${ClusterName}`. Karpenter tags each task it creates so it can recognize its own tasks.
+The AllowScopedReplaceRootVolumeTaskWithTags Sid allows CreateReplaceRootVolumeTask to create the replace root volume task only when the request tags it like the instances Karpenter launches. Karpenter tags each task with `kubernetes.io/cluster/${ClusterName}`, `eks:eks-cluster-name`, `karpenter.sh/nodepool`, `karpenter.k8s.aws/ec2nodeclass` and the EC2NodeClass `spec.tags`, plus a `karpenter.k8s.aws/replace-root-volume-token` tag it uses to recognize its own tasks.
 
 ```json
 {
-  "Sid": "AllowScopedRootVolumeReplacementTagging",
+  "Sid": "AllowScopedReplaceRootVolumeTaskWithTags",
   "Effect": "Allow",
-  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:*:replace-root-volume-task/*",
+  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+  "Action": "ec2:CreateReplaceRootVolumeTask",
+  "Condition": {
+    "StringEquals": {
+      "aws:RequestTag/kubernetes.io/cluster/${ClusterName}": "owned",
+      "aws:RequestTag/eks:eks-cluster-name": "${ClusterName}"
+    },
+    "StringLike": {
+      "aws:RequestTag/karpenter.sh/nodepool": "*"
+    }
+  }
+}
+```
+
+#### AllowScopedReplaceRootVolumeTaskTagging
+
+The AllowScopedReplaceRootVolumeTaskTagging Sid allows [CreateTags](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateTags.html) on replace root volume tasks only as part of CreateReplaceRootVolumeTask, with the same request tags as AllowScopedReplaceRootVolumeTaskWithTags.
+
+```json
+{
+  "Sid": "AllowScopedReplaceRootVolumeTaskTagging",
+  "Effect": "Allow",
+  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
   "Action": "ec2:CreateTags",
   "Condition": {
     "StringEquals": {
       "aws:RequestTag/kubernetes.io/cluster/${ClusterName}": "owned",
+      "aws:RequestTag/eks:eks-cluster-name": "${ClusterName}",
       "ec2:CreateAction": "CreateReplaceRootVolumeTask"
+    },
+    "StringLike": {
+      "aws:RequestTag/karpenter.sh/nodepool": "*"
     }
   }
 }
