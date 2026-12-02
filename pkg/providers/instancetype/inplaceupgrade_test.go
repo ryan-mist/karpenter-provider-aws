@@ -38,7 +38,7 @@ var _ = Describe("InstanceType cache keys and status.amis[].inPlaceUpgrade", fun
 	var nodeClass *v1.EC2NodeClass
 	BeforeEach(func() {
 		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{
-			Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: v1.AMIDriftPolicyReplaceRootVolume},
+			Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume)},
 		})
 		// Set after construction: test.EC2NodeClass merges in its own default status.amis.
 		nodeClass.Status.AMIs = []v1.AMI{
@@ -84,7 +84,7 @@ var _ = Describe("InstanceType cache keys and status.amis[].inPlaceUpgrade", fun
 	})
 	It("should keep the instance type cache key when amiDriftPolicy changes", func() {
 		keys := instanceTypeCacheKeys()
-		nodeClass.Spec.AMIDriftPolicy = v1.AMIDriftPolicyReplaceInstance
+		nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 		Expect(instanceTypeCacheKeys()).To(ConsistOf(keys))
 	})
 	It("should still change the instance type cache key when an AMI changes", func() {
@@ -118,7 +118,7 @@ var _ = Describe("InstanceType cache keys and status.amis[].inPlaceUpgrade", fun
 		Expect(discoveredKeys()).To(ConsistOf(keys))
 		setInPlaceUpgrade(&v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonProductCodes})
 		Expect(discoveredKeys()).To(ConsistOf(keys))
-		nodeClass.Spec.AMIDriftPolicy = v1.AMIDriftPolicyReplaceInstance
+		nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 		Expect(discoveredKeys()).To(ConsistOf(keys))
 	})
 })

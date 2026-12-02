@@ -119,14 +119,14 @@ var _ = Describe("Hash", func() {
 		Entry("Modified AMISelector", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMISelectorTerms: []v1.AMISelectorTerm{{Tags: map[string]string{"": "ami-test-value"}}}}}),
 		Entry("Modified SubnetSelector", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{SubnetSelectorTerms: []v1.SubnetSelectorTerm{{Tags: map[string]string{"subnet-test-key": "subnet-test-value"}}}}}),
 		Entry("Modified SecurityGroupSelector", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{SecurityGroupSelectorTerms: []v1.SecurityGroupSelectorTerm{{Tags: map[string]string{"security-group-test-key": "security-group-test-value"}}}}}),
-		Entry("AMIDriftPolicy ReplaceRootVolume", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: v1.AMIDriftPolicyReplaceRootVolume}}),
-		Entry("AMIDriftPolicy ReplaceInstance", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: v1.AMIDriftPolicyReplaceInstance}}),
+		Entry("AMIDriftPolicy ReplaceRootVolume", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume)}}),
+		Entry("AMIDriftPolicy ReplaceInstance", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)}}),
 	)
 	It("should not change the hash or need a hash version bump when amiDriftPolicy is flipped", func() {
-		// The CRD defaults amiDriftPolicy, so existing EC2NodeClasses gain the field on upgrade. Because it's
-		// ignored, NodeClaims launched before the upgrade keep matching and no hash version bump is needed.
+		// Because amiDriftPolicy is ignored, NodeClaims launched before it was set keep matching and no hash version
+		// bump is needed.
 		before := nodeClass.Hash(testCABundle)
-		for _, policy := range []v1.AMIDriftPolicy{v1.AMIDriftPolicyReplaceInstance, v1.AMIDriftPolicyReplaceRootVolume, ""} {
+		for _, policy := range []*v1.AMIDriftPolicy{lo.ToPtr(v1.AMIDriftPolicyReplaceInstance), lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume), lo.ToPtr(v1.AMIDriftPolicy("")), nil} {
 			nodeClass.Spec.AMIDriftPolicy = policy
 			Expect(nodeClass.Hash(testCABundle)).To(Equal(before))
 		}

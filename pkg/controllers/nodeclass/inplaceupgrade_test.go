@@ -87,7 +87,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Spec: v1.EC2NodeClassSpec{
 				AMIFamily:        lo.ToPtr(v1.AMIFamilyAL2023),
 				AMISelectorTerms: []v1.AMISelectorTerm{{Tags: map[string]string{"rvr": "true"}}},
-				AMIDriftPolicy:   v1.AMIDriftPolicyReplaceRootVolume,
+				AMIDriftPolicy:   lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume),
 			},
 		})
 		amd64Image = image("ami-amd64", "x86_64", "snap-amd64")
@@ -98,7 +98,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 	})
 
 	It("should leave inPlaceUpgrade unset when amiDriftPolicy is ReplaceInstance", func() {
-		nodeClass.Spec.AMIDriftPolicy = v1.AMIDriftPolicyReplaceInstance
+		nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
@@ -108,18 +108,22 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		}
 		Expect(snapshotAPI.CallCount()).To(Equal(0))
 	})
-	It("should default amiDriftPolicy to ReplaceInstance", func() {
-		nodeClass.Spec.AMIDriftPolicy = ""
+	It("should treat an unset amiDriftPolicy as ReplaceInstance", func() {
+		nodeClass.Spec.AMIDriftPolicy = nil
 		ExpectApplied(ctx, env.Client, nodeClass)
+		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		Expect(nodeClass.Spec.AMIDriftPolicy).To(Equal(v1.AMIDriftPolicyReplaceInstance))
+		Expect(nodeClass.Spec.AMIDriftPolicy).To(BeNil())
+		for _, ami := range nodeClass.Status.AMIs {
+			Expect(ami.InPlaceUpgrade).To(BeNil())
+		}
 	})
 	It("should clear inPlaceUpgrade when amiDriftPolicy is switched back to ReplaceInstance", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		Expect(inPlaceUpgrade("ami-amd64")).ToNot(BeNil())
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		nodeClass.Spec.AMIDriftPolicy = v1.AMIDriftPolicyReplaceInstance
+		nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		Expect(inPlaceUpgrade("ami-amd64")).To(BeNil())

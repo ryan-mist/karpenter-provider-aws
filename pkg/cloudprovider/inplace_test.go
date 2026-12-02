@@ -193,7 +193,7 @@ var _ = Describe("In-place AMI drift", func() {
 		clk = clock.NewFakeClock(time.Now())
 		provider = newProvider()
 
-		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: v1.AMIDriftPolicyReplaceRootVolume}})
+		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume)}})
 		nodeClass.Status = v1.EC2NodeClassStatus{
 			InstanceProfile: "test-profile",
 			Subnets:         []v1.Subnet{{ID: subnet, Zone: "test-zone-1a", ZoneID: zoneID}},
@@ -253,7 +253,7 @@ var _ = Describe("In-place AMI drift", func() {
 
 	Context("GetDriftStatus", func() {
 		It("should replace AMI drift when amiDriftPolicy is ReplaceInstance, without reading root volume tasks", func() {
-			nodeClass.Spec.AMIDriftPolicy = v1.AMIDriftPolicyReplaceInstance
+			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			apply()
 			rootVolumes.LatestError = fmt.Errorf("must not be called")
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
@@ -267,7 +267,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 		})
 		It("should return the same first reason as IsDrifted for other drift on a ReplaceInstance EC2NodeClass", func() {
-			nodeClass.Spec.AMIDriftPolicy = v1.AMIDriftPolicyReplaceInstance
+			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			instance.SubnetId = aws.String(fake.SubnetID())
 			apply()
 			reason, err := provider.IsDrifted(ctx, nodeClaim)
@@ -642,7 +642,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
 		It("should plainly reboot when the EC2NodeClass uses ReplaceInstance", func() {
-			nodeClass.Spec.AMIDriftPolicy = v1.AMIDriftPolicyReplaceInstance
+			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			apply()
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			Expect(rootVolumes.CreateCalls).To(BeEmpty())
