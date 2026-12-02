@@ -497,7 +497,7 @@ var _ = Describe("Metrics", func() {
 		Expect(err).ToNot(HaveOccurred())
 		_, err = provider.Latest(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
-		_, found := FindMetricWithLabelValues("karpenter_aws_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
+		_, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
 		Expect(found).To(BeFalse())
 
 		fakeEC2API.SetReplaceRootVolumeTaskState(task.ID, ec2types.ReplaceRootVolumeTaskStateSucceeded)
@@ -509,7 +509,7 @@ var _ = Describe("Metrics", func() {
 		_, err = provider.Create(ctx, instanceID, imageID, token)
 		Expect(err).ToNot(HaveOccurred())
 		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "succeeded"})
-		ExpectMetricHistogramSampleCountValue("karpenter_aws_root_volume_replacement_task_duration_seconds", 1, map[string]string{"outcome": "succeeded"})
+		ExpectMetricHistogramSampleCountValue("karpenter_cloudprovider_root_volume_replacement_task_duration_seconds", 1, map[string]string{"outcome": "succeeded"})
 	})
 	DescribeTable("should label the outcome",
 		func(state ec2types.ReplaceRootVolumeTaskState, outcome string) {
@@ -517,7 +517,7 @@ var _ = Describe("Metrics", func() {
 			_, err := provider.Latest(ctx, instanceID)
 			Expect(err).ToNot(HaveOccurred())
 			ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": outcome})
-			metric, found := FindMetricWithLabelValues("karpenter_aws_root_volume_replacement_task_duration_seconds", map[string]string{"outcome": outcome})
+			metric, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_task_duration_seconds", map[string]string{"outcome": outcome})
 			Expect(found).To(BeTrue())
 			Expect(metric.Histogram.GetSampleCount()).To(BeNumerically("==", 1))
 			Expect(metric.Histogram.GetSampleSum()).To(BeNumerically("==", (5 * time.Minute).Seconds()))
@@ -530,14 +530,14 @@ var _ = Describe("Metrics", func() {
 		putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-3*time.Hour))
 		_, err := provider.Latest(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
-		_, found := FindMetricWithLabelValues("karpenter_aws_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
+		_, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
 		Expect(found).To(BeFalse())
 	})
 	It("should not observe tasks Karpenter did not create", func() {
 		putTask(instanceID, imageID, "", ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
 		_, err := provider.Latest(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
-		_, found := FindMetricWithLabelValues("karpenter_aws_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
+		_, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
 		Expect(found).To(BeFalse())
 	})
 })
