@@ -329,36 +329,21 @@ var _ = Describe("In-place AMI drift", func() {
 				Expect(provider.Reboot(ctx, drifted(nodeClaim), "op")).To(Succeed())
 				Expect(rootVolumes.CreateCalls[0].ImageID).To(Equal(newStandardAMI))
 			})
-			It("should replace a GPU node whose current image is the standard variant", func() {
-				useInstanceType("g4dn.8xlarge", oldStandardAMI)
-				apply()
-				expectFallback(cloudprovider.InPlaceGateVariant)
-			})
-			It("should prefer the current image's status.amis entry over its name", func() {
-				// The node's image is still listed, as the nvidia entry for its instance type, though its name says
-				// standard. The entry decides, so the nvidia target is the same variant.
-				nodeClass.Status.AMIs = append(nodeClass.Status.AMIs, v1.AMI{ID: oldStandardAMI, Name: "custom", Requirements: nvidiaReqs, InPlaceUpgrade: supported.DeepCopy()})
+			It("should move a node to its instance type's target whatever the current image is named", func() {
+				// A fresh launch of a GPU instance type would use the nvidia AMI, so that is the target, even though the
+				// current image's name says standard.
 				useInstanceType("g4dn.8xlarge", oldStandardAMI)
 				apply()
 				expectRebootNode()
 			})
-			It("should derive the current variant from the instance type when the current image is gone", func() {
-				delete(images, oldStandardAMI)
-				apply()
+			It("should only describe the target image, not the current one", func() {
+				awsEnv.EC2API.CalledWithDescribeImagesInput.Reset()
 				expectRebootNode()
-			})
-			It("should derive a GPU variant from the instance type when the current image is gone", func() {
-				delete(images, oldNvidiaAMI)
-				nodeClaim.Labels[v1.LabelInstanceGPUCount] = "1"
-				useInstanceType("g4dn.8xlarge", oldNvidiaAMI)
-				apply()
-				expectRebootNode()
-			})
-			It("should replace when the current image is gone and the NodeClaim's accelerators don't match the target", func() {
-				delete(images, oldNvidiaAMI)
-				useInstanceType("g4dn.8xlarge", oldNvidiaAMI)
-				apply()
-				expectFallback(cloudprovider.InPlaceGateVariant)
+				awsEnv.EC2API.CalledWithDescribeImagesInput.ForEach(func(input *ec2.DescribeImagesInput) {
+					for _, f := range input.Filters {
+						Expect(f.Values).ToNot(ContainElement(oldStandardAMI))
+					}
+				})
 			})
 		})
 
@@ -511,14 +496,8 @@ var _ = Describe("In-place AMI drift", func() {
 				ExpectApplied(ctx, env.Client, node)
 				expectFallback(cloudprovider.InPlaceGateKubernetesVersion)
 			})
-			It("should fall back to the current image name when the node is gone", func() {
+			It("should replace when the node is gone, since its Kubernetes minor is unknown", func() {
 				nodeClaim.Status.NodeName = ""
-				expectRebootNode()
-			})
-			It("should replace when the current Kubernetes minor is unknown", func() {
-				nodeClaim.Status.NodeName = ""
-				delete(images, oldStandardAMI)
-				apply()
 				expectFallback(cloudprovider.InPlaceGateKubernetesVersionUnknown)
 			})
 			It("should replace when the target AMI's Kubernetes minor is unknown", func() {

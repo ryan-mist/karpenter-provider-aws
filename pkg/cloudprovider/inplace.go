@@ -34,12 +34,10 @@ import (
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	"sigs.k8s.io/karpenter/pkg/scheduling"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
-	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instance"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
@@ -57,7 +55,6 @@ const (
 	InPlaceGateBootMode                 = "BootMode"
 	InPlaceGateENA                      = "ENA"
 	InPlaceGateSriovNet                 = "SriovNet"
-	InPlaceGateVariant                  = "Variant"
 	InPlaceGateKubernetesVersion        = "KubernetesVersion"
 	InPlaceGateKubernetesVersionUnknown = "KubernetesVersionUnknown"
 	InPlaceGateTargetIsCurrentImage     = "TargetIsCurrentImage"
@@ -78,13 +75,6 @@ const (
 // measured from when the AMI's status.amis result became Unknown. It covers transient EC2 errors, which the
 // EC2NodeClass controller retries every minute. After it, the node is replaced so AMI drift isn't held forever.
 const InPlaceUpgradeUnknownGracePeriod = 15 * time.Minute
-
-// AMI variants, as named by amifamily.Variant.
-var (
-	inPlaceVariantNvidia   = string(amifamily.VariantNvidia)
-	inPlaceVariantNeuron   = string(amifamily.VariantNeuron)
-	inPlaceVariantStandard = string(amifamily.VariantStandard)
-)
 
 // deterministicCreateErrorCodes are CreateReplaceRootVolumeTask errors that won't succeed on retry, so the reboot
 // falls back to a plain reboot right away instead of waiting out core's issuance timeout. Prefix matches cover the
@@ -267,7 +257,9 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.N
 	case len(inst.ProductCodes) > 0:
 		return InPlaceGateInstanceProductCodes, nil
 	}
-	images, err := c.amiProvider.Images(ctx, target.ID, currentImageID)
+	// The target's boot mode, ENA, sriov-net and NitroTPM attributes aren't in status.amis. The AMI provider caches
+	// them when it lists the EC2NodeClass's AMIs, so this is usually a cache hit.
+	images, err := c.amiProvider.Images(ctx, target.ID)
 	if err != nil {
 		return "", fmt.Errorf("getting image attributes, %w", err)
 	}
@@ -275,7 +267,6 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.N
 	if !ok {
 		return "", fmt.Errorf("getting image attributes, ami %s not found", target.ID)
 	}
-	currentImage := images[currentImageID]
 	switch {
 	// EC2 keeps the instance's boot mode. An AMI that requires uefi or legacy-bios must match it; uefi-preferred or
 	// an unset boot mode boots in the instance's current mode.
@@ -290,10 +281,10 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.N
 		return InPlaceGateENA, nil
 	case inst.SriovNetSupport == sriovNetSupportSimple && targetImage.SriovNetSupport != sriovNetSupportSimple:
 		return InPlaceGateSriovNet, nil
-	case c.currentVariant(ctx, nodeClaim, nodeClass, currentImageID, currentImage) != variantOf(target.Requirements, target.Name):
-		return InPlaceGateVariant, nil
 	}
-	currentMinor := c.currentKubernetesMinor(ctx, nodeClaim, currentImage)
+	// The target is the AMI a fresh launch of this instance type would use, so it already has the variant (standard,
+	// nvidia or neuron) the instance type needs. Only the Kubernetes minor has to match the running node.
+	currentMinor := c.currentKubernetesMinor(ctx, nodeClaim)
 	targetMinor := kubernetesMinorFromName(lo.Ternary(target.Name != "", target.Name, targetImage.Name))
 	switch {
 	case currentMinor == "" || targetMinor == "":
@@ -304,64 +295,9 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.N
 	return "", nil
 }
 
-// currentVariant returns the variant (standard, nvidia or neuron) of the image the node runs. It prefers the image's
-// status.amis entry for the node's instance type, then the image name, then the instance type's accelerators when the
-// image can no longer be described.
-func (c *CloudProvider) currentVariant(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, imageID string, image *amifamily.Image) string {
-	entries := lo.Filter(nodeClass.Status.AMIs, func(ami v1.AMI, _ int) bool { return ami.ID == imageID })
-	if len(entries) > 0 {
-		if it, err := c.instanceTypeProvider.Get(ctx, nodeClass, ec2types.InstanceType(nodeClaim.Labels[corev1.LabelInstanceTypeStable])); err == nil {
-			if mapped := amifamily.MapToInstanceTypes([]*cloudprovider.InstanceType{it}, entries); len(mapped) == 1 {
-				if entry, ok := lo.Find(entries, func(ami v1.AMI) bool {
-					return it.Requirements.Compatible(scheduling.NewNodeSelectorRequirements(ami.Requirements...)) == nil
-				}); ok {
-					return variantOf(entry.Requirements, entry.Name)
-				}
-			}
-		}
-	}
-	if image != nil {
-		return variantOf(nil, image.Name)
-	}
-	switch {
-	case nodeClaim.Labels[v1.LabelInstanceGPUCount] != "" && nodeClaim.Labels[v1.LabelInstanceGPUCount] != "0":
-		return inPlaceVariantNvidia
-	case nodeClaim.Labels[v1.LabelInstanceAcceleratorCount] != "" && nodeClaim.Labels[v1.LabelInstanceAcceleratorCount] != "0":
-		return inPlaceVariantNeuron
-	default:
-		return inPlaceVariantStandard
-	}
-}
-
-// variantOf derives an AMI's variant from the requirements Karpenter attaches to alias AMIs, falling back to the
-// tokens EKS optimized and Bottlerocket AMI names carry.
-func variantOf(requirements []corev1.NodeSelectorRequirement, name string) string {
-	gpu, gpuOK := lo.Find(requirements, func(r corev1.NodeSelectorRequirement) bool { return r.Key == v1.LabelInstanceGPUCount })
-	accel, accelOK := lo.Find(requirements, func(r corev1.NodeSelectorRequirement) bool {
-		return r.Key == v1.LabelInstanceAcceleratorCount
-	})
-	switch {
-	case gpuOK && gpu.Operator == corev1.NodeSelectorOpExists:
-		return inPlaceVariantNvidia
-	case accelOK && accel.Operator == corev1.NodeSelectorOpExists:
-		return inPlaceVariantNeuron
-	case gpuOK && accelOK && gpu.Operator == corev1.NodeSelectorOpDoesNotExist && accel.Operator == corev1.NodeSelectorOpDoesNotExist:
-		return inPlaceVariantStandard
-	}
-	name = strings.ToLower(name)
-	switch {
-	case strings.Contains(name, "neuron"):
-		return inPlaceVariantNeuron
-	case strings.Contains(name, "nvidia"), strings.Contains(name, "gpu"):
-		return inPlaceVariantNvidia
-	default:
-		return inPlaceVariantStandard
-	}
-}
-
-// currentKubernetesMinor returns the node's Kubernetes minor version, from the kubelet the Node reports or else from
-// the current image's name. It returns "" when neither is known.
-func (c *CloudProvider) currentKubernetesMinor(ctx context.Context, nodeClaim *karpv1.NodeClaim, image *amifamily.Image) string {
+// currentKubernetesMinor returns the node's Kubernetes minor version from the kubelet the Node reports, or "" when
+// there is no Node.
+func (c *CloudProvider) currentKubernetesMinor(ctx context.Context, nodeClaim *karpv1.NodeClaim) string {
 	if nodeClaim.Status.NodeName != "" {
 		node := &corev1.Node{}
 		if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: nodeClaim.Status.NodeName}, node); err == nil {
@@ -371,9 +307,6 @@ func (c *CloudProvider) currentKubernetesMinor(ctx context.Context, nodeClaim *k
 		} else if client.IgnoreNotFound(err) != nil {
 			log.FromContext(ctx).V(1).Error(err, "failed getting node for in-place drift")
 		}
-	}
-	if image != nil {
-		return kubernetesMinorFromName(image.Name)
 	}
 	return ""
 }
