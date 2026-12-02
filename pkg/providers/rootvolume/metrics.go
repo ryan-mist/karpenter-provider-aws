@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	awsSubsystem = "aws"
-	outcomeLabel = "outcome"
+	cloudProviderSubsystem = "cloudprovider"
+	outcomeLabel           = "outcome"
 
 	OutcomeSucceeded      = "succeeded"
 	OutcomeFailed         = "failed"
@@ -48,7 +48,7 @@ var (
 		crmetrics.Registry,
 		prometheus.CounterOpts{
 			Namespace: metrics.Namespace,
-			Subsystem: awsSubsystem,
+			Subsystem: cloudProviderSubsystem,
 			Name:      "root_volume_replacement_tasks_total",
 			Help:      "Number of replace root volume tasks Karpenter created that reached a terminal state, dimensioned by outcome.",
 		},
@@ -59,7 +59,7 @@ var (
 		crmetrics.Registry,
 		prometheus.HistogramOpts{
 			Namespace: metrics.Namespace,
-			Subsystem: awsSubsystem,
+			Subsystem: cloudProviderSubsystem,
 			Name:      "root_volume_replacement_task_duration_seconds",
 			Help:      "Time from a replace root volume task's start to its completion as reported by EC2, dimensioned by outcome.",
 			// Tasks take minutes, past the 600s top of metrics.DurationBuckets

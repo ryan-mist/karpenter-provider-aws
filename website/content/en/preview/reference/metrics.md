@@ -351,23 +351,44 @@ Node system daemon overhead are the resources reserved for system overhead, the 
   - `resource_type` — The Kubernetes resource type, e.g. `cpu`, `memory`, `pods`.
 
 ### `karpenter_nodes_reboots_total`
-Number of node reboots carried out by Karpenter, labeled by terminal result (succeeded, provider_error, recovery_timeout).
+Number of node reboots carried out by Karpenter, labeled by terminal result (succeeded, provider_error, recovery_timeout) and the disruption reason that committed the reboot.
 - Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
 - Stability Level: BETA
 - Dimensions:
   - `result`
+  - `reason` — The voluntary-disruption reason.
+    - `underutilized` — The node was underutilized.
+    - `empty` — The node had no workload pods.
+    - `drifted` — The node drifted from its desired specification.
+    - `unhealthy` — The node failed a node-repair health check.
 
-### `karpenter_nodes_reboot_recovery_duration_seconds`
-Time from issuing a reboot until the node proved a new boot and rejoined (bootID changed + Ready). Recorded on successful reboots only.
-- Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
+### `karpenter_nodes_reboot_uninitialized_total`
+Number of successful reboots whose node had not initialized one observation window after the reboot succeeded. Such a node keeps counting against disruption budgets.
+- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
 - Stability Level: BETA
 
+### `karpenter_nodes_reboot_recovery_duration_seconds`
+Time from issuing a reboot until the node proved a new boot and rejoined (bootID changed + Ready), labeled by the disruption reason that committed the reboot. Recorded on successful reboots only.
+- Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
+- Stability Level: BETA
+- Dimensions:
+  - `reason` — The voluntary-disruption reason.
+    - `underutilized` — The node was underutilized.
+    - `empty` — The node had no workload pods.
+    - `drifted` — The node drifted from its desired specification.
+    - `unhealthy` — The node failed a node-repair health check.
+
 ### `karpenter_nodes_reboot_duration_seconds`
-Duration of the full reboot action from request to terminal outcome, labeled by result.
+Duration of the full reboot action from request to terminal outcome, labeled by result and the disruption reason that committed the reboot.
 - Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
 - Stability Level: BETA
 - Dimensions:
   - `result`
+  - `reason` — The voluntary-disruption reason.
+    - `underutilized` — The node was underutilized.
+    - `empty` — The node had no workload pods.
+    - `drifted` — The node drifted from its desired specification.
+    - `unhealthy` — The node failed a node-repair health check.
 
 ### `karpenter_nodes_lifetime_duration_seconds`
 The lifetime duration of the nodes since creation.
@@ -984,6 +1005,26 @@ Current count of nodes in cluster state
 
 ## Cloudprovider Metrics
 
+### `karpenter_cloudprovider_root_volume_replacement_tasks_total`
+Number of replace root volume tasks Karpenter created that reached a terminal state, dimensioned by outcome.
+- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
+- Stability Level: ALPHA
+- Dimensions:
+  - `outcome` — The terminal state of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.
+    - `succeeded` — The replacement root volume is attached and the instance is available.
+    - `failed` — The task failed and the original root volume is still attached.
+    - `failed_detached` — The task failed and the instance has no root volume attached.
+
+### `karpenter_cloudprovider_root_volume_replacement_task_duration_seconds`
+Time from a replace root volume task's start to its completion as reported by EC2, dimensioned by outcome.
+- Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
+- Stability Level: ALPHA
+- Dimensions:
+  - `outcome` — The terminal state of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.
+    - `succeeded` — The replacement root volume is attached and the instance is available.
+    - `failed` — The task failed and the original root volume is still attached.
+    - `failed_detached` — The task failed and the instance has no root volume attached.
+
 ### `karpenter_cloudprovider_instance_type_offering_price_estimate`
 Instance type offering estimated hourly price used when making informed decisions on node cost calculation, based on instance type, capacity type, and zone.
 - Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
@@ -1049,7 +1090,7 @@ Total number of errors returned from CloudProvider calls.
 - Stability Level: BETA
 - Dimensions:
   - `controller` — The name of the controller that emitted the metric.
-  - `method` — The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `IsDrifted`.
+  - `method` — The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `GetDriftStatus`.
   - `provider` — The name of the cloud provider implementation.
   - `error` — The category of error returned by the CloudProvider call.
     - `NodeClaimNotFoundError` — The NodeClaim's backing instance was not found.
@@ -1064,7 +1105,7 @@ Duration of cloud provider method calls. Labeled by the controller, method name 
 - Stability Level: BETA
 - Dimensions:
   - `controller` — The name of the controller that emitted the metric.
-  - `method` — The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `IsDrifted`.
+  - `method` — The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `GetDriftStatus`.
   - `provider` — The name of the cloud provider implementation.
 
 ## Cloudprovider Batcher Metrics
@@ -1082,28 +1123,6 @@ Size of the request batch per batcher
 - Stability Level: BETA
 - Dimensions:
   - `batcher` — The name of the request batcher the metric was recorded for, e.g. `create_fleet`, `terminate_instances`.
-
-## AWS Metrics
-
-### `karpenter_aws_root_volume_replacement_tasks_total`
-Number of replace root volume tasks Karpenter created that reached a terminal state, dimensioned by outcome.
-- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
-- Stability Level: ALPHA
-- Dimensions:
-  - `outcome` — The terminal state of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.
-    - `succeeded` — The replacement root volume is attached and the instance is available.
-    - `failed` — The task failed and the original root volume is still attached.
-    - `failed_detached` — The task failed and the instance has no root volume attached.
-
-### `karpenter_aws_root_volume_replacement_task_duration_seconds`
-Time from a replace root volume task's start to its completion as reported by EC2, dimensioned by outcome.
-- Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
-- Stability Level: ALPHA
-- Dimensions:
-  - `outcome` — The terminal state of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.
-    - `succeeded` — The replacement root volume is attached and the instance is available.
-    - `failed` — The task failed and the original root volume is still attached.
-    - `failed_detached` — The task failed and the instance has no root volume attached.
 
 ## Controller Runtime Metrics
 
