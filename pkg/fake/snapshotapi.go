@@ -37,6 +37,11 @@ type SnapshotAPI struct {
 	Calls     []*ec2.DescribeSnapshotsInput
 	// Error, when set, is returned by every call.
 	Error error
+	// Denied makes every call, dry run or not, fail with UnauthorizedOperation, as EC2 does when the role lacks
+	// ec2:DescribeSnapshots.
+	Denied bool
+	// PageSize, when set, returns at most that many snapshots per page, with a NextToken for the rest.
+	PageSize int
 }
 
 func NewSnapshotAPI() *SnapshotAPI {
@@ -49,6 +54,8 @@ func (s *SnapshotAPI) Reset() {
 	s.Snapshots = map[string][]string{}
 	s.Calls = nil
 	s.Error = nil
+	s.Denied = false
+	s.PageSize = 0
 }
 
 // SetReadable makes the snapshot restorable by the caller's account.
@@ -71,12 +78,19 @@ func (s *SnapshotAPI) CallCount() int {
 	return len(s.Calls)
 }
 
+//nolint:gocyclo
 func (s *SnapshotAPI) DescribeSnapshots(_ context.Context, input *ec2.DescribeSnapshotsInput, _ ...func(*ec2.Options)) (*ec2.DescribeSnapshotsOutput, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Calls = append(s.Calls, input)
 	if s.Error != nil {
 		return nil, s.Error
+	}
+	if s.Denied {
+		return nil, unauthorizedOperation("ec2:DescribeSnapshots", "*")
+	}
+	if lo.FromPtr(input.DryRun) {
+		return nil, &smithy.GenericAPIError{Code: "DryRunOperation", Message: "Request would have succeeded, but DryRun flag is set."}
 	}
 	for _, id := range input.SnapshotIds {
 		if _, ok := s.Snapshots[id]; !ok {
@@ -101,5 +115,24 @@ func (s *SnapshotAPI) DescribeSnapshots(_ context.Context, input *ec2.DescribeSn
 		}
 		out.Snapshots = append(out.Snapshots, ec2types.Snapshot{SnapshotId: aws.String(id)})
 	}
+	return s.page(out, aws.ToString(input.NextToken))
+}
+
+// page cuts out the page that starts at the offset in token, when PageSize is set.
+func (s *SnapshotAPI) page(out *ec2.DescribeSnapshotsOutput, token string) (*ec2.DescribeSnapshotsOutput, error) {
+	if s.PageSize <= 0 {
+		return out, nil
+	}
+	start := 0
+	if token != "" {
+		if _, err := fmt.Sscanf(token, "%d", &start); err != nil {
+			return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: fmt.Sprintf("invalid next token %q", token)}
+		}
+	}
+	end := min(start+s.PageSize, len(out.Snapshots))
+	if end < len(out.Snapshots) {
+		out.NextToken = aws.String(fmt.Sprintf("%d", end))
+	}
+	out.Snapshots = out.Snapshots[min(start, end):end]
 	return out, nil
 }

@@ -109,7 +109,7 @@ func NewControllers(
 		nodeclass.NewController(clk, kubeClient, cloudProvider, recorder, cfg.Region, subnetProvider, securityGroupProvider, amiProvider, instanceProfileProvider, instanceTypeProvider, launchTemplateProvider, capacityReservationProvider, placementGroupProvider, ec2api, validationCache, recreationCache, amiResolver, celEnv, options.FromContext(ctx).DisableDryRun, nodeClassOptions(ec2api, rootVolumeProvider)...),
 		nodeclaimgarbagecollection.NewController(kubeClient, cloudProvider),
 		nodeclaimtagging.NewController(kubeClient, cloudProvider, instanceProvider),
-		nodeclaimrootvolume.NewController(kubeClient, cloudProvider, clk, rootVolumeProvider),
+		nodeclaimrootvolume.NewController(kubeClient, cloudProvider, clk, recorder, rootVolumeProvider),
 		controllerspricing.NewController(pricingProvider),
 		controllersinstancetype.NewController(instanceTypeProvider),
 		controllersinstancetypecapacity.NewController(kubeClient, cloudProvider, instanceTypeProvider),

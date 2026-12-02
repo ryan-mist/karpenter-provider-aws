@@ -23,8 +23,10 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
 	"github.com/awslabs/operatorpkg/object"
+	opstatus "github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/events"
@@ -313,13 +315,32 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		Expect(withoutTime(nodeClass.Status.AMIs[1].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 	})
 
+	It("should read every page of the snapshot check", func() {
+		snapshotAPI.PageSize = 1
+		ExpectApplied(ctx, env.Client, nodeClass)
+		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+		Expect(snapshotAPI.CallCount()).To(Equal(2))
+	})
+	It("should mark AMIs PermissionDenied when the snapshot check is denied", func() {
+		snapshotAPI.Denied = true
+		ExpectApplied(ctx, env.Client, nodeClass)
+		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonPermissionDenied, Message: "not authorized to perform ec2:DescribeSnapshots"}))
+	})
+
 	Context("Permission dry run", func() {
 		var rootVolumes *rootvolume.DefaultProvider
 		var dryRunController *nodeclass.Controller
-		var nodeClaim *karpv1.NodeClaim
+		var nodeClaim, armNodeClaim *karpv1.NodeClaim
 
-		nodeClaimFor := func(instanceID string) *karpv1.NodeClaim {
+		nodeClaimFor := func(instanceID, arch string) *karpv1.NodeClaim {
 			nc := coretest.NodeClaim(karpv1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					karpv1.NodePoolLabelKey: "pool-" + arch,
+					corev1.LabelArchStable:  arch,
+				}},
 				Spec: karpv1.NodeClaimSpec{
 					NodeClassRef: &karpv1.NodeClassReference{
 						Group: object.GVK(nodeClass).Group,
@@ -339,35 +360,89 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			})
 			return out
 		}
+		instanceByImage := func() map[string]string {
+			return lo.SliceToMap(dryRuns(), func(i *ec2.CreateReplaceRootVolumeTaskInput) (string, string) {
+				return aws.ToString(i.ImageId), aws.ToString(i.InstanceId)
+			})
+		}
+		authorized := func() *opstatus.Condition {
+			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+			return nodeClass.StatusConditions().Get(v1.ConditionTypeRootVolumeReplacementAuthorized)
+		}
 
 		BeforeEach(func() {
 			rootVolumes = rootvolume.NewDefaultProvider(ctx, awsEnv.EC2API, awsEnv.Clock, options.FromContext(ctx).ClusterName)
 			dryRunController = newController(nodeclass.WithSnapshotAPI(snapshotAPI), nodeclass.WithRootVolumeProvider(rootVolumes))
+			nodeClass.Spec.Tags = map[string]string{"team": "a"}
 			ExpectApplied(ctx, env.Client, nodeClass)
-			nodeClaim = nodeClaimFor("i-0123456789abcdef0")
-			ExpectApplied(ctx, env.Client, nodeClaim)
+			nodeClaim = nodeClaimFor("i-0123456789abcdef0", karpv1.ArchitectureAmd64)
+			armNodeClaim = nodeClaimFor("i-0fedcba9876543210", karpv1.ArchitectureArm64)
+			ExpectApplied(ctx, env.Client, nodeClaim, armNodeClaim)
 		})
 
-		It("should mark AMIs supported when the dry run is allowed, with the same parameters as the real call", func() {
+		It("should mark AMIs supported when the dry run is allowed, with the same parameters and tags as the real call", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 			inputs := dryRuns()
 			Expect(inputs).To(HaveLen(2))
-			Expect(lo.Map(inputs, func(i *ec2.CreateReplaceRootVolumeTaskInput, _ int) string { return aws.ToString(i.ImageId) })).To(ConsistOf("ami-amd64", "ami-arm64"))
+			Expect(instanceByImage()).To(Equal(map[string]string{"ami-amd64": "i-0123456789abcdef0", "ami-arm64": "i-0fedcba9876543210"}))
+			clusterName := options.FromContext(ctx).ClusterName
 			for _, input := range inputs {
 				Expect(aws.ToBool(input.DryRun)).To(BeTrue())
-				Expect(aws.ToString(input.InstanceId)).To(Equal("i-0123456789abcdef0"))
 				Expect(aws.ToBool(input.DeleteReplacedRootVolume)).To(BeTrue())
 				Expect(input.ClientToken).To(BeNil())
 				Expect(input.TagSpecifications).To(HaveLen(1))
 				Expect(input.TagSpecifications[0].ResourceType).To(Equal(ec2types.ResourceTypeReplaceRootVolumeTask))
 				tags := lo.SliceToMap(input.TagSpecifications[0].Tags, func(t ec2types.Tag) (string, string) { return aws.ToString(t.Key), aws.ToString(t.Value) })
-				Expect(tags).To(HaveKeyWithValue(fmt.Sprintf("kubernetes.io/cluster/%s", options.FromContext(ctx).ClusterName), "owned"))
+				arch := lo.Ternary(aws.ToString(input.ImageId) == "ami-amd64", karpv1.ArchitectureAmd64, karpv1.ArchitectureArm64)
+				Expect(tags).To(Equal(map[string]string{
+					fmt.Sprintf("kubernetes.io/cluster/%s", clusterName): "owned",
+					v1.EKSClusterNameTagKey:                              clusterName,
+					karpv1.NodePoolLabelKey:                              "pool-" + arch,
+					v1.LabelNodeClass:                                    nodeClass.Name,
+					"team":                                               "a",
+					rootvolume.TokenTagKey:                               tags[rootvolume.TokenTagKey],
+				}))
 				Expect(tags[rootvolume.TokenTagKey]).To(HaveLen(64))
 			}
 			// The dry run never creates a task.
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{})).To(HaveField("ReplaceRootVolumeTasks", BeEmpty()))
+		})
+		It("should also dry run DescribeReplaceRootVolumeTasks and DescribeSnapshots, once per cache period", func() {
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			describes := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Len()
+			Expect(describes).To(Equal(1))
+			input := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Pop()
+			Expect(aws.ToBool(input.DryRun)).To(BeTrue())
+			snapshotDryRuns := lo.Filter(snapshotAPI.Calls, func(i *ec2.DescribeSnapshotsInput, _ int) bool { return aws.ToBool(i.DryRun) })
+			Expect(snapshotDryRuns).To(HaveLen(1))
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(1))
+			awsEnv.Clock.Step(5 * time.Minute)
+			awsEnv.AMIProvider.ResetImages()
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(2))
+		})
+		It("should mark AMIs PermissionDenied when DescribeReplaceRootVolumeTasks is denied, without dry running the create", func() {
+			awsEnv.EC2API.DenyDescribeReplaceRootVolumeTasks(true)
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			expected := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonPermissionDenied, Message: "not authorized to perform ec2:DescribeReplaceRootVolumeTasks"}
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(expected))
+			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(expected))
+			Expect(dryRuns()).To(BeEmpty())
+			Expect(authorized()).To(HaveField("Status", metav1.ConditionFalse))
+			Expect(authorized().Reason).To(Equal(nodeclass.ConditionReasonDescribeReplaceRootVolumeTasksAuthFailed))
+		})
+		It("should mark AMIs PermissionDenied when DescribeSnapshots is denied, without reading snapshots", func() {
+			snapshotAPI.Denied = true
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			expected := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonPermissionDenied, Message: "not authorized to perform ec2:DescribeSnapshots"}
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(expected))
+			Expect(snapshotAPI.Calls).To(HaveLen(1))
+			Expect(aws.ToBool(snapshotAPI.Calls[0].DryRun)).To(BeTrue())
+			Expect(dryRuns()).To(BeEmpty())
+			Expect(authorized().Reason).To(Equal(nodeclass.ConditionReasonDescribeSnapshotsAuthFailed))
 		})
 		DescribeTable("should mark AMIs PermissionDenied and name the denied action",
 			func(action string) {
@@ -376,6 +451,9 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 				expected := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonPermissionDenied, Message: fmt.Sprintf("not authorized to perform %s", action)}
 				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(expected))
 				Expect(inPlaceUpgrade("ami-arm64")).To(Equal(expected))
+				Expect(authorized()).To(HaveField("Status", metav1.ConditionFalse))
+				Expect(authorized().Reason).To(Equal(nodeclass.ConditionReasonCreateReplaceRootVolumeTaskAuthFailed))
+				Expect(authorized().Message).To(Equal(fmt.Sprintf("Controller isn't authorized to call %s for AMI ami-amd64", action)))
 			},
 			Entry("the task itself", "ec2:CreateReplaceRootVolumeTask"),
 			Entry("tagging the task", "ec2:CreateTags"),
@@ -393,10 +471,13 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 				expected := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "the CreateReplaceRootVolumeTask dry run failed"}
 				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(expected))
 				Expect(inPlaceUpgrade("ami-arm64")).To(Equal(expected))
+				Expect(authorized()).To(HaveField("Status", metav1.ConditionUnknown))
+				Expect(authorized().Reason).To(Equal(nodeclass.ConditionReasonAuthCheckIncomplete))
 				// Transient results aren't cached, so the next reconcile tries again.
 				awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Reset()
 				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+				Expect(authorized()).To(HaveField("Status", metav1.ConditionTrue))
 			},
 			Entry("throttling", &smithy.GenericAPIError{Code: "RequestLimitExceeded", Message: "Request limit exceeded."}),
 			Entry("a task already running on the instance", &smithy.GenericAPIError{Code: "IncorrectInstanceState", Message: "There is already a replace root volume task"}),
@@ -417,47 +498,61 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(calls + 2))
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		})
-		It("should run the dry run again when a drift reboot's task was rejected after the cached result", func() {
+		It("should mark an AMI PermissionDenied as soon as EC2 refuses a real swap toward it", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64").Supported).To(BeTrue())
+			Expect(authorized()).To(HaveField("Status", metav1.ConditionTrue))
 			calls := awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()
-			// The role lost the permission, and a drift reboot found out first.
-			awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
+			// A drift reboot found out that the role lost a permission the dry run didn't cover.
 			awsEnv.Clock.Step(time.Second)
-			rootVolumes.RecordRejection("i-0123456789abcdef0", "ami-amd64", "UnauthorizedOperation")
+			rootVolumes.RecordUnauthorized("ami-amd64", "ec2:CreateTags")
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
-			// Only the AMI with the rejection is checked again; the other keeps its cached result.
-			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(calls + 1))
-			Expect(inPlaceUpgrade("ami-amd64").Reason).To(Equal(v1.InPlaceUpgradeReasonPermissionDenied))
+			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(calls))
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonPermissionDenied, Message: "not authorized to perform ec2:CreateTags"}))
 			Expect(inPlaceUpgrade("ami-arm64").Supported).To(BeTrue())
-			// The new result is cached again.
+			Expect(authorized()).To(HaveField("Status", metav1.ConditionFalse))
+			Expect(authorized().Message).To(Equal("Controller isn't authorized to call ec2:CreateTags for AMI ami-amd64"))
+			// Once the denial lapses, the dry run decides again.
+			awsEnv.Clock.Step(5 * time.Minute)
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
-			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(calls + 1))
+			Expect(inPlaceUpgrade("ami-amd64").Supported).To(BeTrue())
+			Expect(authorized()).To(HaveField("Status", metav1.ConditionTrue))
 		})
 		It("should leave the check pending without calling EC2 when the EC2NodeClass has no running node", func() {
-			ExpectDeleted(ctx, env.Client, nodeClaim)
+			ExpectDeleted(ctx, env.Client, nodeClaim, armNodeClaim)
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			expected := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "waiting for a running node to check permissions against"}
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(expected))
 			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(0))
+			Expect(authorized()).To(HaveField("Status", metav1.ConditionUnknown))
+			Expect(authorized().Reason).To(Equal(nodeclass.ConditionReasonNoRunningInstance))
 			// Once a node runs, the next reconcile checks.
-			ExpectApplied(ctx, env.Client, nodeClaimFor("i-0aaaaaaaaaaaaaaaa"))
+			ExpectApplied(ctx, env.Client, nodeClaimFor("i-0aaaaaaaaaaaaaaaa", karpv1.ArchitectureAmd64))
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		})
+		It("should dry run each AMI against a node of its architecture and wait for an AMI without one", func() {
+			ExpectDeleted(ctx, env.Client, armNodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(instanceByImage()).To(Equal(map[string]string{"ami-amd64": "i-0123456789abcdef0"}))
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "waiting for a running node to check permissions against"}))
+			// The checks that ran passed.
+			Expect(authorized()).To(HaveField("Status", metav1.ConditionTrue))
+		})
 		It("should only pick initialized NodeClaims that aren't rebooting or deleting", func() {
-			ExpectDeleted(ctx, env.Client, nodeClaim)
-			uninitialized := nodeClaimFor("i-0bbbbbbbbbbbbbbbb")
+			ExpectDeleted(ctx, env.Client, nodeClaim, armNodeClaim)
+			uninitialized := nodeClaimFor("i-0bbbbbbbbbbbbbbbb", karpv1.ArchitectureAmd64)
 			uninitialized.StatusConditions().SetFalse(karpv1.ConditionTypeInitialized, "NotReady", "NotReady")
-			rebooting := nodeClaimFor("i-0cccccccccccccccc")
+			rebooting := nodeClaimFor("i-0cccccccccccccccc", karpv1.ArchitectureAmd64)
 			rebooting.StatusConditions().SetTrue(karpv1.ConditionTypeRebooting)
-			otherNodeClass := nodeClaimFor("i-0dddddddddddddddd")
+			otherNodeClass := nodeClaimFor("i-0dddddddddddddddd", karpv1.ArchitectureAmd64)
 			otherNodeClass.Spec.NodeClassRef.Name = "other"
 			ExpectApplied(ctx, env.Client, uninitialized, rebooting, otherNodeClass)
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64").Message).To(Equal("waiting for a running node to check permissions against"))
 			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(0))
-			ready := nodeClaimFor("i-0eeeeeeeeeeeeeeee")
+			ready := nodeClaimFor("i-0eeeeeeeeeeeeeeee", karpv1.ArchitectureAmd64)
 			ExpectApplied(ctx, env.Client, ready)
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(lo.Map(dryRuns(), func(i *ec2.CreateReplaceRootVolumeTaskInput, _ int) string { return aws.ToString(i.InstanceId) })).To(HaveEach("i-0eeeeeeeeeeeeeeee"))
@@ -469,11 +564,55 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(inPlaceUpgrade("ami-amd64").Reason).To(Equal(v1.InPlaceUpgradeReasonProductCodes))
 			Expect(lo.Map(dryRuns(), func(i *ec2.CreateReplaceRootVolumeTaskInput, _ int) string { return aws.ToString(i.ImageId) })).To(ConsistOf("ami-arm64"))
 		})
-		It("should skip the dry run when dry runs are disabled", func() {
+		It("should skip the dry runs and report them disabled when dry runs are disabled", func() {
 			dryRunCtx := options.ToContext(ctx, test.Options(test.OptionsFields{DisableDryRun: lo.ToPtr(true)}))
 			ExpectObjectReconciled(dryRunCtx, env.Client, dryRunController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(0))
+			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(0))
+			Expect(authorized()).To(HaveField("Status", metav1.ConditionTrue))
+			Expect(authorized().Reason).To(Equal(nodeclass.ConditionReasonDryRunDisabled))
+		})
+		Context("RootVolumeReplacementAuthorized", func() {
+			It("should be True when every dry run passes", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(authorized()).To(HaveField("Status", metav1.ConditionTrue))
+			})
+			It("should not be part of Ready", func() {
+				awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(authorized()).To(HaveField("Status", metav1.ConditionFalse))
+				Expect(nodeClass.StatusConditions().IsDependentCondition(v1.ConditionTypeRootVolumeReplacementAuthorized)).To(BeFalse())
+				Expect(nodeClass.StatusConditions().Root().Message).ToNot(ContainSubstring(v1.ConditionTypeRootVolumeReplacementAuthorized))
+			})
+			It("should be Unknown when no AMI passed the other checks", func() {
+				snapshotAPI.Reset()
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64").Reason).To(Equal(v1.InPlaceUpgradeReasonSnapshotNotReadable))
+				Expect(authorized()).To(HaveField("Status", metav1.ConditionUnknown))
+				Expect(authorized().Reason).To(Equal(nodeclass.ConditionReasonNoAMIToCheck))
+			})
+			It("should name the create before the describe calls when several are denied", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				awsEnv.Clock.Step(time.Second)
+				rootVolumes.RecordUnauthorized("ami-amd64", "ec2:CreateReplaceRootVolumeTask")
+				// The allowed results expire; the create denial for ami-amd64 doesn't yet.
+				awsEnv.Clock.Step(5*time.Minute - time.Second)
+				awsEnv.EC2API.DenyDescribeReplaceRootVolumeTasks(true)
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64").Message).To(Equal("not authorized to perform ec2:CreateReplaceRootVolumeTask"))
+				Expect(inPlaceUpgrade("ami-arm64").Message).To(Equal("not authorized to perform ec2:DescribeReplaceRootVolumeTasks"))
+				Expect(authorized().Reason).To(Equal(nodeclass.ConditionReasonCreateReplaceRootVolumeTaskAuthFailed))
+				Expect(authorized().Message).To(ContainSubstring("ami-amd64"))
+			})
+			It("should be removed when amiDriftPolicy is switched back to ReplaceInstance", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(authorized()).ToNot(BeNil())
+				nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+				ExpectApplied(ctx, env.Client, nodeClass)
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(authorized()).To(BeNil())
+			})
 		})
 	})
 

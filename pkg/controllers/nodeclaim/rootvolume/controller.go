@@ -18,7 +18,9 @@ import (
 	"context"
 	"time"
 
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/awslabs/operatorpkg/reasonable"
+	"github.com/samber/lo"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
@@ -32,9 +34,11 @@ import (
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
 
+	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
@@ -42,7 +46,7 @@ import (
 const (
 	// Window is how long after the Rebooting condition goes terminal the controller keeps looking for the task
 	// result. The reboot lifecycle can finish (new boot ID) before EC2 marks the task terminal.
-	Window = 30 * time.Minute
+	Window = rootvolume.Window
 	// PollInterval is how often an unfinished task is re-read.
 	PollInterval = 10 * time.Second
 )
@@ -51,18 +55,23 @@ const (
 // instance. A swap changes the running image without a relaunch, and status.imageID feeds AMI drift and the
 // discovered capacity cache. It reads the task provider only, never the instance cache, which does not expire and
 // would serve the launch image.
+//
+// It also fails a reboot whose task ended failed-detached. The instance then has no root volume and can't boot, so
+// waiting for the reboot lifecycle's observation window would only hold a node that will never return.
 type Controller struct {
 	kubeClient    client.Client
 	cloudProvider cloudprovider.CloudProvider
 	clk           clock.Clock
+	recorder      events.Recorder
 	provider      rootvolume.Provider
 }
 
-func NewController(kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, clk clock.Clock, provider rootvolume.Provider) *Controller {
+func NewController(kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, clk clock.Clock, recorder events.Recorder, provider rootvolume.Provider) *Controller {
 	return &Controller{
 		kubeClient:    kubeClient,
 		cloudProvider: cloudProvider,
 		clk:           clk,
+		recorder:      recorder,
 		provider:      provider,
 	}
 }
@@ -80,7 +89,8 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 		log.FromContext(ctx).Error(err, "failed parsing instance id")
 		return reconcile.Result{}, nil
 	}
-	task, err := c.provider.Latest(ctx, id)
+	since, _ := rootvolume.LookupSince(nodeClaim, c.clk.Now())
+	task, err := c.provider.Latest(ctx, id, since)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -89,6 +99,9 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	}
 	if !task.Terminal() {
 		return reconcile.Result{RequeueAfter: PollInterval}, nil
+	}
+	if detachedThisReboot(nodeClaim, task, since) {
+		return reconcile.Result{}, c.failReboot(ctx, nodeClaim, task)
 	}
 	if !task.Succeeded() || task.ImageID == "" || task.ImageID == nodeClaim.Status.ImageID {
 		return reconcile.Result{}, nil
@@ -102,6 +115,33 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	}
 	log.FromContext(ctx).WithValues("task-id", task.ID, "from-image-id", stored.Status.ImageID, "image-id", task.ImageID).Info("updated nodeclaim image from root volume replacement")
 	return reconcile.Result{}, nil
+}
+
+// detachedThisReboot reports whether the reboot in progress created the task and it ended failed-detached. A task
+// that started before this reboot belongs to an earlier one. EC2 and Karpenter clocks may disagree by a few seconds,
+// which only ever makes this reboot's task look older, so the reboot then waits out its window.
+func detachedThisReboot(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task, since time.Time) bool {
+	return task.State == ec2types.ReplaceRootVolumeTaskStateFailedDetached &&
+		nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue() &&
+		!task.StartTime.Before(since)
+}
+
+// failReboot deletes the NodeClaim, as the reboot lifecycle does when a reboot fails, bounding its termination by the
+// reboot's termination grace period.
+func (c *Controller) failReboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, task *rootvolume.Task) error {
+	if value, ok := nodeClaim.Annotations[karpv1.RebootTerminationGracePeriodAnnotationKey]; ok {
+		if tgp, err := time.ParseDuration(value); err == nil && tgp >= 0 {
+			if err := nodeclaim.TightenTerminationTimestampAnnotation(ctx, c.kubeClient, nodeClaim, c.clk.Now().Add(tgp)); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+		}
+	}
+	if err := c.kubeClient.Delete(ctx, nodeClaim, client.Preconditions{ResourceVersion: lo.ToPtr(nodeClaim.ResourceVersion)}); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	c.recorder.Publish(cloudproviderevents.NodeClaimRootVolumeReplacementDetached(nodeClaim, task.ID))
+	log.FromContext(ctx).WithValues("task-id", task.ID, "image-id", task.ImageID).Info("deleting nodeclaim, replace root volume task left the instance without a root volume")
+	return nil
 }
 
 func (c *Controller) Register(_ context.Context, m manager.Manager) error {
@@ -126,12 +166,6 @@ func InScope(nc *karpv1.NodeClaim, now time.Time) bool {
 	if !nc.DeletionTimestamp.IsZero() || nc.Status.ProviderID == "" || !nc.StatusConditions().Get(karpv1.ConditionTypeLaunched).IsTrue() {
 		return false
 	}
-	cond := nc.StatusConditions().Get(karpv1.ConditionTypeRebooting)
-	if cond == nil {
-		return false
-	}
-	if cond.IsTrue() {
-		return true
-	}
-	return cond.IsFalse() && now.Sub(cond.LastTransitionTime.Time) < Window
+	_, ok := rootvolume.LookupSince(nc, now)
+	return ok
 }

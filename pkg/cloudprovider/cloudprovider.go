@@ -322,7 +322,8 @@ func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 }
 
 // Reboot restarts the instance. A reboot committed to resolve AMI drift on a ReplaceRootVolume EC2NodeClass replaces
-// the root volume from the target AMI instead, or plainly reboots when the swap can't be issued; every other reboot,
+// the root volume from the target AMI instead. Such a reboot fails, so the drained node is replaced, when the node is
+// still drifted but its root volume can't be replaced, and plainly reboots when the drift is gone. Every other reboot,
 // including repair, is a plain RebootInstances.
 func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, operationID string) error {
 	id, err := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
@@ -335,8 +336,12 @@ func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim,
 		if err != nil {
 			return err
 		}
-		if nodeClass != nil && nodeClass.ReplacesRootVolumeOnAMIDrift() {
+		switch {
+		case nodeClass == nil:
+		case nodeClass.ReplacesRootVolumeOnAMIDrift():
 			return c.replaceRootVolume(ctx, nodeClaim, nodeClass, id, operationID)
+		default:
+			return c.rebootAfterPolicyChange(ctx, nodeClaim, nodeClass, id, operationID)
 		}
 	}
 	return c.instanceProvider.Reboot(ctx, id, operationID)
@@ -349,22 +354,48 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 // GetDriftStatus reports AMI, subnet, security group and other NodeClass drift. Drift is resolved by replacing the
 // node, except AMI drift on an EC2NodeClass with amiDriftPolicy ReplaceRootVolume, which is resolved in place
 // with a reboot when it is the only drift and every in-place check passes.
+//
+// While the outcome of an in-place replacement isn't confirmed, it returns an error rather than an action, so core
+// neither reboots the node again nor reports it as not drifted: while the node is rebooting and its task hasn't
+// finished, and after the reboot while the task is still running. A succeeded task is confirmation even before
+// status.imageID is updated from it, on any EC2NodeClass, so switching the policy to ReplaceInstance right after a
+// swap doesn't replace the node.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
 	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
 	if err != nil || nodeClass == nil {
 		return cloudprovider.NotDrifted, err
 	}
-	if c.rootVolumeProvider == nil || !nodeClass.ReplacesRootVolumeOnAMIDrift() {
-		reason, err := c.isNodeClassDrifted(ctx, nodeClaim, nodeClass)
-		if err != nil {
-			return cloudprovider.DriftStatus{}, err
-		}
-		if reason == "" {
-			return cloudprovider.NotDrifted, nil
-		}
-		return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: reason}, nil
+	if c.rootVolumeProvider == nil {
+		return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
 	}
-	return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass)
+	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
+	if err != nil {
+		return cloudprovider.DriftStatus{}, err
+	}
+	if nodeClass.ReplacesRootVolumeOnAMIDrift() {
+		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, rv)
+	}
+	switch task := rv.task; {
+	case task == nil:
+	case !task.Terminal():
+		return cloudprovider.DriftStatus{}, fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State)
+	case task.Succeeded() && task.ImageID != "" && task.ImageID != nodeClaim.Status.ImageID:
+		nodeClaim = nodeClaim.DeepCopy()
+		nodeClaim.Status.ImageID = task.ImageID
+	}
+	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+}
+
+// replaceDriftStatus answers ReplaceNode for any drift.
+func (c *CloudProvider) replaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (cloudprovider.DriftStatus, error) {
+	reason, err := c.isNodeClassDrifted(ctx, nodeClaim, nodeClass)
+	if err != nil {
+		return cloudprovider.DriftStatus{}, err
+	}
+	if reason == "" {
+		return cloudprovider.NotDrifted, nil
+	}
+	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: reason}, nil
 }
 
 // IsDrifted returns the first drift reason for the NodeClaim, or "" when it has not drifted.
