@@ -58,25 +58,37 @@ func (t *Task) Succeeded() bool { return t.State == ec2types.ReplaceRootVolumeTa
 // Failed returns whether the task finished without replacing the root volume.
 func (t *Task) Failed() bool { return t.Terminal() && !t.Succeeded() }
 
-// Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches terminal tasks.
+// Denial is a real CreateReplaceRootVolumeTask that EC2 refused with UnauthorizedOperation.
+type Denial struct {
+	// Action is the action EC2 named as denied, such as ec2:CreateReplaceRootVolumeTask or ec2:CreateTags.
+	Action string
+	// At is when the denial was recorded.
+	At time.Time
+}
+
+// Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches what it reads.
 type Provider interface {
 	// Create replaces the instance's root volume from imageID for the operation identified by token. If a task tagged
-	// with token already exists on the instance, in any state, it is returned instead of creating another.
-	Create(ctx context.Context, instanceID, imageID, token string) (*Task, error)
-	// DryRun checks with a DryRun CreateReplaceRootVolumeTask, using the same parameters as Create, whether the caller
-	// may replace the instance's root volume from imageID. It returns nil when the call would be allowed.
-	DryRun(ctx context.Context, instanceID, imageID string) error
-	// Latest returns the most recent task Karpenter created on the instance, or nil if there is none. It reads the
-	// cache and describes the instance on a miss.
-	Latest(ctx context.Context, instanceID string) (*Task, error)
-	// RecordRejection remembers that Karpenter gave up replacing the instance's root volume from imageID, because a
-	// check failed or EC2 deterministically rejected the task when the reboot was issued. reason names the check or
-	// the EC2 error code. Records are kept in memory only, so they are lost on restart.
-	RecordRejection(instanceID, imageID, reason string)
-	// Rejection returns the reason recorded for the instance and imageID, if any.
-	Rejection(instanceID, imageID string) (string, bool)
-	// LastRejection returns when a rejection toward imageID was last recorded on any instance, or the zero time.
-	LastRejection(imageID string) time.Time
+	// with token already exists on the instance, in any state, it is returned instead of creating another. tags are the
+	// tags Karpenter puts on the instance; the task carries them plus the cluster tag and TokenTagKey.
+	Create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error)
+	// DryRun checks with a DryRun CreateReplaceRootVolumeTask, using the same parameters and tags as Create, whether
+	// the caller may replace the instance's root volume from imageID. It returns nil when the call would be allowed.
+	DryRun(ctx context.Context, instanceID, imageID string, tags map[string]string) error
+	// DryRunDescribe checks with a DryRun DescribeReplaceRootVolumeTasks whether the caller may read the instance's
+	// tasks. It returns nil when the call would be allowed.
+	DryRunDescribe(ctx context.Context, instanceID string) error
+	// Latest returns the most recent task Karpenter created on the instance, or nil if there is none. A terminal task,
+	// or the absence of a task, is served from the cache only when it was read at or after since, so a task created
+	// after since, for example by another leader, is found. Unfinished tasks are always read again. When the caller
+	// isn't authorized to describe tasks, the instance is treated as having no tasks beyond those Karpenter created
+	// in this process.
+	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
+	// RecordUnauthorized remembers that EC2 refused a real CreateReplaceRootVolumeTask toward imageID with
+	// UnauthorizedOperation naming action. Records are kept in memory for UnauthorizedTTL.
+	RecordUnauthorized(imageID, action string)
+	// Unauthorized returns the denial recorded toward imageID within the last UnauthorizedTTL, if any.
+	Unauthorized(imageID string) (Denial, bool)
 	// Failures returns Karpenter's failed tasks toward imageID that completed after since, across all instances. It
 	// only reads the cache.
 	Failures(imageID string, since time.Time) int

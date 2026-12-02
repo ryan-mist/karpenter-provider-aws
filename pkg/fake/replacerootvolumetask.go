@@ -45,6 +45,16 @@ type ReplaceRootVolumeTaskBehavior struct {
 	replaceRootVolumeTaskTokens map[string]string
 	// replaceRootVolumeTaskDeniedAction, when set, is the action the caller's role is missing
 	replaceRootVolumeTaskDeniedAction string
+	// describeReplaceRootVolumeTasksDenied makes DescribeReplaceRootVolumeTasks fail with UnauthorizedOperation
+	describeReplaceRootVolumeTasksDenied bool
+}
+
+// DenyDescribeReplaceRootVolumeTasks makes DescribeReplaceRootVolumeTasks, dry run or not, fail with
+// UnauthorizedOperation, as EC2 does when the role lacks ec2:DescribeReplaceRootVolumeTasks.
+func (b *ReplaceRootVolumeTaskBehavior) DenyDescribeReplaceRootVolumeTasks(denied bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.describeReplaceRootVolumeTasksDenied = denied
 }
 
 // DenyReplaceRootVolumeTask makes CreateReplaceRootVolumeTask, dry run or not, fail with UnauthorizedOperation naming
@@ -64,6 +74,7 @@ func (b *ReplaceRootVolumeTaskBehavior) resetReplaceRootVolumeTasks() {
 	b.replaceRootVolumeTasks = nil
 	b.replaceRootVolumeTaskTokens = nil
 	b.replaceRootVolumeTaskDeniedAction = ""
+	b.describeReplaceRootVolumeTasksDenied = false
 }
 
 // ReplaceRootVolumeTaskID returns a random task ID in the EC2 format.
@@ -111,6 +122,8 @@ func (b *ReplaceRootVolumeTaskBehavior) SetReplaceRootVolumeTaskState(id string,
 }
 
 // CreateReplaceRootVolumeTask is defined on EC2API rather than the behavior so that it shadows the embedded sdk.EC2API.
+//
+//nolint:gocyclo
 func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.CreateReplaceRootVolumeTaskInput, _ ...func(*ec2.Options)) (*ec2.CreateReplaceRootVolumeTaskOutput, error) {
 	b := &e.ReplaceRootVolumeTaskBehavior
 	return b.CreateReplaceRootVolumeTaskBehavior.Invoke(input, func(input *ec2.CreateReplaceRootVolumeTaskInput) (*ec2.CreateReplaceRootVolumeTaskOutput, error) {
@@ -123,12 +136,7 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 			b.replaceRootVolumeTaskTokens = map[string]string{}
 		}
 		if action := b.replaceRootVolumeTaskDeniedAction; action != "" {
-			return nil, &smithy.GenericAPIError{
-				Code: "UnauthorizedOperation",
-				Message: fmt.Sprintf("You are not authorized to perform this operation. User: arn:aws:sts::123456789012:assumed-role/KarpenterControllerRole/karpenter "+
-					"is not authorized to perform: %s on resource: arn:aws:ec2:%s:123456789012:instance/%s because no identity-based policy allows the %s action. "+
-					"Encoded authorization failure message: abc123", action, DefaultRegion, aws.ToString(input.InstanceId), action),
-			}
+			return nil, unauthorizedOperation(action, fmt.Sprintf("arn:aws:ec2:%s:123456789012:instance/%s", DefaultRegion, aws.ToString(input.InstanceId)))
 		}
 		if lo.FromPtr(input.DryRun) {
 			return nil, &smithy.GenericAPIError{
@@ -174,11 +182,30 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 	})
 }
 
+// unauthorizedOperation is the error EC2 returns when the caller's role doesn't allow action on resource.
+func unauthorizedOperation(action, resource string) error {
+	return &smithy.GenericAPIError{
+		Code: "UnauthorizedOperation",
+		Message: fmt.Sprintf("You are not authorized to perform this operation. User: arn:aws:sts::123456789012:assumed-role/KarpenterControllerRole/karpenter "+
+			"is not authorized to perform: %s on resource: %s because no identity-based policy allows the %s action. "+
+			"Encoded authorization failure message: abc123", action, resource, action),
+	}
+}
+
 // DescribeReplaceRootVolumeTasks supports the instance-id filter and task IDs, the same as EC2. It returns every match
 // on one page, sorted by task ID so results are stable.
 func (e *EC2API) DescribeReplaceRootVolumeTasks(_ context.Context, input *ec2.DescribeReplaceRootVolumeTasksInput, _ ...func(*ec2.Options)) (*ec2.DescribeReplaceRootVolumeTasksOutput, error) {
 	b := &e.ReplaceRootVolumeTaskBehavior
 	return b.DescribeReplaceRootVolumeTasksBehavior.Invoke(input, func(input *ec2.DescribeReplaceRootVolumeTasksInput) (*ec2.DescribeReplaceRootVolumeTasksOutput, error) {
+		b.mu.Lock()
+		denied := b.describeReplaceRootVolumeTasksDenied
+		b.mu.Unlock()
+		if denied {
+			return nil, unauthorizedOperation("ec2:DescribeReplaceRootVolumeTasks", "*")
+		}
+		if lo.FromPtr(input.DryRun) {
+			return nil, &smithy.GenericAPIError{Code: "DryRunOperation", Message: "Request would have succeeded, but DryRun flag is set."}
+		}
 		var instanceIDs []string
 		for _, filter := range input.Filters {
 			if aws.ToString(filter.Name) != "instance-id" {

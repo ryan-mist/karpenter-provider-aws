@@ -25,10 +25,12 @@ import (
 	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	clock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudproviderfake "sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
+	"sigs.k8s.io/karpenter/pkg/events"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
 
@@ -50,6 +52,7 @@ var fakeEC2API *fake.EC2API
 var fakeClock *clock.FakeClock
 var provider *rootvolumeprovider.DefaultProvider
 var controller *rootvolume.Controller
+var fakeRecorder *record.FakeRecorder
 
 func TestAPIs(t *testing.T) {
 	ctx = TestContextWithLogger(t)
@@ -73,7 +76,8 @@ var _ = BeforeEach(func() {
 	fakeClock = clock.NewFakeClock(time.Now().Truncate(time.Second))
 	// A fresh provider per spec so the task cache doesn't leak between specs
 	provider = rootvolumeprovider.NewDefaultProvider(ctx, fakeEC2API, fakeClock, "test-cluster")
-	controller = rootvolume.NewController(env.Client, corecloudproviderfake.NewCloudProvider(), fakeClock, provider)
+	fakeRecorder = record.NewFakeRecorder(10)
+	controller = rootvolume.NewController(env.Client, corecloudproviderfake.NewCloudProvider(), fakeClock, events.NewRecorder(fakeRecorder), provider)
 })
 
 var _ = AfterEach(func() {
@@ -291,6 +295,49 @@ var _ = Describe("Controller", func() {
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
 		Expect(ExpectObjectReconcileFailed(ctx, env.Client, controller, nodeClaim).Error()).To(ContainSubstring("RequestLimitExceeded"))
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(launchImageID))
+	})
+	It("should treat a role that can't describe tasks as having none", func() {
+		apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
+		fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
+		result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+		Expect(result.RequeueAfter).To(BeZero())
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(launchImageID))
+	})
+	It("should read the tasks again when a reboot started after the cached answer", func() {
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-10*time.Minute))
+		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+		// Another leader ran a swap while this process wasn't leading.
+		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+		fakeClock.Step(time.Minute)
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now())
+		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
+	})
+	Context("failed-detached", func() {
+		It("should fail the reboot right away when this reboot's task left the instance without a root volume", func() {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{karpv1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+			nodeClaim.Finalizers = []string{karpv1.TerminationFinalizer}
+			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now().Add(-10*time.Minute))
+			id := putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateFailedDetached)
+			ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+			deleted := ExpectExists(ctx, env.Client, nodeClaim)
+			Expect(deleted.DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(deleted.Annotations).To(HaveKeyWithValue(karpv1.NodeClaimTerminationTimestampAnnotationKey, fakeClock.Now().Add(time.Minute).Format(time.RFC3339)))
+			Expect(fakeRecorder.Events).To(Receive(And(ContainSubstring("RootVolumeReplacementDetached"), ContainSubstring(id))))
+			ExpectFinalizersRemoved(ctx, env.Client, deleted)
+		})
+		It("should leave a failed-detached task from an earlier reboot alone", func() {
+			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
+			putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateFailedDetached)
+			ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
+		})
+		It("should leave a failed task alone, since the instance boots its original root volume", func() {
+			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now().Add(-10*time.Minute))
+			putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateFailed)
+			ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
+		})
 	})
 	It("should ignore a malformed provider ID", func() {
 		nodeClaim.Status.ProviderID = "malformed"

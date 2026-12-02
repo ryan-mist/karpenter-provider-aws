@@ -86,15 +86,28 @@ func NodeClaimInPlaceUpgradeFallback(nodeClaim *karpv1.NodeClaim, gate string) e
 	}
 }
 
-// NodeClaimInPlaceUpgradeRebootFallback is emitted when a drift reboot on a ReplaceRootVolume EC2NodeClass plainly
-// reboots the drained node instead of replacing its root volume. cause names the failed gate or EC2's error code.
-func NodeClaimInPlaceUpgradeRebootFallback(nodeClaim *karpv1.NodeClaim, cause string) events.Event {
+// NodeClaimInPlaceUpgradeRebootFailed is emitted when a drift reboot on a ReplaceRootVolume EC2NodeClass is failed,
+// so the drained node is replaced, because its root volume can't be replaced. cause names the failed gate or EC2's
+// error code.
+func NodeClaimInPlaceUpgradeRebootFailed(nodeClaim *karpv1.NodeClaim, cause string) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClaim,
 		Type:           corev1.EventTypeWarning,
-		Reason:         "InPlaceUpgradeRebootFallback",
-		Message:        fmt.Sprintf("Rebooting the node without replacing its root volume (%s), drift will replace the node instead", cause),
+		Reason:         "InPlaceUpgradeRebootFailed",
+		Message:        fmt.Sprintf("Replacing the node instead of its root volume, %s when the reboot was issued", cause),
 		DedupeValues:   []string{string(nodeClaim.UID), cause},
+	}
+}
+
+// NodeClaimRootVolumeReplacementDetached is emitted when Karpenter deletes a NodeClaim whose replace root volume task
+// ended failed-detached, leaving the instance without a root volume.
+func NodeClaimRootVolumeReplacementDetached(nodeClaim *karpv1.NodeClaim, taskID string) events.Event {
+	return events.Event{
+		InvolvedObject: nodeClaim,
+		Type:           corev1.EventTypeWarning,
+		Reason:         "RootVolumeReplacementDetached",
+		Message:        fmt.Sprintf("Replace root volume task %s left the instance without a root volume, replacing the node", taskID),
+		DedupeValues:   []string{string(nodeClaim.UID), taskID},
 	}
 }
 

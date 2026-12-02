@@ -22,6 +22,7 @@ import (
 
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/samber/lo"
+	"k8s.io/utils/clock"
 
 	"sigs.k8s.io/karpenter/pkg/test"
 
@@ -30,11 +31,12 @@ import (
 
 var _ rootvolume.Provider = (*RootVolumeProvider)(nil)
 
-// CreateRootVolumeTaskInput records a call to RootVolumeProvider.Create.
+// CreateRootVolumeTaskInput records a call to RootVolumeProvider.Create or DryRun.
 type CreateRootVolumeTaskInput struct {
 	InstanceID string
 	ImageID    string
 	Token      string
+	Tags       map[string]string
 }
 
 // RootVolumeProvider is an in-memory rootvolume.Provider. Tasks are keyed by instance ID, and Create records a
@@ -42,36 +44,50 @@ type CreateRootVolumeTaskInput struct {
 type RootVolumeProvider struct {
 	mu    sync.Mutex
 	tasks map[string][]*rootvolume.Task
-	// Rejections holds recorded rejections by instance ID and then image ID.
-	Rejections map[string]map[string]string
-	// rejectedAt holds when a rejection toward each image ID was last recorded.
-	rejectedAt map[string]time.Time
+	// Denials holds the denials recorded with RecordUnauthorized, by image ID. They don't expire.
+	Denials map[string]rootvolume.Denial
 
 	CreateCalls []CreateRootVolumeTaskInput
 	// DryRunCalls records calls to DryRun.
 	DryRunCalls []CreateRootVolumeTaskInput
 	// DryRunError, when set, is returned by DryRun. Otherwise the dry run is allowed.
 	DryRunError error
+	// DryRunDescribeCalls records the instance IDs DryRunDescribe was called with.
+	DryRunDescribeCalls []string
+	// DryRunDescribeError, when set, is returned by DryRunDescribe. Otherwise the dry run is allowed.
+	DryRunDescribeError error
+	// LatestCalls records the instance ID and since of every call to Latest.
+	LatestCalls []LatestInput
+	// Clock, when set, timestamps recorded denials. Otherwise the real clock does.
+	Clock clock.PassiveClock
 	// CreateError, when set, is returned by Create instead of creating a task.
 	CreateError error
 	// LatestError, when set, is returned by Latest.
 	LatestError error
 }
 
+// LatestInput records a call to RootVolumeProvider.Latest.
+type LatestInput struct {
+	InstanceID string
+	Since      time.Time
+}
+
 func NewRootVolumeProvider() *RootVolumeProvider {
-	return &RootVolumeProvider{tasks: map[string][]*rootvolume.Task{}, Rejections: map[string]map[string]string{}, rejectedAt: map[string]time.Time{}}
+	return &RootVolumeProvider{tasks: map[string][]*rootvolume.Task{}, Denials: map[string]rootvolume.Denial{}}
 }
 
 func (p *RootVolumeProvider) Reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.tasks = map[string][]*rootvolume.Task{}
-	p.Rejections = map[string]map[string]string{}
-	p.rejectedAt = map[string]time.Time{}
+	p.Denials = map[string]rootvolume.Denial{}
 	p.CreateCalls = nil
 	p.CreateError = nil
 	p.DryRunCalls = nil
 	p.DryRunError = nil
+	p.DryRunDescribeCalls = nil
+	p.DryRunDescribeError = nil
+	p.LatestCalls = nil
 	p.LatestError = nil
 }
 
@@ -82,10 +98,10 @@ func (p *RootVolumeProvider) AddTask(task *rootvolume.Task) {
 	p.tasks[task.InstanceID] = append(p.tasks[task.InstanceID], task)
 }
 
-func (p *RootVolumeProvider) Create(_ context.Context, instanceID, imageID, token string) (*rootvolume.Task, error) {
+func (p *RootVolumeProvider) Create(_ context.Context, instanceID, imageID, token string, tags map[string]string) (*rootvolume.Task, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.CreateCalls = append(p.CreateCalls, CreateRootVolumeTaskInput{InstanceID: instanceID, ImageID: imageID, Token: token})
+	p.CreateCalls = append(p.CreateCalls, CreateRootVolumeTaskInput{InstanceID: instanceID, ImageID: imageID, Token: token, Tags: tags})
 	if p.CreateError != nil {
 		return nil, p.CreateError
 	}
@@ -104,16 +120,25 @@ func (p *RootVolumeProvider) Create(_ context.Context, instanceID, imageID, toke
 	return task, nil
 }
 
-func (p *RootVolumeProvider) DryRun(_ context.Context, instanceID, imageID string) error {
+func (p *RootVolumeProvider) DryRun(_ context.Context, instanceID, imageID string, tags map[string]string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.DryRunCalls = append(p.DryRunCalls, CreateRootVolumeTaskInput{InstanceID: instanceID, ImageID: imageID})
+	p.DryRunCalls = append(p.DryRunCalls, CreateRootVolumeTaskInput{InstanceID: instanceID, ImageID: imageID, Tags: tags})
 	return p.DryRunError
 }
 
-func (p *RootVolumeProvider) Latest(_ context.Context, instanceID string) (*rootvolume.Task, error) {
+func (p *RootVolumeProvider) DryRunDescribe(_ context.Context, instanceID string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.DryRunDescribeCalls = append(p.DryRunDescribeCalls, instanceID)
+	return p.DryRunDescribeError
+}
+
+// Latest ignores since: the fake has no cache to go stale.
+func (p *RootVolumeProvider) Latest(_ context.Context, instanceID string, since time.Time) (*rootvolume.Task, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.LatestCalls = append(p.LatestCalls, LatestInput{InstanceID: instanceID, Since: since})
 	if p.LatestError != nil {
 		return nil, p.LatestError
 	}
@@ -124,27 +149,21 @@ func (p *RootVolumeProvider) Latest(_ context.Context, instanceID string) (*root
 	return lo.MaxBy(ours, func(a, b *rootvolume.Task) bool { return a.StartTime.After(b.StartTime) }), nil
 }
 
-func (p *RootVolumeProvider) RecordRejection(instanceID, imageID, reason string) {
+func (p *RootVolumeProvider) RecordUnauthorized(imageID, action string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.Rejections[instanceID] == nil {
-		p.Rejections[instanceID] = map[string]string{}
+	now := time.Now()
+	if p.Clock != nil {
+		now = p.Clock.Now()
 	}
-	p.Rejections[instanceID][imageID] = reason
-	p.rejectedAt[imageID] = time.Now()
+	p.Denials[imageID] = rootvolume.Denial{Action: action, At: now}
 }
 
-func (p *RootVolumeProvider) Rejection(instanceID, imageID string) (string, bool) {
+func (p *RootVolumeProvider) Unauthorized(imageID string) (rootvolume.Denial, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	reason, ok := p.Rejections[instanceID][imageID]
-	return reason, ok
-}
-
-func (p *RootVolumeProvider) LastRejection(imageID string) time.Time {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.rejectedAt[imageID]
+	d, ok := p.Denials[imageID]
+	return d, ok
 }
 
 func (p *RootVolumeProvider) Failures(imageID string, since time.Time) int {

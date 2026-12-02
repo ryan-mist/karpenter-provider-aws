@@ -39,6 +39,10 @@ const (
 	ConditionTypeCapacityReservationsReady = "CapacityReservationsReady"
 	ConditionTypeValidationSucceeded       = "ValidationSucceeded"
 	ConditionTypePlacementGroupReady       = "PlacementGroupReady"
+	// ConditionTypeRootVolumeReplacementAuthorized reports whether the controller's role may make the calls an in-place
+	// root volume replacement needs. It is only set when amiDriftPolicy is ReplaceRootVolume, and it isn't part of
+	// Ready, so a missing swap permission never blocks launches.
+	ConditionTypeRootVolumeReplacementAuthorized = "RootVolumeReplacementAuthorized"
 )
 
 // Subnet contains resolved Subnet selector values utilized for node launch
@@ -95,8 +99,10 @@ const (
 	// InPlaceUpgradeReasonSnapshotNotReadable is set when the account can't create a volume from the AMI's root
 	// snapshot, or the AMI has no EBS root snapshot.
 	InPlaceUpgradeReasonSnapshotNotReadable = "SnapshotNotReadable"
-	// InPlaceUpgradeReasonPermissionDenied is set when a DryRun CreateReplaceRootVolumeTask toward the AMI, with the
-	// same parameters as the real call, fails with UnauthorizedOperation. The message names the denied action.
+	// InPlaceUpgradeReasonPermissionDenied is set when a call the swap needs is denied with UnauthorizedOperation: a
+	// DryRun CreateReplaceRootVolumeTask toward the AMI with the same parameters as the real call, a DryRun
+	// DescribeReplaceRootVolumeTasks or DescribeSnapshots, or a real CreateReplaceRootVolumeTask toward the AMI. The
+	// message names the denied action.
 	InPlaceUpgradeReasonPermissionDenied = "PermissionDenied"
 	// InPlaceUpgradeReasonUnknown is set when a check couldn't be completed. Nodes wait for a grace period instead of
 	// being replaced right away.
