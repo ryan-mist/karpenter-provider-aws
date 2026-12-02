@@ -80,10 +80,20 @@ cat << EOF > controller-policy.json
             "Resource": [
                 "arn:${AWS_PARTITION}:ec2:*::image/*",
                 "arn:${AWS_PARTITION}:ec2:*::snapshot/*",
-                "arn:${AWS_PARTITION}:ec2:*:${AWS_ACCOUNT_ID}:volume/*",
-                "arn:${AWS_PARTITION}:ec2:*:${AWS_ACCOUNT_ID}:replace-root-volume-task/*"
+                "arn:${AWS_PARTITION}:ec2:*:${AWS_ACCOUNT_ID}:volume/*"
             ],
             "Sid": "EC2RootVolumeReplacementResources"
+        },
+        {
+            "Action": "ec2:CreateReplaceRootVolumeTask",
+            "Condition": {
+                "StringLike": {
+                    "aws:RequestTag/karpenter.sh/nodepool": "*"
+                }
+            },
+            "Effect": "Allow",
+            "Resource": "arn:${AWS_PARTITION}:ec2:*:${AWS_ACCOUNT_ID}:replace-root-volume-task/*",
+            "Sid": "ConditionalEC2RootVolumeReplacementTask"
         },
         {
             "Effect": "Allow",

@@ -167,7 +167,7 @@ Resources:
               }
             },
             {
-              "Sid": "AllowScopedRootVolumeReplacement",
+              "Sid": "AllowScopedReplaceRootVolume",
               "Effect": "Allow",
               "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:*:instance/*",
               "Action": "ec2:CreateReplaceRootVolumeTask",
@@ -181,25 +181,43 @@ Resources:
               }
             },
             {
-              "Sid": "AllowRootVolumeReplacementResources",
+              "Sid": "AllowReplaceRootVolumeResources",
               "Effect": "Allow",
               "Resource": [
                 "arn:${AWS::Partition}:ec2:${AWS::Region}::image/*",
                 "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*",
-                "arn:${AWS::Partition}:ec2:${AWS::Region}:*:volume/*",
-                "arn:${AWS::Partition}:ec2:${AWS::Region}:*:replace-root-volume-task/*"
+                "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
               ],
               "Action": "ec2:CreateReplaceRootVolumeTask"
             },
             {
-              "Sid": "AllowScopedRootVolumeReplacementTagging",
+              "Sid": "AllowScopedReplaceRootVolumeTaskWithTags",
               "Effect": "Allow",
-              "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:*:replace-root-volume-task/*",
+              "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+              "Action": "ec2:CreateReplaceRootVolumeTask",
+              "Condition": {
+                "StringEquals": {
+                  "aws:RequestTag/kubernetes.io/cluster/${ClusterName}": "owned",
+                  "aws:RequestTag/eks:eks-cluster-name": "${ClusterName}"
+                },
+                "StringLike": {
+                  "aws:RequestTag/karpenter.sh/nodepool": "*"
+                }
+              }
+            },
+            {
+              "Sid": "AllowScopedReplaceRootVolumeTaskTagging",
+              "Effect": "Allow",
+              "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
               "Action": "ec2:CreateTags",
               "Condition": {
                 "StringEquals": {
                   "aws:RequestTag/kubernetes.io/cluster/${ClusterName}": "owned",
+                  "aws:RequestTag/eks:eks-cluster-name": "${ClusterName}",
                   "ec2:CreateAction": "CreateReplaceRootVolumeTask"
+                },
+                "StringLike": {
+                  "aws:RequestTag/karpenter.sh/nodepool": "*"
                 }
               }
             }
