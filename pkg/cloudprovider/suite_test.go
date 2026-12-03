@@ -494,7 +494,7 @@ var _ = Describe("CloudProvider", func() {
 			}
 		})
 		DescribeTable("should resolve AcceleratedHardwareReady by reason",
-			func(reason string, elapsed time.Duration, action corecloudprovider.RepairAction, terminationGracePeriod time.Duration, fallback bool) {
+			func(reason string, elapsed time.Duration, action corecloudprovider.DisruptionAction, terminationGracePeriod time.Duration, fallback bool) {
 				result := evaluate("AcceleratedHardwareReady", corev1.ConditionFalse, reason, elapsed)
 				Expect(result.Action).To(Equal(action))
 				if action == "" {
@@ -503,7 +503,7 @@ var _ = Describe("CloudProvider", func() {
 				Expect(lo.FromPtr(result.TerminationGracePeriod)).To(Equal(terminationGracePeriod))
 				Expect(result.Fallback).To(Equal(fallback))
 			},
-			Entry("reboot-clearable XID within toleration", "NvidiaXID48Error", 9*time.Minute, corecloudprovider.RepairAction(""), time.Duration(0), false),
+			Entry("reboot-clearable XID within toleration", "NvidiaXID48Error", 9*time.Minute, corecloudprovider.DisruptionAction(""), time.Duration(0), false),
 			Entry("reboot-clearable XID", "NvidiaXID48Error", 10*time.Minute, corecloudprovider.RebootNode, 5*time.Minute, false),
 			Entry("reboot-clearable XID past the fallback toleration", "NvidiaXID158Error", 31*time.Minute, corecloudprovider.RebootNode, 5*time.Minute, false),
 			Entry("reboot-clearable XID119", "NvidiaXID119Error", 10*time.Minute, corecloudprovider.RebootNode, 5*time.Minute, false),
@@ -514,13 +514,13 @@ var _ = Describe("CloudProvider", func() {
 			Entry("fatal XID142", "NvidiaXID142Error", 10*time.Minute, corecloudprovider.ReplaceNode, 5*time.Minute, false),
 			Entry("fatal XID151", "NvidiaXID151Error", 10*time.Minute, corecloudprovider.ReplaceNode, 5*time.Minute, false),
 			Entry("well-known XID without a family", "NvidiaXID13Error", 10*time.Minute, corecloudprovider.ReplaceNode, 10*time.Minute, true),
-			Entry("non-XID GPU fault within toleration", "NvidiaDoubleBitError", 9*time.Minute, corecloudprovider.RepairAction(""), time.Duration(0), false),
+			Entry("non-XID GPU fault within toleration", "NvidiaDoubleBitError", 9*time.Minute, corecloudprovider.DisruptionAction(""), time.Duration(0), false),
 			Entry("non-XID GPU fault", "NvidiaDoubleBitError", 10*time.Minute, corecloudprovider.ReplaceNode, 10*time.Minute, true),
-			Entry("DCGM fault", "DCGMDiagnosticFailure", 24*365*time.Hour, corecloudprovider.RepairAction(""), time.Duration(0), false),
+			Entry("DCGM fault", "DCGMDiagnosticFailure", 24*365*time.Hour, corecloudprovider.DisruptionAction(""), time.Duration(0), false),
 			Entry("DCGM fault naming a fatal XID", "DCGMXID79Error", 10*time.Minute, corecloudprovider.ReplaceNode, 5*time.Minute, false),
 		)
 		DescribeTable("should resolve AcceleratedHardwareReady=Unknown by reason",
-			func(reason string, action corecloudprovider.RepairAction, fallback bool) {
+			func(reason string, action corecloudprovider.DisruptionAction, fallback bool) {
 				Expect(evaluate("AcceleratedHardwareReady", corev1.ConditionUnknown, reason, 9*time.Minute).Action).To(BeEmpty())
 				result := evaluate("AcceleratedHardwareReady", corev1.ConditionUnknown, reason, 10*time.Minute)
 				Expect(result.Action).To(Equal(action))
@@ -531,7 +531,7 @@ var _ = Describe("CloudProvider", func() {
 			Entry("Fabric Manager not started", "FabricManagerNotStarted", corecloudprovider.RebootNode, false),
 			Entry("fatal XID", "NvidiaXID79Error", corecloudprovider.ReplaceNode, false),
 			Entry("non-XID GPU fault", "NvidiaDoubleBitError", corecloudprovider.ReplaceNode, true),
-			Entry("DCGM fault", "DCGMDiagnosticFailure", corecloudprovider.RepairAction(""), false),
+			Entry("DCGM fault", "DCGMDiagnosticFailure", corecloudprovider.DisruptionAction(""), false),
 		)
 		It("should replace reboot-clearable XIDs on the same timing without RebootForRepair", func() {
 			matcher = newMatcher(false)

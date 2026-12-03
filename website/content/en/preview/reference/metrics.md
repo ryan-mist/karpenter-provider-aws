@@ -1096,6 +1096,7 @@ Total number of errors returned from CloudProvider calls.
     - `NodeClaimNotFoundError` — The NodeClaim's backing instance was not found.
     - `NodeClassNotReadyError` — The referenced NodeClass is not yet ready.
     - `InsufficientCapacityError` — The cloud provider had insufficient capacity to fulfill the request.
+    - `DriftOperationInProgressError` — An in-place operation the cloud provider started to resolve the NodeClaim's drift is still running. This is expected during in-place rollouts.
     - `unknown` — An error that does not match a well-known CloudProvider error category.
   - `nodepool` — The name of the NodePool that owns the resource.
 
