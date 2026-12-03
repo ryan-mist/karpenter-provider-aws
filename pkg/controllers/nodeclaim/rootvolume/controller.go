@@ -44,8 +44,8 @@ import (
 )
 
 const (
-	// Window is how long after the Rebooting condition goes terminal the controller keeps looking for the task
-	// result. The reboot lifecycle can finish (new boot ID) before EC2 marks the task terminal.
+	// Window is how long after the Rebooting condition goes terminal, or after the task finishes, the controller keeps
+	// looking for the task result. The reboot lifecycle can finish (new boot ID) before EC2 marks the task terminal.
 	Window = rootvolume.Window
 	// PollInterval is how often an unfinished task is re-read.
 	PollInterval = 10 * time.Second
@@ -79,7 +79,7 @@ func NewController(kubeClient client.Client, cloudProvider cloudprovider.CloudPr
 func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim) (reconcile.Result, error) {
 	ctx = injection.WithControllerName(ctx, "nodeclaim.rootvolume")
 	// Requeues bypass the predicate, so check again; this is also where the window closes
-	if !InScope(nodeClaim, c.clk.Now()) {
+	if !InScope(nodeClaim, c.clk.Now(), c.cached(nodeClaim)) {
 		return reconcile.Result{}, nil
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("Node", klog.KRef("", nodeClaim.Status.NodeName), "provider-id", nodeClaim.Status.ProviderID))
@@ -89,7 +89,7 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 		log.FromContext(ctx).Error(err, "failed parsing instance id")
 		return reconcile.Result{}, nil
 	}
-	since, _ := rootvolume.LookupSince(nodeClaim, c.clk.Now())
+	since, _ := rootvolume.LookupSince(nodeClaim, c.clk.Now(), c.cached(nodeClaim))
 	task, err := c.provider.Latest(ctx, id, since)
 	if err != nil {
 		return reconcile.Result{}, err
@@ -149,7 +149,8 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Named("nodeclaim.rootvolume").
 		For(&karpv1.NodeClaim{}, builder.WithPredicates(nodeclaim.IsManagedPredicateFuncs(c.cloudProvider))).
 		WithEventFilter(predicate.NewPredicateFuncs(func(o client.Object) bool {
-			return InScope(o.(*karpv1.NodeClaim), c.clk.Now())
+			nc := o.(*karpv1.NodeClaim)
+			return InScope(nc, c.clk.Now(), c.cached(nc))
 		})).
 		// Concurrent reconciles let the describe batcher coalesce lookups across NodeClaims
 		WithOptions(controller.Options{
@@ -159,13 +160,25 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Complete(reconcile.AsReconciler(m.GetClient(), c))
 }
 
+// cached reads the NodeClaim's instance from the provider's cache for LookupSince.
+func (c *Controller) cached(nodeClaim *karpv1.NodeClaim) rootvolume.CachedTask {
+	return func() (*rootvolume.Task, bool) {
+		id, err := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
+		if err != nil {
+			return nil, true
+		}
+		return c.provider.Cached(id)
+	}
+}
+
 // InScope returns whether the NodeClaim may have a replace root volume task whose result is not yet reflected: it is
-// launched, not deleting, and either rebooting or finished rebooting within Window. Any reboot reason qualifies, since
-// the reboot lifecycle does not record which kind of reboot it ran.
-func InScope(nc *karpv1.NodeClaim, now time.Time) bool {
+// launched, not deleting, and in rootvolume.LookupSince's scope, which includes every NodeClaim whose latest
+// Karpenter task hasn't finished. Any reboot reason qualifies, since the reboot lifecycle does not record which kind
+// of reboot it ran.
+func InScope(nc *karpv1.NodeClaim, now time.Time, cached rootvolume.CachedTask) bool {
 	if !nc.DeletionTimestamp.IsZero() || nc.Status.ProviderID == "" || !nc.StatusConditions().Get(karpv1.ConditionTypeLaunched).IsTrue() {
 		return false
 	}
-	_, ok := rootvolume.LookupSince(nc, now)
+	_, ok := rootvolume.LookupSince(nc, now, cached)
 	return ok
 }

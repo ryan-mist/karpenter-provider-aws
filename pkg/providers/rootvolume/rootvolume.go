@@ -289,6 +289,18 @@ func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Tas
 	}
 }
 
+func (p *DefaultProvider) Cached(instanceID string) (*Task, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gc()
+	inst, ok := p.instances[instanceID]
+	if !ok {
+		return nil, false
+	}
+	inst.lastAccess = p.clk.Now()
+	return p.latestLocked(inst), !inst.checkedAt.IsZero() || inst.taskIDs.Len() > 0
+}
+
 // describeDenied reports whether DescribeReplaceRootVolumeTasks was denied within describeDeniedBackoff.
 func (p *DefaultProvider) describeDenied() bool {
 	p.mu.Lock()

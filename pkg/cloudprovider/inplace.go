@@ -102,7 +102,7 @@ func (e *inPlaceChecksIncompleteError) Error() string {
 type rootVolumeTask struct {
 	// task is the latest task, or nil when there is none or the NodeClaim is out of scope
 	task *rootvolume.Task
-	// inScope is set when the NodeClaim is rebooting or finished rebooting within rootvolume.Window
+	// inScope is set when the NodeClaim is in rootvolume.LookupSince's scope
 	inScope bool
 	// rebooting is set while the NodeClaim's Rebooting condition is True
 	rebooting bool
@@ -123,21 +123,32 @@ func taskInProgressError(task *rootvolume.Task) error {
 	return cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State))
 }
 
-// lookupRootVolumeTask reads the instance's latest Karpenter task when the NodeClaim is rebooting or finished rebooting
-// within rootvolume.Window, on any EC2NodeClass. Other NodeClaims make no call: they never had a task, or its result
-// is already in status.imageID.
+// lookupRootVolumeTask reads the instance's latest Karpenter task when the NodeClaim is in rootvolume.LookupSince's
+// scope, on any EC2NodeClass. Other NodeClaims make no call: they never had a task, or its result is already in
+// status.imageID.
 func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *karpv1.NodeClaim) (rootVolumeTask, error) {
-	since, ok := rootvolume.LookupSince(nodeClaim, c.clk.Now())
+	instanceID, parseErr := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
+	now := c.clk.Now()
+	since, ok := rootvolume.LookupSince(nodeClaim, now, func() (*rootvolume.Task, bool) {
+		if parseErr != nil {
+			return nil, false
+		}
+		return c.rootVolumeProvider.Cached(instanceID)
+	})
 	if !ok {
 		return rootVolumeTask{}, nil
 	}
-	instanceID, err := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
-	if err != nil {
-		return rootVolumeTask{}, err
+	if parseErr != nil {
+		return rootVolumeTask{}, parseErr
 	}
 	task, err := c.rootVolumeProvider.Latest(ctx, instanceID, since)
 	if err != nil {
 		return rootVolumeTask{}, fmt.Errorf("getting root volume replacement task, %w", err)
+	}
+	// A read for an instance the cache didn't know can find a task that finished long ago. Apply the scope to what
+	// was read, so the answer doesn't depend on whether this process read the instance before.
+	if _, ok := rootvolume.LookupSince(nodeClaim, now, func() (*rootvolume.Task, bool) { return task, true }); !ok {
+		return rootVolumeTask{}, nil
 	}
 	return rootVolumeTask{
 		task:      task,
