@@ -295,7 +295,7 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.N
 	if _, ok := c.rootVolumeProvider.Unauthorized(target.ID); ok {
 		// EC2 just refused a real swap toward the AMI. The EC2NodeClass reports it on its next reconcile; until then,
 		// no other node is drained for a swap that would be refused the same way.
-		return v1.InPlaceUpgradeReasonPermissionDenied, nil
+		return v1.InPlaceUpgradeReasonUnauthorized, nil
 	}
 	switch {
 	case target.InPlaceUpgrade == nil:

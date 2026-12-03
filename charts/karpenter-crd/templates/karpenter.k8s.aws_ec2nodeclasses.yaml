@@ -714,7 +714,9 @@ spec:
                             format: date-time
                             type: string
                           message:
-                            description: Message says which check couldn't complete when Reason is Unknown.
+                            description: |-
+                              Message says which check couldn't complete when Reason is Unknown, and which call was denied when Reason is
+                              Unauthorized.
                             type: string
                           reason:
                             description: Reason names the check that failed when Supported is false.

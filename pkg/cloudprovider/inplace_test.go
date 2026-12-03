@@ -407,11 +407,11 @@ var _ = Describe("In-place AMI drift", func() {
 				Entry("product codes", v1.InPlaceUpgradeReasonProductCodes),
 				Entry("snapshot", v1.InPlaceUpgradeReasonSnapshotNotReadable),
 				Entry("family", v1.InPlaceUpgradeReasonUnsupportedAMIFamily),
-				Entry("permission dry run", v1.InPlaceUpgradeReasonPermissionDenied),
+				Entry("permission dry run", v1.InPlaceUpgradeReasonUnauthorized),
 			)
 			It("should replace as soon as EC2 refused a real swap toward the target, before the EC2NodeClass reports it", func() {
 				rootVolumes.RecordUnauthorized(newStandardAMI, "ec2:CreateReplaceRootVolumeTask")
-				expectFallback(v1.InPlaceUpgradeReasonPermissionDenied)
+				expectFallback(v1.InPlaceUpgradeReasonUnauthorized)
 				// Other targets are unaffected.
 				useInstanceType("g4dn.8xlarge", oldNvidiaAMI)
 				apply()
@@ -814,7 +814,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 			drainEvents()
 			nodeClaim = drifting
-			expectFallback(v1.InPlaceUpgradeReasonPermissionDenied)
+			expectFallback(v1.InPlaceUpgradeReasonUnauthorized)
 		})
 	})
 
@@ -934,7 +934,7 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 		It("should fail the reboot when EC2 refused a real swap toward the target since the commit", func() {
 			rootVolumes.RecordUnauthorized(newStandardAMI, "ec2:CreateReplaceRootVolumeTask")
-			expectRebootFailed(v1.InPlaceUpgradeReasonPermissionDenied)
+			expectRebootFailed(v1.InPlaceUpgradeReasonUnauthorized)
 			Expect(rootVolumes.CreateCalls).To(BeEmpty())
 		})
 		It("should retry while the target AMI's checks are pending", func() {
@@ -983,7 +983,7 @@ var _ = Describe("In-place AMI drift", func() {
 			_ = other.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
 			_ = other.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
 			nodeClaim = other
-			expectFallback(v1.InPlaceUpgradeReasonPermissionDenied)
+			expectFallback(v1.InPlaceUpgradeReasonUnauthorized)
 		})
 		DescribeTable("should retry transient EC2 errors",
 			func(err error) {
