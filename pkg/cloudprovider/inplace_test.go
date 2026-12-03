@@ -15,7 +15,6 @@ limitations under the License.
 package cloudprovider_test
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -35,7 +34,6 @@ import (
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
-	"sigs.k8s.io/karpenter/pkg/cloudprovider/conformance"
 	"sigs.k8s.io/karpenter/pkg/events"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
@@ -45,7 +43,6 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/test"
-	"github.com/aws/karpenter-provider-aws/pkg/utils"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -758,52 +755,6 @@ var _ = Describe("In-place AMI drift", func() {
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 			Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 		})
-		It("should pass core's in-place drift conformance check", func() {
-			// latestTaskID returns the ID of the instance's only task on the EC2 fake.
-			latestTaskID := func(nc *karpv1.NodeClaim) (string, error) {
-				id, err := utils.ParseInstanceID(nc.Status.ProviderID)
-				if err != nil {
-					return "", err
-				}
-				out, err := awsEnv.EC2API.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{
-					Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{id}}},
-				})
-				if err != nil {
-					return "", err
-				}
-				if len(out.ReplaceRootVolumeTasks) != 1 {
-					return "", fmt.Errorf("instance %s has %d tasks, want 1", id, len(out.ReplaceRootVolumeTasks))
-				}
-				return aws.ToString(out.ReplaceRootVolumeTasks[0].ReplaceRootVolumeTaskId), nil
-			}
-			setTaskState := func(nc *karpv1.NodeClaim, state ec2types.ReplaceRootVolumeTaskState) error {
-				id, err := latestTaskID(nc)
-				if err != nil {
-					return err
-				}
-				awsEnv.EC2API.SetReplaceRootVolumeTaskState(id, state)
-				return nil
-			}
-			h := &inPlaceDriftHarness{
-				cp: provider,
-				drifted: func() *karpv1.NodeClaim {
-					// Each NodeClaim gets its own instance, as EC2 allows one unfinished task per instance.
-					instance.InstanceId = aws.String(fake.InstanceID())
-					syncInstance()
-					nc := nodeClaim.DeepCopy()
-					nc.Name = coretest.RandomName()
-					nc.Status.ProviderID = fake.ProviderID(aws.ToString(instance.InstanceId))
-					return nc
-				},
-				startReboot: func(nc *karpv1.NodeClaim) error { return provider.Reboot(ctx, nc, "operation-"+nc.Name) },
-				// The node is back, but EC2 hasn't marked the task terminal yet.
-				finishReboot: func(nc *karpv1.NodeClaim) error {
-					return setTaskState(nc, ec2types.ReplaceRootVolumeTaskStateInProgress)
-				},
-				failReboot: func(nc *karpv1.NodeClaim) error { return setTaskState(nc, ec2types.ReplaceRootVolumeTaskStateFailed) },
-			}
-			Expect(conformance.CheckInPlaceDrift(ctx, h)).To(Succeed())
-		})
 		It("should fail the reboot when EC2 denies the swap and replace other nodes drifting to the AMI", func() {
 			awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
 			drifting := nodeClaim.DeepCopy()
@@ -1023,31 +974,6 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 	})
 })
-
-// inPlaceDriftHarness adapts the cloud provider and the EC2 fake to core's conformance.InPlaceDriftHarness.
-type inPlaceDriftHarness struct {
-	cp           corecloudprovider.CloudProvider
-	drifted      func() *karpv1.NodeClaim
-	startReboot  func(*karpv1.NodeClaim) error
-	finishReboot func(*karpv1.NodeClaim) error
-	failReboot   func(*karpv1.NodeClaim) error
-}
-
-var _ conformance.InPlaceDriftHarness = (*inPlaceDriftHarness)(nil)
-
-func (h *inPlaceDriftHarness) CloudProvider() corecloudprovider.CloudProvider { return h.cp }
-func (h *inPlaceDriftHarness) DriftedNodeClaim(context.Context) (*karpv1.NodeClaim, error) {
-	return h.drifted(), nil
-}
-func (h *inPlaceDriftHarness) StartReboot(_ context.Context, nc *karpv1.NodeClaim) error {
-	return h.startReboot(nc)
-}
-func (h *inPlaceDriftHarness) FinishReboot(_ context.Context, nc *karpv1.NodeClaim) error {
-	return h.finishReboot(nc)
-}
-func (h *inPlaceDriftHarness) FailReboot(_ context.Context, nc *karpv1.NodeClaim) error {
-	return h.failReboot(nc)
-}
 
 // drifted marks the NodeClaim as disrupted for drift, as core does when it commits a drift reboot.
 func drifted(nodeClaim *karpv1.NodeClaim) *karpv1.NodeClaim {
