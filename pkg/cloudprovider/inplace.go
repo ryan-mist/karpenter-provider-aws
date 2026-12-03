@@ -116,6 +116,13 @@ func (r rootVolumeTask) ofThisReboot() bool {
 	return r.rebooting && r.task != nil && !r.task.StartTime.Before(r.since)
 }
 
+// taskInProgressError is GetDriftStatus's answer while a task Karpenter created hasn't finished, in any state that
+// isn't terminal (pending, in-progress, failing, failing-detached, or a state this version doesn't know). Core keeps
+// the NodeClaim's drift state and commits no other disruption for it until the task ends.
+func taskInProgressError(task *rootvolume.Task) error {
+	return cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State))
+}
+
 // lookupRootVolumeTask reads the instance's latest Karpenter task when the NodeClaim is rebooting or finished rebooting
 // within rootvolume.Window, on any EC2NodeClass. Other NodeClaims make no call: they never had a task, or its result
 // is already in status.imageID.
@@ -175,9 +182,12 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 
 // evaluateInPlace computes every drift reason and, when AMI drift is the only one, whether the node can move to the
 // target AMI in place. It makes no EC2 calls beyond the cached instance, cached image attributes and the task in rv.
-// It returns an error when the answer has to wait: an in-place replacement's outcome isn't known yet, a check hasn't
-// completed, or the instance is in a zonally shifted availability zone. Errors make core skip the NodeClaim for this
-// pass rather than replace it.
+// It returns an error when the answer has to wait, and core skips the NodeClaim for this pass rather than replace it:
+//   - a *DriftOperationInProgressError while the outcome of an in-place replacement Karpenter started isn't confirmed
+//   - a plain error when no operation is running and something else holds the answer: an EC2 or Kubernetes read
+//     failed, the target AMI's checks haven't run or are Unknown within InPlaceUpgradeUnknownGracePeriod, or the
+//     instance is in a zonally shifted availability zone. These waits are not an operation Karpenter started, so they
+//     stay visible as errors.
 //
 // When token is set (from Reboot) and the instance's latest task carries it, the operation already created its task
 // and evaluateInPlace returns joinImageID so the caller adopts it.
@@ -196,11 +206,11 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 		case token != "" && task != nil && task.Token == token:
 			return inPlaceEvaluation{joinImageID: task.ImageID}, nil
 		case task != nil && !task.Terminal():
-			return inPlaceEvaluation{}, fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State)
+			return inPlaceEvaluation{}, taskInProgressError(task)
 		case token == "" && rv.rebooting && !rv.ofThisReboot():
 			// The reboot may be swapping the root volume and not have created its task yet. Its outcome is only known
 			// once this reboot's task finishes, or the reboot ends.
-			return inPlaceEvaluation{}, fmt.Errorf("node is rebooting, waiting for its root volume replacement outcome")
+			return inPlaceEvaluation{}, cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("node is rebooting, waiting for its root volume replacement outcome"))
 		case task == nil:
 		case task.Succeeded() && task.ImageID != "":
 			imageID = task.ImageID
