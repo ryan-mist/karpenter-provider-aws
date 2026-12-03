@@ -149,6 +149,17 @@ func (p *RootVolumeProvider) Latest(_ context.Context, instanceID string, since 
 	return lo.MaxBy(ours, func(a, b *rootvolume.Task) bool { return a.StartTime.After(b.StartTime) }), nil
 }
 
+// Cached returns the instance's latest Karpenter task. The fake always knows every instance.
+func (p *RootVolumeProvider) Cached(instanceID string) (*rootvolume.Task, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ours := lo.Filter(p.tasks[instanceID], func(t *rootvolume.Task, _ int) bool { return t.Ours() })
+	if len(ours) == 0 {
+		return nil, true
+	}
+	return lo.MaxBy(ours, func(a, b *rootvolume.Task) bool { return a.StartTime.After(b.StartTime) }), true
+}
+
 func (p *RootVolumeProvider) RecordUnauthorized(imageID, action string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

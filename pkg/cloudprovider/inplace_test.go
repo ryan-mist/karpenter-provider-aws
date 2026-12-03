@@ -598,6 +598,22 @@ var _ = Describe("In-place AMI drift", func() {
 				rootVolumes.LatestError = fmt.Errorf("must not be called")
 				expectRebootNode()
 			})
+			It("should keep waiting on a task stuck past the window instead of draining the node again", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				rebootingSince(clk.Now().Add(-2 * rootvolume.Window))
+				t := task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailing, "token")
+				t.CompleteTime = time.Time{}
+				rootVolumes.AddTask(t)
+				expectInProgress("is failing")
+				// Once it fails toward the target, the node is replaced rather than swapped again.
+				t.State = ec2types.ReplaceRootVolumeTaskStateFailed
+				t.CompleteTime = clk.Now()
+				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
+				// The window after the task finished closes the scope.
+				clk.Step(rootvolume.Window)
+				rootVolumes.LatestError = fmt.Errorf("must not be called")
+				expectRebootNode()
+			})
 			It("should return an error while rebooting before the swap created its task", func() {
 				setRebooting(karpv1.RebootReasonRequested, metav1.ConditionTrue)
 				expectInProgress("waiting for its root volume replacement outcome")
@@ -697,6 +713,31 @@ var _ = Describe("In-place AMI drift", func() {
 			awsEnv.EC2API.DenyDescribeReplaceRootVolumeTasks(true)
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 			expectRebootNode()
+		})
+		It("should find a task still running from before a restart after the window, and not drain the node again", func() {
+			awsEnv.EC2API.PutReplaceRootVolumeTask(ec2types.ReplaceRootVolumeTask{
+				ReplaceRootVolumeTaskId: aws.String(fake.ReplaceRootVolumeTaskID()),
+				InstanceId:              instance.InstanceId,
+				ImageId:                 aws.String(newStandardAMI),
+				TaskState:               ec2types.ReplaceRootVolumeTaskStateInProgress,
+				StartTime:               aws.String(clk.Now().Add(-2 * rootvolume.Window).UTC().Format(time.RFC3339)),
+				Tags: []ec2types.Tag{
+					{Key: aws.String("kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName), Value: aws.String("owned")},
+					{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(rootvolume.Token("operation"))},
+				},
+			})
+			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+			rebootingSince(clk.Now().Add(-2 * rootvolume.Window))
+			expectInProgress("is in-progress")
+		})
+		It("should read a NodeClaim whose reboot ended before the window once, then use status.imageID", func() {
+			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+			rebootingSince(clk.Now().Add(-2 * rootvolume.Window))
+			expectRebootNode()
+			calls := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
+			Expect(calls).To(BeNumerically(">", 0))
+			expectRebootNode()
+			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
 		})
 		It("should swap with a tagged task and confirm it from the task once it succeeds", func() {
 			nodeClaim = drifted(nodeClaim)

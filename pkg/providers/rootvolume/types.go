@@ -84,6 +84,9 @@ type Provider interface {
 	// isn't authorized to describe tasks, the instance is treated as having no tasks beyond those Karpenter created
 	// in this process.
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
+	// Cached returns the instance's latest cached Karpenter task without calling EC2, and whether the cache knows the
+	// instance: its tasks were described in this process, or this process created one. It is what LookupSince reads.
+	Cached(instanceID string) (task *Task, known bool)
 	// RecordUnauthorized remembers that EC2 refused a real CreateReplaceRootVolumeTask toward imageID with
 	// UnauthorizedOperation naming action. Records are kept in memory for UnauthorizedTTL.
 	RecordUnauthorized(imageID, action string)
