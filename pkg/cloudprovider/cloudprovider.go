@@ -355,9 +355,10 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 // node, except AMI drift on an EC2NodeClass with amiDriftPolicy ReplaceRootVolume, which is resolved in place
 // with a reboot when it is the only drift and every in-place check passes.
 //
-// While the outcome of an in-place replacement isn't confirmed, it returns an error rather than an action, so core
-// neither reboots the node again nor reports it as not drifted: while the node is rebooting and its task hasn't
-// finished, and after the reboot while the task is still running. A succeeded task is confirmation even before
+// While the outcome of an in-place replacement isn't confirmed, it returns a *DriftOperationInProgressError rather than
+// an action, so core neither reboots the node again nor reports it as not drifted: while the node is rebooting and its
+// task hasn't finished, and after the reboot while the task is still running. Other waits, such as a zonal shift or
+// in-place checks that haven't completed, return plain errors. A succeeded task is confirmation even before
 // status.imageID is updated from it, on any EC2NodeClass, so switching the policy to ReplaceInstance right after a
 // swap doesn't replace the node.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
@@ -378,7 +379,7 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	switch task := rv.task; {
 	case task == nil:
 	case !task.Terminal():
-		return cloudprovider.DriftStatus{}, fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State)
+		return cloudprovider.DriftStatus{}, taskInProgressError(task)
 	case task.Succeeded() && task.ImageID != "" && task.ImageID != nodeClaim.Status.ImageID:
 		nodeClaim = nodeClaim.DeepCopy()
 		nodeClaim.Status.ImageID = task.ImageID
