@@ -1073,7 +1073,7 @@ The AMI checks are reported per AMI in [`status.amis`]({{< ref "#statusamis" >}}
 - The AMI family isn't `Custom` or a Windows family (`UnsupportedAMIFamily`). Karpenter can't tell which Kubernetes version a `Custom` AMI runs; custom AMIs built from AL2023 or Bottlerocket can set that `amiFamily` instead.
 - The AMI has no AWS Marketplace product codes (`ProductCodes`).
 - The account can create a volume from the AMI's root snapshot (`SnapshotNotReadable`). AMIs shared from another account need their snapshots shared too: launch permission on the AMI is not enough.
-- The controller's role may make the calls the replacement needs (`PermissionDenied`). See [Permissions](#permissions).
+- The controller is authorized to make the calls the replacement needs (`Unauthorized`). See [Permissions](#permissions).
 
 The node checks compare the AMI with the running instance. When one fails, Karpenter replaces the node and records an `InPlaceUpgradeFallback` event on the NodeClaim naming the check:
 
@@ -1096,7 +1096,7 @@ Karpenter drains the node, then checks again before starting the replacement, si
 - When the node is no longer drifted, for example because the EC2NodeClass was reverted, Karpenter reboots it without replacing the root volume.
 - When the node is still drifted but its root volume can't be replaced, because a check now fails, the policy was switched to `ReplaceInstance`, or EC2 rejects the replacement, the reboot fails and Karpenter replaces the drained node. The NodeClaim gets an `InPlaceUpgradeRebootFailed` event naming the cause.
 
-Once the replacement starts, the node counts against the `Drifted` [disruption budget]({{<ref "./disruption#nodepool-disruption-budgets" >}}) until it is initialized again, and Karpenter doesn't consider it for drift until the replacement's outcome is known.
+Once the replacement starts, the node counts against the `Drifted` [disruption budget]({{<ref "./disruption#nodepool-disruption-budgets" >}}) until it is initialized again, and Karpenter doesn't consider it for drift until the replacement's outcome is known: the NodeClaim keeps its `Drifted` condition and no other disruption is started for it while EC2 reports the replace root volume task as unfinished, however long that takes.
 When the replacement succeeds, Karpenter updates the NodeClaim's `status.imageID` to the new AMI and deletes the replaced root volume.
 When it fails and the instance boots its original root volume, Karpenter replaces the node through drift.
 When it fails and leaves the instance without a root volume, Karpenter replaces the node right away and records a `RootVolumeReplacementDetached` event.
@@ -1109,9 +1109,11 @@ Replacing root volumes requires additional IAM permissions, see [`AllowScopedRep
 Karpenter tags each replace root volume task like the instances it launches, so IAM policies can scope the task by the same tags.
 
 Before it drains any node, Karpenter checks the permissions with `DryRun` calls to `CreateReplaceRootVolumeTask`, against a running node of each AMI's architecture, and to `DescribeReplaceRootVolumeTasks` and `DescribeSnapshots`.
-The result is reported in the [`RootVolumeReplacementAuthorized`]({{< ref "#statusconditions" >}}) condition, and a denied call marks the AMIs it affects `PermissionDenied`, so drifted nodes are replaced instead.
+A denied call marks the AMIs it affects `Unauthorized` in [`status.amis`]({{< ref "#statusamis" >}}), with a `message` naming the call, so drifted nodes are replaced instead.
+When tagging the task is denied, the message names the missing tag-on-create permission (`ec2:CreateTags` for `CreateReplaceRootVolumeTask`).
+The checks only write `status.amis`, never an EC2NodeClass condition, so a missing permission never blocks launches.
 If EC2 denies a real replacement anyway, that node is replaced, and other nodes drifting to the same AMI are replaced instead of drained until the next check.
-With `--disable-dry-run`, the checks are skipped and the condition is `True`.
+With `--disable-dry-run`, the checks are skipped.
 
 ## spec.capacityReservationSelectorTerms
 
@@ -1999,7 +2001,7 @@ status:
 
 [`status.amis`]({{< ref "#statusamis" >}}) contains the resolved `id`, `name`, `requirements`, and the `deprecated` status of either the default AMIs for the [`spec.amiFamily`]({{< ref "#specamifamily" >}}) or the AMIs selected by the [`spec.amiSelectorTerms`]({{< ref "#specamiselectorterms" >}}) if this field is specified. The `deprecated` status will be shown for resolved AMIs that are deprecated.
 
-When [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume`, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which.
+When [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume`, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which. `Unauthorized` means the controller isn't authorized to make a call the replacement needs, and `message` names the call.
 
 ```yaml
 status:
@@ -2016,6 +2018,14 @@ status:
     inPlaceUpgrade:
       supported: false
       reason: SnapshotNotReadable
+      lastTransitionTime: "2026-12-01T10:00:00Z"
+  - id: ami-0ghi
+    name: custom-ami-amd64-nvidia
+    requirements: [...]
+    inPlaceUpgrade:
+      supported: false
+      reason: Unauthorized
+      message: Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask
       lastTransitionTime: "2026-12-01T10:00:00Z"
 ```
 
@@ -2161,7 +2171,6 @@ NodeClasses have the following status conditions:
 | ValidationSucceeded  | EC2NodeClass validation succeeded.                                                                                                                                                                                                |
 | PlacementGroupReady  | Referenced placement groups are discovered.                                                                                                                                                                                       |
 | CapacityReservationsReady | Referenced capacity reservations are discovered. Only present when the capacity reservation feature is enabled.                                                                                                                   |
-| RootVolumeReplacementAuthorized | The controller may make the calls an in-place root volume replacement needs. Only present when [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume`, and not part of `Ready`.                         |
 | Ready                | Top level condition that indicates if the nodeClass is ready. If any of the underlying conditions is `False` then this condition is set to `False` and `Message` on the condition indicates the dependency that was not resolved. |
 
 The following `ValidationSucceeded=False` reasons are specific to [`spec.kubelet`]({{< ref "#speckubelet" >}}):
@@ -2173,18 +2182,5 @@ The following `ValidationSucceeded=False` reasons are specific to [`spec.kubelet
 | KubeletExpressionInvalid            | A kubelet expression fails to compile or type-check.                                                                                                              |
 | UnsupportedKubeletConfiguration     | `spec.kubelet` sets a field the NodeClass's AMI family doesn't apply. See [AMI Family Support]({{< ref "#ami-family-support" >}}).                               |
 | KubeletExpressionEvaluationFailed   | A kubelet expression fails to evaluate, or produces an unusable value, for at least one known instance type.                                                     |
-
-The `RootVolumeReplacementAuthorized` condition has the following reasons:
-
-| Status    | Reason                                         | Description                                                                                          |
-|-----------|------------------------------------------------|------------------------------------------------------------------------------------------------------|
-| `True`    |                                                | Every permission check that ran passed.                                                              |
-| `True`    | `DryRunDisabled`                               | The checks are skipped because of `--disable-dry-run`.                                               |
-| `False`   | `CreateReplaceRootVolumeTaskAuthCheckFailed`   | `CreateReplaceRootVolumeTask`, or tagging the task, was denied. The message names the action and AMI. |
-| `False`   | `DescribeReplaceRootVolumeTasksAuthCheckFailed` | `DescribeReplaceRootVolumeTasks` was denied.                                                        |
-| `False`   | `DescribeSnapshotsAuthCheckFailed`             | `DescribeSnapshots` was denied.                                                                      |
-| `Unknown` | `NoRunningInstance`                            | There is no running node to check the permissions against yet.                                      |
-| `Unknown` | `AuthCheckIncomplete`                          | A check failed for another reason, such as throttling, and is retried.                               |
-| `Unknown` | `NoAMIToCheck`                                 | No AMI passed the other in-place checks, so there was nothing to check.                              |
 
 If a NodeClass is not ready, NodePools that reference it through their `nodeClassRef` will not be considered for scheduling.
