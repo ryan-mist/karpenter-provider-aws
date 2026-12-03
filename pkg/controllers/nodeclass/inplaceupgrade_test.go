@@ -589,10 +589,11 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 	})
 
 	Context("LastTransitionTime", func() {
-		lastTransition := func(id string) time.Time {
+		// lastTransition returns the LastTransitionTime of ami-amd64's in-place upgrade result
+		lastTransition := func() time.Time {
 			GinkgoHelper()
 			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-			ami, ok := lo.Find(nodeClass.Status.AMIs, func(a v1.AMI) bool { return a.ID == id })
+			ami, ok := lo.Find(nodeClass.Status.AMIs, func(a v1.AMI) bool { return a.ID == "ami-amd64" })
 			Expect(ok).To(BeTrue())
 			Expect(ami.InPlaceUpgrade).ToNot(BeNil())
 			Expect(ami.InPlaceUpgrade.LastTransitionTime).ToNot(BeNil())
@@ -601,38 +602,38 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		It("should record when the result was first reported", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			Expect(lastTransition("ami-amd64")).To(BeTemporally("~", awsEnv.Clock.Now(), time.Second))
+			Expect(lastTransition()).To(BeTemporally("~", awsEnv.Clock.Now(), time.Second))
 		})
 		It("should keep the time while the result is unchanged, including across a controller restart", func() {
 			snapshotAPI.Error = fmt.Errorf("throttled")
 			ExpectApplied(ctx, env.Client, nodeClass)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			first := lastTransition("ami-amd64")
+			first := lastTransition()
 			awsEnv.Clock.Step(10 * time.Minute)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			Expect(lastTransition("ami-amd64")).To(BeTemporally("==", first))
+			Expect(lastTransition()).To(BeTemporally("==", first))
 			// A new controller has no in-memory state; the time comes from the status.
 			awsEnv.Clock.Step(10 * time.Minute)
 			ExpectObjectReconciled(ctx, env.Client, newController(nodeclass.WithSnapshotAPI(snapshotAPI)), nodeClass)
-			Expect(lastTransition("ami-amd64")).To(BeTemporally("==", first))
+			Expect(lastTransition()).To(BeTemporally("==", first))
 			Expect(inPlaceUpgrade("ami-amd64").Reason).To(Equal(v1.InPlaceUpgradeReasonUnknown))
 		})
 		It("should move the time when the result changes", func() {
 			snapshotAPI.Error = fmt.Errorf("throttled")
 			ExpectApplied(ctx, env.Client, nodeClass)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			first := lastTransition("ami-amd64")
+			first := lastTransition()
 			awsEnv.Clock.Step(20 * time.Minute)
 			snapshotAPI.Error = nil
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64").Supported).To(BeTrue())
-			Expect(lastTransition("ami-amd64")).To(BeTemporally("~", first.Add(20*time.Minute), time.Second))
+			Expect(lastTransition()).To(BeTemporally("~", first.Add(20*time.Minute), time.Second))
 		})
 		It("should keep the time across the AMI reconciler rebuilding status.amis", func() {
 			snapshotAPI.Error = fmt.Errorf("throttled")
 			ExpectApplied(ctx, env.Client, nodeClass)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			first := lastTransition("ami-amd64")
+			first := lastTransition()
 			awsEnv.Clock.Step(5 * time.Minute)
 			awsEnv.AMICache.Flush()
 			_, err := nodeclass.NewAMIReconciler(awsEnv.Clock, awsEnv.AMIProvider).Reconcile(ctx, nodeClass)
