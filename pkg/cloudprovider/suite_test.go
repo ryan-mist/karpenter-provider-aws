@@ -90,6 +90,7 @@ var cluster *state.Cluster
 var fakeClock *clock.FakeClock
 var recorder events.Recorder
 var testCABundle = lo.ToPtr("test-ca-bundle")
+var rootVolumeProvider *fake.RootVolumeProvider
 
 func TestAWS(t *testing.T) {
 	ctx = TestContextWithLogger(t)
@@ -109,8 +110,9 @@ var _ = BeforeSuite(func() {
 	awsEnv = test.NewEnvironment(ctx, env)
 	fakeClock = clock.NewFakeClock(time.Now())
 	recorder = events.NewRecorder(&record.FakeRecorder{})
+	rootVolumeProvider = fake.NewRootVolumeProvider()
 	cloudProvider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, recorder,
-		env.Client, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore, lo.ToPtr("test-ca-bundle"))
+		env.Client, awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore, lo.ToPtr("test-ca-bundle"), rootVolumeProvider)
 	cluster = state.NewCluster(fakeClock, env.Client, cloudProvider)
 	prov = provisioning.NewProvisioner(env.Client, recorder, cloudProvider, cluster, fakeClock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client), prediction.NewStore(env.Client))
 })
@@ -126,6 +128,7 @@ var _ = BeforeEach(func() {
 
 	cluster.Reset()
 	awsEnv.Reset()
+	rootVolumeProvider.Reset()
 })
 
 var _ = AfterEach(func() {
@@ -349,7 +352,7 @@ var _ = Describe("CloudProvider", func() {
 			eventRecorder = coretest.NewEventRecorder()
 			provider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, eventRecorder, env.Client, awsEnv.AMIProvider,
 				awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore,
-				lo.ToPtr("test-ca-bundle"))
+				lo.ToPtr("test-ca-bundle"), nil)
 		})
 		DescribeTable("should warn when a requirement uses a managed node group label",
 			func(key string, operator corev1.NodeSelectorOperator, hint string, values ...string) {
@@ -400,7 +403,7 @@ var _ = Describe("CloudProvider", func() {
 		newCloudProvider := func(opts ...cloudprovider.Option) *cloudprovider.CloudProvider {
 			return cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, recorder, env.Client, awsEnv.AMIProvider,
 				awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore,
-				lo.ToPtr("test-ca-bundle"), opts...)
+				lo.ToPtr("test-ca-bundle"), nil, opts...)
 		}
 		It("should return the 1.14 repair policies with WithLegacyRepairPolicies", func() {
 			replace := func(conditionType corev1.NodeConditionType, status corev1.ConditionStatus, toleration time.Duration) corecloudprovider.RepairPolicy {
@@ -436,7 +439,7 @@ var _ = Describe("CloudProvider", func() {
 				}))
 				awsCloudProvider := cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, recorder, env.Client, awsEnv.AMIProvider,
 					awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore,
-					testCABundle, cloudprovider.WithLegacyRepairPolicies(legacyNodeRepair), cloudprovider.WithRebootForRepair(rebootForRepair))
+					testCABundle, nil, cloudprovider.WithLegacyRepairPolicies(legacyNodeRepair), cloudprovider.WithRebootForRepair(rebootForRepair))
 				overlayUndecoratedCloudProvider := metrics.Decorate(awsCloudProvider)
 				startupCloudProvider := overlay.Decorate(overlayUndecoratedCloudProvider, env.Client, awsEnv.InstanceTypeStore)
 
@@ -463,7 +466,7 @@ var _ = Describe("CloudProvider", func() {
 		newMatcher := func(rebootForRepair bool) *health.RepairPolicyMatcher {
 			provider := cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, recorder, env.Client, awsEnv.AMIProvider,
 				awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore,
-				lo.ToPtr("test-ca-bundle"), cloudprovider.WithRebootForRepair(rebootForRepair))
+				lo.ToPtr("test-ca-bundle"), nil, cloudprovider.WithRebootForRepair(rebootForRepair))
 			repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{NodeRepair: lo.ToPtr(true)}}))
 			m, err := health.NewRepairPolicyMatcher(repairCtx, provider)
 			Expect(err).ToNot(HaveOccurred())
@@ -491,7 +494,7 @@ var _ = Describe("CloudProvider", func() {
 			}
 		})
 		DescribeTable("should resolve AcceleratedHardwareReady by reason",
-			func(reason string, elapsed time.Duration, action corecloudprovider.RepairAction, terminationGracePeriod time.Duration, fallback bool) {
+			func(reason string, elapsed time.Duration, action corecloudprovider.DisruptionAction, terminationGracePeriod time.Duration, fallback bool) {
 				result := evaluate("AcceleratedHardwareReady", corev1.ConditionFalse, reason, elapsed)
 				Expect(result.Action).To(Equal(action))
 				if action == "" {
@@ -500,7 +503,7 @@ var _ = Describe("CloudProvider", func() {
 				Expect(lo.FromPtr(result.TerminationGracePeriod)).To(Equal(terminationGracePeriod))
 				Expect(result.Fallback).To(Equal(fallback))
 			},
-			Entry("reboot-clearable XID within toleration", "NvidiaXID48Error", 9*time.Minute, corecloudprovider.RepairAction(""), time.Duration(0), false),
+			Entry("reboot-clearable XID within toleration", "NvidiaXID48Error", 9*time.Minute, corecloudprovider.DisruptionAction(""), time.Duration(0), false),
 			Entry("reboot-clearable XID", "NvidiaXID48Error", 10*time.Minute, corecloudprovider.RebootNode, 5*time.Minute, false),
 			Entry("reboot-clearable XID past the fallback toleration", "NvidiaXID158Error", 31*time.Minute, corecloudprovider.RebootNode, 5*time.Minute, false),
 			Entry("reboot-clearable XID119", "NvidiaXID119Error", 10*time.Minute, corecloudprovider.RebootNode, 5*time.Minute, false),
@@ -511,13 +514,13 @@ var _ = Describe("CloudProvider", func() {
 			Entry("fatal XID142", "NvidiaXID142Error", 10*time.Minute, corecloudprovider.ReplaceNode, 5*time.Minute, false),
 			Entry("fatal XID151", "NvidiaXID151Error", 10*time.Minute, corecloudprovider.ReplaceNode, 5*time.Minute, false),
 			Entry("well-known XID without a family", "NvidiaXID13Error", 10*time.Minute, corecloudprovider.ReplaceNode, 10*time.Minute, true),
-			Entry("non-XID GPU fault within toleration", "NvidiaDoubleBitError", 9*time.Minute, corecloudprovider.RepairAction(""), time.Duration(0), false),
+			Entry("non-XID GPU fault within toleration", "NvidiaDoubleBitError", 9*time.Minute, corecloudprovider.DisruptionAction(""), time.Duration(0), false),
 			Entry("non-XID GPU fault", "NvidiaDoubleBitError", 10*time.Minute, corecloudprovider.ReplaceNode, 10*time.Minute, true),
-			Entry("DCGM fault", "DCGMDiagnosticFailure", 24*365*time.Hour, corecloudprovider.RepairAction(""), time.Duration(0), false),
+			Entry("DCGM fault", "DCGMDiagnosticFailure", 24*365*time.Hour, corecloudprovider.DisruptionAction(""), time.Duration(0), false),
 			Entry("DCGM fault naming a fatal XID", "DCGMXID79Error", 10*time.Minute, corecloudprovider.ReplaceNode, 5*time.Minute, false),
 		)
 		DescribeTable("should resolve AcceleratedHardwareReady=Unknown by reason",
-			func(reason string, action corecloudprovider.RepairAction, fallback bool) {
+			func(reason string, action corecloudprovider.DisruptionAction, fallback bool) {
 				Expect(evaluate("AcceleratedHardwareReady", corev1.ConditionUnknown, reason, 9*time.Minute).Action).To(BeEmpty())
 				result := evaluate("AcceleratedHardwareReady", corev1.ConditionUnknown, reason, 10*time.Minute)
 				Expect(result.Action).To(Equal(action))
@@ -528,7 +531,7 @@ var _ = Describe("CloudProvider", func() {
 			Entry("Fabric Manager not started", "FabricManagerNotStarted", corecloudprovider.RebootNode, false),
 			Entry("fatal XID", "NvidiaXID79Error", corecloudprovider.ReplaceNode, false),
 			Entry("non-XID GPU fault", "NvidiaDoubleBitError", corecloudprovider.ReplaceNode, true),
-			Entry("DCGM fault", "DCGMDiagnosticFailure", corecloudprovider.RepairAction(""), false),
+			Entry("DCGM fault", "DCGMDiagnosticFailure", corecloudprovider.DisruptionAction(""), false),
 		)
 		It("should replace reboot-clearable XIDs on the same timing without RebootForRepair", func() {
 			matcher = newMatcher(false)

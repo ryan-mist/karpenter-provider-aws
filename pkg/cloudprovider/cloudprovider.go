@@ -45,6 +45,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
@@ -56,6 +57,7 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instancetype"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/nvidiadra"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/placementgroup"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/securitygroup"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -76,6 +78,8 @@ type CloudProvider struct {
 	instanceTypeStore           *nodeoverlay.InstanceTypeStore
 	nvidiaDRAProvider           nvidiadra.Provider
 	efaDRAProvider              efadra.Provider
+	rootVolumeProvider          rootvolume.Provider
+	clk                         clock.Clock
 	legacyRepairPolicies        bool
 	rebootForRepair             bool
 	caBundle                    *string
@@ -92,6 +96,7 @@ func New(
 	placementGroupProvider placementgroup.Provider,
 	store *nodeoverlay.InstanceTypeStore,
 	caBundle *string,
+	rootVolumeProvider rootvolume.Provider,
 	opts ...Option,
 ) *CloudProvider {
 	c := &CloudProvider{
@@ -107,6 +112,8 @@ func New(
 		nvidiaDRAProvider:           nvidiadra.NewDefaultProvider(),
 		efaDRAProvider:              efadra.NewDefaultProvider(),
 		caBundle:                    caBundle,
+		rootVolumeProvider:          rootVolumeProvider,
+		clk:                         clock.RealClock{},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -122,6 +129,11 @@ type Option func(*CloudProvider)
 // conditions and timing as before.
 func WithLegacyRepairPolicies(enabled bool) Option {
 	return func(c *CloudProvider) { c.legacyRepairPolicies = enabled }
+}
+
+// WithClock sets the clock used to time in-place upgrade grace periods.
+func WithClock(clk clock.Clock) Option {
+	return func(c *CloudProvider) { c.clk = clk }
 }
 
 // WithRebootForRepair makes the reboot-clearable repair policies reboot the node in place instead of replacing it.
@@ -309,12 +321,29 @@ func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	return err
 }
 
+// Reboot restarts the instance. A reboot committed to resolve AMI drift on a ReplaceRootVolume EC2NodeClass replaces
+// the root volume from the target AMI instead. Such a reboot fails, so the drained node is replaced, when the node is
+// still drifted but its root volume can't be replaced, and plainly reboots when the drift is gone. Every other reboot,
+// including repair, is a plain RebootInstances.
 func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, operationID string) error {
 	id, err := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
 	if err != nil {
 		return fmt.Errorf("getting instance ID, %w", err)
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("id", id))
+	if c.rootVolumeProvider != nil && disruptionReason(nodeClaim) == karpv1.DisruptionReasonDrifted {
+		nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
+		if err != nil {
+			return err
+		}
+		switch {
+		case nodeClass == nil:
+		case nodeClass.ReplacesRootVolumeOnAMIDrift():
+			return c.replaceRootVolume(ctx, nodeClaim, nodeClass, id, operationID)
+		default:
+			return c.rebootAfterPolicyChange(ctx, nodeClaim, nodeClass, id, operationID)
+		}
+	}
 	return c.instanceProvider.Reboot(ctx, id, operationID)
 }
 
@@ -322,33 +351,88 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 	return nil
 }
 
+// GetDriftStatus reports AMI, subnet, security group and other NodeClass drift. Drift is resolved by replacing the
+// node, except AMI drift on an EC2NodeClass with amiDriftPolicy ReplaceRootVolume, which is resolved in place
+// with a reboot when it is the only drift and every in-place check passes.
+//
+// While the outcome of an in-place replacement isn't confirmed, it returns a *DriftOperationInProgressError rather than
+// an action, so core neither reboots the node again nor reports it as not drifted: while the node is rebooting and its
+// task hasn't finished, and after the reboot while the task is still running. Other waits, such as a zonal shift or
+// in-place checks that haven't completed, return plain errors. A succeeded task is confirmation even before
+// status.imageID is updated from it, on any EC2NodeClass, so switching the policy to ReplaceInstance right after a
+// swap doesn't replace the node.
+func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
+	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
+	if err != nil || nodeClass == nil {
+		return cloudprovider.NotDrifted, err
+	}
+	if c.rootVolumeProvider == nil {
+		return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+	}
+	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
+	if err != nil {
+		return cloudprovider.DriftStatus{}, err
+	}
+	if nodeClass.ReplacesRootVolumeOnAMIDrift() {
+		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, rv)
+	}
+	switch task := rv.task; {
+	case task == nil:
+	case !task.Terminal():
+		return cloudprovider.DriftStatus{}, taskInProgressError(task)
+	case task.Succeeded() && task.ImageID != "" && task.ImageID != nodeClaim.Status.ImageID:
+		nodeClaim = nodeClaim.DeepCopy()
+		nodeClaim.Status.ImageID = task.ImageID
+	}
+	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+}
+
+// replaceDriftStatus answers ReplaceNode for any drift.
+func (c *CloudProvider) replaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (cloudprovider.DriftStatus, error) {
+	reason, err := c.isNodeClassDrifted(ctx, nodeClaim, nodeClass)
+	if err != nil {
+		return cloudprovider.DriftStatus{}, err
+	}
+	if reason == "" {
+		return cloudprovider.NotDrifted, nil
+	}
+	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: reason}, nil
+}
+
+// IsDrifted returns the first drift reason for the NodeClaim, or "" when it has not drifted.
 func (c *CloudProvider) IsDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftReason, error) {
+	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
+	if err != nil || nodeClass == nil {
+		return "", err
+	}
+	return c.isNodeClassDrifted(ctx, nodeClaim, nodeClass)
+}
+
+// resolveDriftNodeClass returns the EC2NodeClass drift is evaluated against, or nil when the NodeClaim has no
+// NodePool or NodeClass to drift from.
+func (c *CloudProvider) resolveDriftNodeClass(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*v1.EC2NodeClass, error) {
 	// Not needed when GetInstanceTypes removes nodepool dependency
 	nodePoolName, ok := nodeClaim.Labels[karpv1.NodePoolLabelKey]
 	if !ok {
-		return "", nil
+		return nil, nil
 	}
 	nodePool := &karpv1.NodePool{}
 	if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: nodePoolName}, nodePool); err != nil {
-		return "", client.IgnoreNotFound(err)
+		return nil, client.IgnoreNotFound(err)
 	}
 	if nodePool.Spec.Template.Spec.NodeClassRef == nil {
-		return "", nil
+		return nil, nil
 	}
 	nodeClass, err := c.resolveNodeClassFromNodePool(ctx, nodePool)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			// We can't determine the drift status for the NodeClaim if we can no longer resolve the NodeClass
 			c.recorder.Publish(cloudproviderevents.NodePoolFailedToResolveNodeClass(nodePool))
-			return "", nil
+			return nil, nil
 		}
-		return "", fmt.Errorf("resolving nodeclass, %w", err)
+		return nil, fmt.Errorf("resolving nodeclass, %w", err)
 	}
-	driftReason, err := c.isNodeClassDrifted(ctx, nodeClaim, nodeClass)
-	if err != nil {
-		return "", err
-	}
-	return driftReason, nil
+	return nodeClass, nil
 }
 
 // Name returns the CloudProvider implementation name.

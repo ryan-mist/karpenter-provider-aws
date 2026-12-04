@@ -694,6 +694,47 @@ If you have an EC2 instance get launched that is stuck in pending and ultimately
 
 This means that your CNI plugin is out of date. You can find instructions on how to update your plugin [here](https://docs.aws.amazon.com/eks/latest/userguide/managing-vpc-cni.html).
 
+### Node doesn't become Ready after its root volume is replaced
+
+On older AL2023 AMIs, a node with an instance-store RAID0 array (`instanceStorePolicy: RAID0`) doesn't rejoin the cluster after [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftpolicy" >}}) replaces its root volume.
+The array survives the swap with its data, but the record of it lives on the root volume, so node startup tries to create the array again, fails, and the kubelet never starts.
+The node never becomes `Ready`, and Karpenter deletes the NodeClaim when the reboot doesn't complete in time.
+Move to an AL2023 AMI release that reuses the existing array, or add this to the EC2NodeClass `userData` on older AMIs. It runs early on every boot and records the assembled array when the record is missing, so node startup reuses it:
+
+```bash
+#cloud-boothook
+#!/bin/bash
+set -euo pipefail
+MD_CONFIG=/.aws/mdadm.conf
+if mdadm --detail --scan 2>/dev/null | grep -q "ARRAY" && [ ! -s "$MD_CONFIG" ]; then
+  mkdir -p "$(dirname "$MD_CONFIG")"
+  mdadm --detail --scan > "$MD_CONFIG"
+fi
+```
+
+### Root volume left behind after a failed replacement
+
+When a replace root volume task started by [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftpolicy" >}}) fails after EC2 has detached the root volume, EC2 reattaches the original root volume with `DeleteOnTermination` set to `false`.
+The instance is typically unreachable until EC2 fails the task, about 30 minutes later, so Karpenter deletes the NodeClaim when its reboot window ends.
+When the instance terminates, the original root volume is left `available` and keeps billing.
+Karpenter doesn't tag, track or delete these volumes, so monitor for them and delete the ones you don't need.
+
+Root volumes of instances Karpenter launched carry the same tags as the instance, including `kubernetes.io/cluster/<cluster>` and `karpenter.sh/nodepool`. To list `available` volumes with those tags:
+
+```bash
+aws ec2 describe-volumes \
+  --filters "Name=status,Values=available" \
+            "Name=tag:kubernetes.io/cluster/${CLUSTER_NAME},Values=owned" \
+            "Name=tag-key,Values=karpenter.sh/nodepool" \
+  --query 'Volumes[].{ID:VolumeId,Created:CreateTime,SizeGiB:Size,NodePool:Tags[?Key==`karpenter.sh/nodepool`]|[0].Value}' \
+  --output table
+```
+
+Check each volume before deleting it:
+
+* Volumes you keep on purpose with `deleteOnTermination: false` in [`spec.blockDeviceMappings`]({{<ref "./concepts/nodeclasses#specblockdevicemappings" >}}) match the same filter.
+* A root volume created by an earlier successful replacement carries no tags, because EC2 doesn't tag the replacement volume, so the filter misses it if a later replacement on the same instance fails.
+
 ### Node terminates before ready on failed encrypted EBS volume
 
 If you are using a custom launch template and an encrypted EBS volume, the IAM principal launching the node may not have sufficient permissions to use the KMS customer managed key (CMK) for the EC2 EBS root volume.
