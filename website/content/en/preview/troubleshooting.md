@@ -712,6 +712,29 @@ if mdadm --detail --scan 2>/dev/null | grep -q "ARRAY" && [ ! -s "$MD_CONFIG" ];
 fi
 ```
 
+### Root volume left behind after a failed replacement
+
+When a replace root volume task started by [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftpolicy" >}}) fails after EC2 has detached the root volume, EC2 reattaches the original root volume with `DeleteOnTermination` set to `false`.
+The instance is typically unreachable until EC2 fails the task, about 30 minutes later, so Karpenter deletes the NodeClaim when its reboot window ends.
+When the instance terminates, the original root volume is left `available` and keeps billing.
+Karpenter doesn't tag, track or delete these volumes, so monitor for them and delete the ones you don't need.
+
+Root volumes of instances Karpenter launched carry the same tags as the instance, including `kubernetes.io/cluster/<cluster>` and `karpenter.sh/nodepool`. To list `available` volumes with those tags:
+
+```bash
+aws ec2 describe-volumes \
+  --filters "Name=status,Values=available" \
+            "Name=tag:kubernetes.io/cluster/${CLUSTER_NAME},Values=owned" \
+            "Name=tag-key,Values=karpenter.sh/nodepool" \
+  --query 'Volumes[].{ID:VolumeId,Created:CreateTime,SizeGiB:Size,NodePool:Tags[?Key==`karpenter.sh/nodepool`]|[0].Value}' \
+  --output table
+```
+
+Check each volume before deleting it:
+
+* Volumes you keep on purpose with `deleteOnTermination: false` in [`spec.blockDeviceMappings`]({{<ref "./concepts/nodeclasses#specblockdevicemappings" >}}) match the same filter.
+* A root volume created by an earlier successful replacement carries no tags, because EC2 doesn't tag the replacement volume, so the filter misses it if a later replacement on the same instance fails.
+
 ### Node terminates before ready on failed encrypted EBS volume
 
 If you are using a custom launch template and an encrypted EBS volume, the IAM principal launching the node may not have sufficient permissions to use the KMS customer managed key (CMK) for the EC2 EBS root volume.
