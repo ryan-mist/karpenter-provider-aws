@@ -1101,6 +1101,10 @@ When the replacement succeeds, Karpenter updates the NodeClaim's `status.imageID
 When it fails and the instance boots its original root volume, Karpenter replaces the node through drift.
 When it fails and leaves the instance without a root volume, Karpenter replaces the node right away and records a `RootVolumeReplacementDetached` event.
 
+When a replacement fails after EC2 has detached the root volume, EC2 reattaches the original root volume with `DeleteOnTermination` set to `false`.
+The instance is typically unreachable until EC2 fails the task, about 30 minutes later, so Karpenter deletes the NodeClaim when its reboot window ends.
+The original root volume is then left `available` and keeps billing. Karpenter doesn't delete these volumes; see [Root volume left behind after a failed replacement]({{<ref "../troubleshooting#root-volume-left-behind-after-a-failed-replacement" >}}) to find them.
+
 Nodes that use [`instanceStorePolicy: RAID0`]({{< ref "#specinstancestorepolicy" >}}) on older AL2023 AMIs may not rejoin the cluster after the swap. See [Node doesn't become Ready after its root volume is replaced]({{<ref "../troubleshooting#node-doesnt-become-ready-after-its-root-volume-is-replaced" >}}).
 
 ### Permissions
