@@ -561,7 +561,9 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			},
 			Entry("throttling", &smithy.GenericAPIError{Code: "RequestLimitExceeded", Message: "Request limit exceeded."}),
 			Entry("a task already running on the instance", &smithy.GenericAPIError{Code: "IncorrectInstanceState", Message: "There is already a replace root volume task"}),
-			Entry("a server error", &smithy.GenericAPIError{Code: "InternalError", Message: "An internal error has occurred", Fault: smithy.FaultServer}),
+			// EC2's query protocol errors carry only a code and a message, never a fault.
+			Entry("a server error", &smithy.GenericAPIError{Code: "InternalError", Message: "An internal error has occurred."}),
+			Entry("an overloaded server", &smithy.GenericAPIError{Code: "Unavailable", Message: "The server is overloaded and can't handle the request."}),
 		)
 		It("should cache the result with the other AMI checks and recompute it after the cache period", func() {
 			awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")

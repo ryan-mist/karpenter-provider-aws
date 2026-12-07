@@ -1035,8 +1035,11 @@ var _ = Describe("In-place AMI drift", func() {
 				Expect(rootVolumes.Denials).To(BeEmpty())
 			},
 			Entry("throttling", &smithy.GenericAPIError{Code: "RequestLimitExceeded"}),
-			Entry("server error", &smithy.GenericAPIError{Code: "InternalError", Fault: smithy.FaultServer}),
-			Entry("unavailable", &smithy.GenericAPIError{Code: "Unavailable", Fault: smithy.FaultServer}),
+			// EC2's query protocol errors carry only a code and a message, never a fault, so 5xx codes must be retried
+			// by code alone.
+			Entry("an internal error", &smithy.GenericAPIError{Code: "InternalError", Message: "An internal error has occurred."}),
+			Entry("an overloaded server", &smithy.GenericAPIError{Code: "Unavailable", Message: "The server is overloaded and can't handle the request."}),
+			Entry("an unavailable service", &smithy.GenericAPIError{Code: "ServiceUnavailable", Message: "The request has failed due to a temporary failure of the server."}),
 			Entry("a task already running", &smithy.GenericAPIError{Code: "IncorrectInstanceState"}),
 			Entry("state change in progress", &smithy.GenericAPIError{Code: "IncorrectState"}),
 			Entry("a non-API error", fmt.Errorf("connection reset")),
