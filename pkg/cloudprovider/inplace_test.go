@@ -377,7 +377,7 @@ var _ = Describe("In-place AMI drift", func() {
 		It("should dedupe the fallback event", func() {
 			target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable}
 			apply()
-			expectFallback(v1.InPlaceUpgradeReasonSnapshotNotReadable)
+			expectFallback(string(v1.InPlaceUpgradeReasonSnapshotNotReadable))
 			driftStatus()
 			Expect(fakeRecorder.Events).ToNot(Receive())
 		})
@@ -415,10 +415,10 @@ var _ = Describe("In-place AMI drift", func() {
 
 		Context("AMI gates", func() {
 			DescribeTable("should replace and name the status.amis reason",
-				func(reason string) {
+				func(reason v1.InPlaceUpgradeReason) {
 					target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Reason: reason}
 					apply()
-					expectFallback(reason)
+					expectFallback(string(reason))
 				},
 				Entry("product codes", v1.InPlaceUpgradeReasonProductCodes),
 				Entry("snapshot", v1.InPlaceUpgradeReasonSnapshotNotReadable),
@@ -427,7 +427,7 @@ var _ = Describe("In-place AMI drift", func() {
 			)
 			It("should replace as soon as EC2 refused a real swap toward the target, before the EC2NodeClass reports it", func() {
 				rootVolumes.RecordUnauthorized(newStandardAMI, "ec2:CreateReplaceRootVolumeTask")
-				expectFallback(v1.InPlaceUpgradeReasonUnauthorized)
+				expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
 				// Other targets are unaffected.
 				useInstanceType("g4dn.8xlarge", oldNvidiaAMI)
 				apply()
@@ -838,7 +838,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 			drainEvents()
 			nodeClaim = drifting
-			expectFallback(v1.InPlaceUpgradeReasonUnauthorized)
+			expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
 		})
 	})
 
@@ -973,7 +973,7 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 		It("should fail the reboot when EC2 refused a real swap toward the target since the commit", func() {
 			rootVolumes.RecordUnauthorized(newStandardAMI, "ec2:CreateReplaceRootVolumeTask")
-			expectRebootFailed(v1.InPlaceUpgradeReasonUnauthorized)
+			expectRebootFailed(string(v1.InPlaceUpgradeReasonUnauthorized))
 			Expect(rootVolumes.CreateCalls).To(BeEmpty())
 		})
 		It("should retry while the target AMI's checks are pending", func() {
@@ -1022,7 +1022,7 @@ var _ = Describe("In-place AMI drift", func() {
 			_ = other.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
 			_ = other.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
 			nodeClaim = other
-			expectFallback(v1.InPlaceUpgradeReasonUnauthorized)
+			expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
 		})
 		DescribeTable("should retry transient EC2 errors",
 			func(err error) {

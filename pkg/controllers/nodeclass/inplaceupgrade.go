@@ -141,7 +141,9 @@ func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeCla
 		return reconcile.Result{}, nil
 	}
 	results := map[string]*v1.InPlaceUpgrade{}
-	unsupported := func(id, reason string) { results[id] = &v1.InPlaceUpgrade{Supported: false, Reason: reason} }
+	unsupported := func(id string, reason v1.InPlaceUpgradeReason) {
+		results[id] = &v1.InPlaceUpgrade{Supported: false, Reason: reason}
+	}
 	unknown := func(id, message string) {
 		results[id] = &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnknown, Message: message}
 	}

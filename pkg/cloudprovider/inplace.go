@@ -297,7 +297,7 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 	if _, ok := c.rootVolumeProvider.Unauthorized(target.ID); ok {
 		// EC2 just refused a real swap toward the AMI. The EC2NodeClass reports it on its next reconcile; until then,
 		// no other node is drained for a swap that would be refused the same way.
-		return v1.InPlaceUpgradeReasonUnauthorized, nil
+		return string(v1.InPlaceUpgradeReasonUnauthorized), nil
 	}
 	switch {
 	case target.InPlaceUpgrade == nil:
@@ -311,7 +311,7 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 		c.recorder.Publish(cloudproviderevents.EC2NodeClassInPlaceUpgradeIncomplete(nodeClass, target.ID, target.InPlaceUpgrade.Message))
 		return InPlaceGateChecksIncomplete, nil
 	case !target.InPlaceUpgrade.Supported:
-		return target.InPlaceUpgrade.Reason, nil
+		return string(target.InPlaceUpgrade.Reason), nil
 	case target.ID == currentImageID:
 		return InPlaceGateTargetIsCurrentImage, nil
 	case inst.State != ec2types.InstanceStateNameRunning:
