@@ -527,6 +527,20 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		})
+		It("should restart the grace period when a node appears and its dry run can't complete", func() {
+			ExpectDeleted(ctx, env.Client, nodeClaim, armNodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64").Message).To(Equal("waiting for a running node to check permissions against"))
+			// No node waited on the AMI while it had no node to check against, so that time doesn't count.
+			awsEnv.Clock.Step(time.Hour)
+			ExpectApplied(ctx, env.Client, nodeClaimFor("i-0aaaaaaaaaaaaaaaa", karpv1.ArchitectureAmd64))
+			awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded", Message: "Request limit exceeded."}, fake.MaxCalls(0))
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+			ami, _ := lo.Find(nodeClass.Status.AMIs, func(a v1.AMI) bool { return a.ID == "ami-amd64" })
+			Expect(ami.InPlaceUpgrade.Message).To(Equal("the CreateReplaceRootVolumeTask dry run failed"))
+			Expect(ami.InPlaceUpgrade.LastTransitionTime.Time).To(BeTemporally("~", awsEnv.Clock.Now(), time.Second))
+		})
 		It("should dry run each AMI against a node of its architecture and wait for an AMI without one", func() {
 			ExpectDeleted(ctx, env.Client, armNodeClaim)
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
@@ -629,6 +643,27 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64").Supported).To(BeTrue())
 			Expect(lastTransition()).To(BeTemporally("~", first.Add(20*time.Minute), time.Second))
+		})
+		It("should keep the time when only the message changes, so alternating failures don't extend the grace period", func() {
+			snapshotAPI.Error = fmt.Errorf("throttled")
+			ExpectApplied(ctx, env.Client, nodeClass)
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
+			first := lastTransition()
+			// A different check fails, so the result stays Unknown with a new message.
+			awsEnv.Clock.Step(10 * time.Minute)
+			snapshotAPI.Error = nil
+			awsEnv.AMIProvider.ResetImages()
+			awsEnv.EC2API.NextError.Set(fmt.Errorf("throttled"))
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "describing the AMI failed"}))
+			Expect(lastTransition()).To(BeTemporally("==", first))
+			// And back again.
+			awsEnv.Clock.Step(time.Minute)
+			snapshotAPI.Error = fmt.Errorf("throttled")
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64").Message).To(Equal("checking the root snapshot's permissions failed"))
+			Expect(lastTransition()).To(BeTemporally("==", first))
 		})
 		It("should keep the time across the AMI reconciler rebuilding status.amis", func() {
 			snapshotAPI.Error = fmt.Errorf("throttled")

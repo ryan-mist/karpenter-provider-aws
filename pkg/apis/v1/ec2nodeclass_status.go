@@ -117,8 +117,8 @@ type InPlaceUpgrade struct {
 	// Unauthorized.
 	// +optional
 	Message string `json:"message,omitempty"`
-	// LastTransitionTime is when Supported, Reason or Message last changed. Nodes wait on an Unknown result only for
-	// a grace period measured from this time, then are replaced.
+	// LastTransitionTime is when Supported or Reason last changed. A change to Message alone keeps it. Nodes wait on
+	// an Unknown result only for a grace period measured from this time, then are replaced.
 	// +optional
 	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 }

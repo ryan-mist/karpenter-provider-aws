@@ -419,16 +419,27 @@ func dryRunCacheKey(nodeClass *v1.EC2NodeClass, key string) string {
 func (u *InPlaceUpgrade) apply(nodeClass *v1.EC2NodeClass, results map[string]*v1.InPlaceUpgrade) {
 	for i := range nodeClass.Status.AMIs {
 		current, result := nodeClass.Status.AMIs[i].InPlaceUpgrade, results[nodeClass.Status.AMIs[i].ID]
-		// Only write when the value changes, so an unchanged result never produces a status patch and keeps the time
-		// it was first reported.
+		// Only write when the value changes, so an unchanged result never produces a status patch.
 		if result == nil || current == nil || current.Supported != result.Supported || current.Reason != result.Reason || current.Message != result.Message {
 			if result != nil {
 				result = result.DeepCopy()
-				result.LastTransitionTime = lo.ToPtr(metav1.NewTime(u.clk.Now()))
+				result.LastTransitionTime = u.transitionTime(current, result)
 			}
 			nodeClass.Status.AMIs[i].InPlaceUpgrade = result
 		}
 	}
+}
+
+// transitionTime returns the LastTransitionTime for a changed result. The time only moves when Supported or Reason
+// changes: a new message alone, such as a different check failing while the result stays Unknown, keeps the time, so
+// alternating failures don't extend the Unknown grace period. Leaving the wait for a running node does move it, since
+// no node waited on the AMI before.
+func (u *InPlaceUpgrade) transitionTime(current, result *v1.InPlaceUpgrade) *metav1.Time {
+	if current != nil && current.LastTransitionTime != nil && current.Supported == result.Supported && current.Reason == result.Reason &&
+		current.Message != inPlaceUpgradeMessageNoInstance {
+		return current.LastTransitionTime
+	}
+	return lo.ToPtr(metav1.NewTime(u.clk.Now()))
 }
 
 // readableSnapshots reports, for each snapshot it could check, whether the account can create a volume from it.
