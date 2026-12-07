@@ -45,9 +45,6 @@ import (
 
 type Provider interface {
 	List(ctx context.Context, nodeClass *v1.EC2NodeClass) (AMIs, error)
-	// Images returns the attributes of the given images keyed by ID, from cache when possible. Images that can't be
-	// described are absent from the result.
-	Images(ctx context.Context, ids ...string) (map[string]*Image, error)
 }
 
 type DefaultProvider struct {
@@ -55,7 +52,6 @@ type DefaultProvider struct {
 
 	clk             clock.Clock
 	cache           *cache.Cache
-	images          *cache.Cache
 	ec2api          sdk.EC2API
 	versionProvider version.Provider
 	ssmProvider     ssm.Provider
@@ -65,7 +61,6 @@ func NewDefaultProvider(clk clock.Clock, versionProvider version.Provider, ssmPr
 	return &DefaultProvider{
 		clk:             clk,
 		cache:           cache,
-		images:          newImageCache(),
 		ec2api:          ec2api,
 		versionProvider: versionProvider,
 		ssmProvider:     ssmProvider,
@@ -199,7 +194,6 @@ func (p *DefaultProvider) amis(ctx context.Context, nodeClass *v1.EC2NodeClass) 
 				return nil, fmt.Errorf("describing images, %w", err)
 			}
 			for _, image := range page.Images {
-				p.cacheImage(image)
 				arch, ok := v1.AWSToKubeArchitectures[string(image.Architecture)]
 				if !ok {
 					continue
@@ -219,6 +213,14 @@ func (p *DefaultProvider) amis(ctx context.Context, nodeClass *v1.EC2NodeClass) 
 						CreationDate: lo.FromPtr(image.CreationDate),
 						Deprecated:   candidateDeprecated,
 						Requirements: reqs,
+
+						Platform:        image.Platform,
+						BootMode:        image.BootMode,
+						EnaSupport:      lo.FromPtr(image.EnaSupport),
+						SriovNetSupport: lo.FromPtr(image.SriovNetSupport),
+						TpmSupport:      image.TpmSupport,
+						HasProductCodes: len(image.ProductCodes) > 0,
+						RootSnapshotID:  rootSnapshotID(image),
 					}
 					if v, ok := images[reqsHash]; ok {
 						if cmpResult := compareAMI(v, ami); cmpResult <= 0 {
@@ -275,4 +277,15 @@ func compareAMI(i, j AMI) int {
 	}
 	// If all attributes are are equal, both AMIs are exactly identical
 	return 0
+}
+
+// rootSnapshotID returns the snapshot behind the image's root device, or "" if the image has none.
+func rootSnapshotID(image ec2types.Image) string {
+	rootDevice := lo.FromPtr(image.RootDeviceName)
+	for _, bdm := range image.BlockDeviceMappings {
+		if lo.FromPtr(bdm.DeviceName) == rootDevice && bdm.Ebs != nil {
+			return lo.FromPtr(bdm.Ebs.SnapshotId)
+		}
+	}
+	return ""
 }

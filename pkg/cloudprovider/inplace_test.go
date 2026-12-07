@@ -102,7 +102,7 @@ var _ = Describe("In-place AMI drift", func() {
 	}
 	syncImages := func() {
 		awsEnv.EC2API.DescribeImagesOutput.Set(&ec2.DescribeImagesOutput{Images: lo.Map(lo.Values(images), func(i *ec2types.Image, _ int) ec2types.Image { return *i })})
-		awsEnv.AMIProvider.ResetImages()
+		awsEnv.AMICache.Flush()
 	}
 	syncInstance := func() {
 		awsEnv.EC2API.DescribeInstancesBehavior.Output.Set(&ec2.DescribeInstancesOutput{
@@ -217,6 +217,13 @@ var _ = Describe("In-place AMI drift", func() {
 		clk = clock.NewFakeClock(time.Now())
 		provider = newProvider()
 
+		// The alias resolves to the fixture images, so the AMI provider lists them with the target's attributes.
+		version := awsEnv.VersionProvider.Get(ctx)
+		awsEnv.SSMAPI.Parameters = map[string]string{
+			fmt.Sprintf("/aws/service/eks/optimized-ami/%s/amazon-linux-2023/x86_64/standard/recommended/image_id", version): newStandardAMI,
+			fmt.Sprintf("/aws/service/eks/optimized-ami/%s/amazon-linux-2023/x86_64/nvidia/recommended/image_id", version):   newNvidiaAMI,
+			fmt.Sprintf("/aws/service/eks/optimized-ami/%s/amazon-linux-2023/arm64/standard/recommended/image_id", version):  newArmAMI,
+		}
 		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume), Tags: map[string]string{"team": "a"}}})
 		nodeClass.Status = v1.EC2NodeClassStatus{
 			InstanceProfile: "test-profile",

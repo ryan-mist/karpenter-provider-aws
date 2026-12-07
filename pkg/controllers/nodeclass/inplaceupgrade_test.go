@@ -68,7 +68,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 	setImages := func(images ...ec2types.Image) {
 		awsEnv.EC2API.DescribeImagesOutput.Set(&ec2.DescribeImagesOutput{Images: images})
 		awsEnv.AMICache.Flush()
-		awsEnv.AMIProvider.ResetImages()
 	}
 	inPlaceUpgrade := func(id string) *v1.InPlaceUpgrade {
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
@@ -245,17 +244,34 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
 		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
 	})
-	It("should report Unknown and keep discovering AMIs when the image attributes can't be described", func() {
+	It("should report Unknown and keep status.amis when the AMIs can't be listed", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		// The AMI list stays cached while the image attribute lookup fails.
-		awsEnv.AMIProvider.ResetImages()
-		awsEnv.EC2API.NextError.Set(fmt.Errorf("throttled"))
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+		// The AMI reconciler normally leaves the list cached; drop it so the in-place reconciler's own List fails.
+		awsEnv.AMICache.Flush()
+		awsEnv.EC2API.NextError.Set(fmt.Errorf("throttled"))
+		result, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, nil).Reconcile(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(time.Minute))
 		Expect(nodeClass.Status.AMIs).To(HaveLen(2))
-		Expect(nodeClass.StatusConditions().Get(v1.ConditionTypeAMIsReady).IsTrue()).To(BeTrue())
-		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "describing the AMI failed"}))
+		for _, ami := range nodeClass.Status.AMIs {
+			Expect(withoutTime(ami.InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "describing the AMI failed"}))
+		}
+	})
+	It("should read the AMI attributes from the AMI list without describing the AMIs again", func() {
+		ExpectApplied(ctx, env.Client, nodeClass)
+		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+		// The selector is by tag, so the only DescribeImages calls are the AMI reconciler's, none by image ID.
+		inputs := awsEnv.EC2API.CalledWithDescribeImagesInput.Len()
+		Expect(inputs).To(BeNumerically(">", 0))
+		for range inputs {
+			input := awsEnv.EC2API.CalledWithDescribeImagesInput.Pop()
+			Expect(lo.ContainsBy(input.Filters, func(f ec2types.Filter) bool { return aws.ToString(f.Name) == "image-id" })).To(BeFalse())
+		}
+		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+		Expect(awsEnv.EC2API.CalledWithDescribeImagesInput.Len()).To(Equal(0))
 	})
 	It("should check snapshots through the EC2 API the controller is given, with no other option", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
@@ -489,7 +505,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(1))
 			awsEnv.Clock.Step(5 * time.Minute)
-			awsEnv.AMIProvider.ResetImages()
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(2))
 		})
@@ -717,20 +732,31 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
 			first := lastTransition()
+			// The in-place reconciler is driven directly, so its own AMI List can fail while status.amis is kept.
+			reconciler := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, nil)
+			amd64 := func() *v1.InPlaceUpgrade {
+				GinkgoHelper()
+				ami, ok := lo.Find(nodeClass.Status.AMIs, func(a v1.AMI) bool { return a.ID == "ami-amd64" })
+				Expect(ok).To(BeTrue())
+				Expect(ami.InPlaceUpgrade).ToNot(BeNil())
+				return ami.InPlaceUpgrade
+			}
 			// A different check fails, so the result stays Unknown with a new message.
 			awsEnv.Clock.Step(10 * time.Minute)
 			snapshotAPI.Error = nil
-			awsEnv.AMIProvider.ResetImages()
+			awsEnv.AMICache.Flush()
 			awsEnv.EC2API.NextError.Set(fmt.Errorf("throttled"))
-			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "describing the AMI failed"}))
-			Expect(lastTransition()).To(BeTemporally("==", first))
+			_, err := reconciler.Reconcile(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(withoutTime(amd64())).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "describing the AMI failed"}))
+			Expect(amd64().LastTransitionTime.Time).To(BeTemporally("==", first))
 			// And back again.
 			awsEnv.Clock.Step(time.Minute)
 			snapshotAPI.Error = fmt.Errorf("throttled")
-			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			Expect(inPlaceUpgrade("ami-amd64").Message).To(Equal("checking the root snapshot's permissions failed"))
-			Expect(lastTransition()).To(BeTemporally("==", first))
+			_, err = reconciler.Reconcile(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(amd64().Message).To(Equal("checking the root snapshot's permissions failed"))
+			Expect(amd64().LastTransitionTime.Time).To(BeTemporally("==", first))
 		})
 		It("should keep the time across the AMI reconciler rebuilding status.amis", func() {
 			snapshotAPI.Error = fmt.Errorf("throttled")

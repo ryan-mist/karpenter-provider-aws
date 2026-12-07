@@ -158,11 +158,13 @@ func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeCla
 
 	var requeue bool
 	imageMessage := inPlaceUpgradeMessageImageAbsent
-	images, err := u.amiProvider.Images(ctx, ids...)
+	// The AMI reconciler just listed the EC2NodeClass's AMIs, so this is a cache hit with the same AMIs.
+	amis, err := u.amiProvider.List(ctx, nodeClass)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "failed checking amis for in-place upgrade")
-		images, requeue, imageMessage = map[string]*amifamily.Image{}, true, inPlaceUpgradeMessageImage
+		requeue, imageMessage = true, inPlaceUpgradeMessageImage
 	}
+	images := lo.SliceToMap(amis, func(ami amifamily.AMI) (string, amifamily.AMI) { return ami.AmiID, ami })
 	needSnapshot := map[string]string{}
 	for _, id := range ids {
 		image, ok := images[id]
@@ -172,7 +174,7 @@ func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeCla
 			requeue = true
 		case image.Platform == ec2types.PlatformValuesWindows:
 			unsupported(id, v1.InPlaceUpgradeReasonUnsupportedAMIFamily)
-		case len(image.ProductCodes) > 0:
+		case image.HasProductCodes:
 			unsupported(id, v1.InPlaceUpgradeReasonProductCodes)
 		case image.RootSnapshotID == "":
 			unsupported(id, v1.InPlaceUpgradeReasonSnapshotNotReadable)

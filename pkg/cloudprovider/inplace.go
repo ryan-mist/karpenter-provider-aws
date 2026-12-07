@@ -33,6 +33,7 @@ import (
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instance"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
@@ -320,13 +321,14 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 	case len(inst.ProductCodes) > 0:
 		return InPlaceGateInstanceProductCodes, nil
 	}
-	// The target's boot mode, ENA, sriov-net and NitroTPM attributes aren't in status.amis. The AMI provider caches
-	// them when it lists the EC2NodeClass's AMIs, so this is usually a cache hit.
-	images, err := c.amiProvider.Images(ctx, target.ID)
+	// The target's boot mode, ENA, sriov-net and NitroTPM attributes aren't in status.amis. They come from the AMI
+	// provider's list of the EC2NodeClass's AMIs, which the EC2NodeClass controller keeps cached. A target missing from
+	// it means status.amis is stale, and the node waits for the next AMI reconcile.
+	amis, err := c.amiProvider.List(ctx, nodeClass)
 	if err != nil {
 		return "", fmt.Errorf("getting image attributes, %w", err)
 	}
-	targetImage, ok := images[target.ID]
+	targetImage, ok := lo.Find(amis, func(ami amifamily.AMI) bool { return ami.AmiID == target.ID })
 	if !ok {
 		return "", fmt.Errorf("getting image attributes, ami %s not found", target.ID)
 	}
