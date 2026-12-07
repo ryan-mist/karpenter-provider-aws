@@ -18,7 +18,6 @@ import (
 	"context"
 	"time"
 
-	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/awslabs/operatorpkg/reasonable"
 	"github.com/samber/lo"
 	"k8s.io/klog/v2"
@@ -56,7 +55,8 @@ const (
 // discovered capacity cache. It reads the task provider only, never the instance cache, which does not expire and
 // would serve the launch image.
 //
-// It also fails a reboot whose task ended failed-detached. The instance then has no root volume and can't boot, so
+// It also fails a reboot whose task detached the root volume, as soon as the task is failing-detached rather than
+// when EC2 marks it failed-detached about 30 minutes later. The instance is unreachable from failing-detached on, so
 // waiting for the reboot lifecycle's observation window would only hold a node that will never return.
 type Controller struct {
 	kubeClient    client.Client
@@ -97,11 +97,11 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	if task == nil {
 		return reconcile.Result{}, nil
 	}
-	if !task.Terminal() {
-		return reconcile.Result{RequeueAfter: PollInterval}, nil
-	}
 	if detachedThisReboot(nodeClaim, task, since) {
 		return reconcile.Result{}, c.failReboot(ctx, nodeClaim, task)
+	}
+	if !task.Terminal() {
+		return reconcile.Result{RequeueAfter: PollInterval}, nil
 	}
 	if !task.Succeeded() || task.ImageID == "" || task.ImageID == nodeClaim.Status.ImageID {
 		return reconcile.Result{}, nil
@@ -117,11 +117,11 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	return reconcile.Result{}, nil
 }
 
-// detachedThisReboot reports whether the reboot in progress created the task and it ended failed-detached. A task
+// detachedThisReboot reports whether the reboot in progress created the task and it detached the root volume. A task
 // that started before this reboot belongs to an earlier one. EC2 and Karpenter clocks may disagree by a few seconds,
 // which only ever makes this reboot's task look older, so the reboot then waits out its window.
 func detachedThisReboot(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task, since time.Time) bool {
-	return task.State == ec2types.ReplaceRootVolumeTaskStateFailedDetached &&
+	return task.Detached() &&
 		nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue() &&
 		!task.StartTime.Before(since)
 }

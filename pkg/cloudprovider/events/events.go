@@ -99,8 +99,8 @@ func NodeClaimInPlaceUpgradeRebootFailed(nodeClaim *karpv1.NodeClaim, cause stri
 	}
 }
 
-// NodeClaimRootVolumeReplacementDetached is emitted when Karpenter deletes a NodeClaim whose replace root volume task
-// ended failed-detached, leaving the instance without a root volume.
+// NodeClaimRootVolumeReplacementDetached is emitted when Karpenter replaces or deletes a NodeClaim whose replace root
+// volume task detached the root volume, failing-detached or failed-detached, leaving the instance unreachable.
 func NodeClaimRootVolumeReplacementDetached(nodeClaim *karpv1.NodeClaim, taskID string) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClaim,

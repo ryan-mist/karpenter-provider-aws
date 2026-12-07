@@ -58,6 +58,9 @@ const (
 	InPlaceGateKubernetesVersion        = "KubernetesVersion"
 	InPlaceGateKubernetesVersionUnknown = "KubernetesVersionUnknown"
 	InPlaceGateTargetIsCurrentImage     = "TargetIsCurrentImage"
+	// InPlaceGateRootVolumeDetached is the cause when a drift reboot is issued again for an operation whose task left
+	// the instance without a root volume.
+	InPlaceGateRootVolumeDetached = "RootVolumeDetached"
 	// InPlaceGateChecksIncomplete is the gate when the target AMI's checks stayed Unknown past
 	// InPlaceUpgradeUnknownGracePeriod.
 	InPlaceGateChecksIncomplete = "InPlaceUpgradeUnknown"
@@ -117,8 +120,9 @@ func (r rootVolumeTask) ofThisReboot() bool {
 }
 
 // taskInProgressError is GetDriftStatus's answer while a task Karpenter created hasn't finished, in any state that
-// isn't terminal (pending, in-progress, failing, failing-detached, or a state this version doesn't know). Core keeps
-// the NodeClaim's drift state and commits no other disruption for it until the task ends.
+// isn't terminal (pending, in-progress, failing, or a state this version doesn't know), except failing-detached, which
+// is answered as failed. Core keeps the NodeClaim's drift state and commits no other disruption for it until the task
+// ends.
 func taskInProgressError(task *rootvolume.Task) error {
 	return cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State))
 }
@@ -214,6 +218,9 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 	var failedImageID string
 	if task := rv.task; rv.inScope {
 		switch {
+		case task.Detached():
+			// GetDriftStatus answers this before evaluating, so only a reboot reissued for the operation gets here.
+			return inPlaceEvaluation{reasons: []cloudprovider.DriftReason{AMIDrift}, gate: InPlaceGateRootVolumeDetached}, nil
 		case token != "" && task != nil && task.Token == token:
 			return inPlaceEvaluation{joinImageID: task.ImageID}, nil
 		case task != nil && !task.Terminal():

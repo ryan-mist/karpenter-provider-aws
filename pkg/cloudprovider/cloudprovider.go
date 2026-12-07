@@ -358,7 +358,8 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 // While the outcome of an in-place replacement isn't confirmed, it returns a *DriftOperationInProgressError rather than
 // an action, so core neither reboots the node again nor reports it as not drifted: while the node is rebooting and its
 // task hasn't finished, and after the reboot while the task is still running. Other waits, such as a zonal shift or
-// in-place checks that haven't completed, return plain errors. A succeeded task is confirmation even before
+// in-place checks that haven't completed, return plain errors. A task that detached the root volume, failing-detached
+// or failed-detached, answers ReplaceNode at once. A succeeded task is confirmation even before
 // status.imageID is updated from it, on any EC2NodeClass, so switching the policy to ReplaceInstance right after a
 // swap doesn't replace the node.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
@@ -373,10 +374,19 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	if err != nil {
 		return cloudprovider.DriftStatus{}, err
 	}
+	if rv.task.Detached() {
+		return c.detachedDriftStatus(nodeClaim, rv.task), nil
+	}
 	if nodeClass.ReplacesRootVolumeOnAMIDrift() {
 		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, rv)
 	}
-	switch task := rv.task; {
+	return c.replaceInstanceDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
+}
+
+// replaceInstanceDriftStatus answers drift on an EC2NodeClass that doesn't replace root volumes, which may still have
+// a task from before its policy was switched to ReplaceInstance.
+func (c *CloudProvider) replaceInstanceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
+	switch {
 	case task == nil:
 	case !task.Terminal():
 		return cloudprovider.DriftStatus{}, taskInProgressError(task)
@@ -385,6 +395,13 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 		nodeClaim.Status.ImageID = task.ImageID
 	}
 	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+}
+
+// detachedDriftStatus answers ReplaceNode for a NodeClaim whose task detached the root volume, under either policy. The
+// instance is unreachable, and the swap is known to have failed even while EC2 still reports it failing-detached.
+func (c *CloudProvider) detachedDriftStatus(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task) cloudprovider.DriftStatus {
+	c.recorder.Publish(cloudproviderevents.NodeClaimRootVolumeReplacementDetached(nodeClaim, task.ID))
+	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: AMIDrift}
 }
 
 // replaceDriftStatus answers ReplaceNode for any drift.

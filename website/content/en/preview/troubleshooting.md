@@ -715,7 +715,7 @@ fi
 ### Root volume left behind after a failed replacement
 
 When a replace root volume task started by [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftpolicy" >}}) fails after EC2 has detached the root volume, EC2 reattaches the original root volume with `DeleteOnTermination` set to `false`.
-The instance is typically unreachable until EC2 fails the task, about 30 minutes later, so Karpenter deletes the NodeClaim when its reboot window ends.
+The instance is unreachable until EC2 fails the task, about 30 minutes later, so Karpenter deletes the NodeClaim as soon as EC2 reports the task as `failing-detached`.
 When the instance terminates, the original root volume is left `available` and keeps billing.
 Karpenter doesn't tag, track or delete these volumes, so monitor for them and delete the ones you don't need.
 

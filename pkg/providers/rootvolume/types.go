@@ -38,6 +38,13 @@ type Task struct {
 	Token string
 }
 
+// EC2 task states the SDK enum doesn't declare.
+const (
+	// TaskStateFailingDetached is a task that is failing after EC2 detached the original root volume. EC2 takes about
+	// 30 minutes to mark it failed, and the instance is unreachable from this state until it does.
+	TaskStateFailingDetached = ec2types.ReplaceRootVolumeTaskState("failing-detached")
+)
+
 // Ours returns whether Karpenter created the task.
 func (t *Task) Ours() bool { return t != nil && t.Token != "" }
 
@@ -45,7 +52,7 @@ func (t *Task) Ours() bool { return t != nil && t.Token != "" }
 func (t *Task) Terminal() bool {
 	switch t.State {
 	case ec2types.ReplaceRootVolumeTaskStateSucceeded, ec2types.ReplaceRootVolumeTaskStateFailed,
-		ec2types.ReplaceRootVolumeTaskState("failed-detached"):
+		ec2types.ReplaceRootVolumeTaskStateFailedDetached:
 		return true
 	default:
 		return false
@@ -57,6 +64,13 @@ func (t *Task) Succeeded() bool { return t.State == ec2types.ReplaceRootVolumeTa
 
 // Failed returns whether the task finished without replacing the root volume.
 func (t *Task) Failed() bool { return t.Terminal() && !t.Succeeded() }
+
+// Detached returns whether the task left the instance without a usable root volume: it is failing-detached, or ended
+// failed-detached. A failing-detached task isn't terminal yet, but every one observed ended failed with the instance
+// unreachable meanwhile, so its outcome is treated as known.
+func (t *Task) Detached() bool {
+	return t != nil && (t.State == TaskStateFailingDetached || t.State == ec2types.ReplaceRootVolumeTaskStateFailedDetached)
+}
 
 // Denial is a real CreateReplaceRootVolumeTask that EC2 refused with UnauthorizedOperation.
 type Denial struct {

@@ -308,6 +308,12 @@ var _ = Describe("In-place AMI drift", func() {
 				ExpectApplied(ctx, env.Client, nodeClaim)
 				expectInProgress("is in-progress")
 			})
+			It("should replace as soon as the swap's task detached the root volume", func() {
+				t := task(newStandardAMI, rootvolume.TaskStateFailingDetached, "token")
+				t.CompleteTime = time.Time{}
+				rootVolumes.AddTask(t)
+				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+			})
 			It("should replace when the swap failed", func() {
 				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
@@ -659,11 +665,9 @@ var _ = Describe("In-place AMI drift", func() {
 				Entry("pending, rebooting", ec2types.ReplaceRootVolumeTaskStatePending, true),
 				Entry("in-progress, rebooting", ec2types.ReplaceRootVolumeTaskStateInProgress, true),
 				Entry("failing, rebooting", ec2types.ReplaceRootVolumeTaskStateFailing, true),
-				Entry("failing-detached, rebooting", ec2types.ReplaceRootVolumeTaskState("failing-detached"), true),
 				Entry("unknown state, rebooting", ec2types.ReplaceRootVolumeTaskState("paused"), true),
 				Entry("pending, after the reboot", ec2types.ReplaceRootVolumeTaskStatePending, false),
 				Entry("failing, after the reboot", ec2types.ReplaceRootVolumeTaskStateFailing, false),
-				Entry("failing-detached, after the reboot", ec2types.ReplaceRootVolumeTaskState("failing-detached"), false),
 				Entry("unknown state, after the reboot", ec2types.ReplaceRootVolumeTaskState("paused"), false),
 			)
 			It("should report the swap in progress instead of replacing on static drift while the task runs", func() {
@@ -706,14 +710,31 @@ var _ = Describe("In-place AMI drift", func() {
 				rootVolumes.AddTask(task("ami-older", ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
 				expectRebootNode()
 			})
-			DescribeTable("should replace when our task toward the current target failed",
-				func(state ec2types.ReplaceRootVolumeTaskState) {
-					setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-					rootVolumes.AddTask(task(newStandardAMI, state, "token"))
-					expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
+			It("should replace when our task toward the current target failed", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
+				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
+			})
+			DescribeTable("should replace as soon as our task detached the root volume, without waiting for EC2 to fail it",
+				func(state ec2types.ReplaceRootVolumeTaskState, rebooting bool, imageID string) {
+					if rebooting {
+						setRebooting(karpv1.RebootReasonIssued, metav1.ConditionTrue)
+					} else {
+						setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+					}
+					t := task(imageID, state, "token")
+					t.StartTime = time.Now().Add(time.Minute)
+					if !t.Terminal() {
+						t.CompleteTime = time.Time{}
+					}
+					rootVolumes.AddTask(t)
+					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+					Expect(drainEvents()).To(ContainElement(And(ContainSubstring("Warning RootVolumeReplacementDetached"), ContainSubstring(t.ID))))
 				},
-				Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed),
-				Entry("failed-detached", ec2types.ReplaceRootVolumeTaskState("failed-detached")),
+				Entry("failing-detached, rebooting", rootvolume.TaskStateFailingDetached, true, newStandardAMI),
+				Entry("failing-detached, after the reboot", rootvolume.TaskStateFailingDetached, false, newStandardAMI),
+				Entry("failing-detached toward an older target", rootvolume.TaskStateFailingDetached, false, "ami-older"),
+				Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached, false, newStandardAMI),
 			)
 			It("should retry in place when the failed task was toward an older target", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
@@ -854,6 +875,13 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			Expect(rootVolumes.CreateCalls).To(HaveLen(1))
 			Expect(rootVolumes.CreateCalls[0].ImageID).To(Equal(newStandardAMI))
+		})
+		It("should fail a reissued reboot when this operation's task detached the root volume", func() {
+			t := task(newStandardAMI, rootvolume.TaskStateFailingDetached, token)
+			t.CompleteTime = time.Time{}
+			rootVolumes.AddTask(t)
+			expectRebootFailed(cloudprovider.InPlaceGateRootVolumeDetached)
+			Expect(rootVolumes.CreateCalls).To(BeEmpty())
 		})
 		It("should plainly reboot when the reboot isn't for drift", func() {
 			nodeClaim.StatusConditions().SetTrueWithReason(karpv1.ConditionTypeDisruptionReason, string(karpv1.DisruptionReasonUnhealthy), string(karpv1.DisruptionReasonUnhealthy))

@@ -365,23 +365,40 @@ var _ = Describe("Controller", func() {
 		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
 	})
-	Context("failed-detached", func() {
-		It("should fail the reboot right away when this reboot's task left the instance without a root volume", func() {
-			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{karpv1.RebootTerminationGracePeriodAnnotationKey: "1m"})
-			nodeClaim.Finalizers = []string{karpv1.TerminationFinalizer}
+	Context("detached", func() {
+		DescribeTable("should fail the reboot right away when this reboot's task left the instance without a root volume",
+			func(state ec2types.ReplaceRootVolumeTaskState) {
+				nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{karpv1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+				nodeClaim.Finalizers = []string{karpv1.TerminationFinalizer}
+				apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now().Add(-10*time.Minute))
+				id := putTask(targetImageID, token, state)
+				result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+				Expect(result.RequeueAfter).To(BeZero())
+				deleted := ExpectExists(ctx, env.Client, nodeClaim)
+				Expect(deleted.DeletionTimestamp.IsZero()).To(BeFalse())
+				Expect(deleted.Annotations).To(HaveKeyWithValue(karpv1.NodeClaimTerminationTimestampAnnotationKey, fakeClock.Now().Add(time.Minute).Format(time.RFC3339)))
+				Expect(fakeRecorder.Events).To(Receive(And(ContainSubstring("RootVolumeReplacementDetached"), ContainSubstring(id))))
+				ExpectFinalizersRemoved(ctx, env.Client, deleted)
+			},
+			// EC2 holds the task failing-detached for about 30 minutes with the instance unreachable, then fails it.
+			Entry("failing-detached, before EC2 fails it", rootvolumeprovider.TaskStateFailingDetached),
+			Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached),
+		)
+		DescribeTable("should leave a detached task from an earlier reboot alone",
+			func(state ec2types.ReplaceRootVolumeTaskState) {
+				apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
+				putTask(targetImageID, token, state)
+				ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+				Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
+			},
+			Entry("failing-detached", rootvolumeprovider.TaskStateFailingDetached),
+			Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached),
+		)
+		It("should keep polling a failing task that still has its root volume attached", func() {
 			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now().Add(-10*time.Minute))
-			id := putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateFailedDetached)
-			ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
-			deleted := ExpectExists(ctx, env.Client, nodeClaim)
-			Expect(deleted.DeletionTimestamp.IsZero()).To(BeFalse())
-			Expect(deleted.Annotations).To(HaveKeyWithValue(karpv1.NodeClaimTerminationTimestampAnnotationKey, fakeClock.Now().Add(time.Minute).Format(time.RFC3339)))
-			Expect(fakeRecorder.Events).To(Receive(And(ContainSubstring("RootVolumeReplacementDetached"), ContainSubstring(id))))
-			ExpectFinalizersRemoved(ctx, env.Client, deleted)
-		})
-		It("should leave a failed-detached task from an earlier reboot alone", func() {
-			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
-			putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateFailedDetached)
-			ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+			putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateFailing)
+			result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+			Expect(result.RequeueAfter).To(Equal(rootvolume.PollInterval))
 			Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
 		})
 		It("should leave a failed task alone, since the instance boots its original root volume", func() {
