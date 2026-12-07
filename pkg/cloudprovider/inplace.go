@@ -205,9 +205,9 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 //
 //nolint:gocyclo
 func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask, token string) (inPlaceEvaluation, error) {
-	if drifted := c.areStaticFieldsDrifted(nodeClaim, nodeClass); drifted != "" {
-		return inPlaceEvaluation{reasons: []cloudprovider.DriftReason{drifted}, gate: InPlaceGateNotAMIOnly}, nil
-	}
+	// The task is checked before any drift, so no drift, static or not, replaces the node while a swap Karpenter
+	// started may still be running. Terminating the instance mid-swap would leave the original root behind.
+	//
 	// The image the node runs. A succeeded task means the node already runs the task's image, even if
 	// status.imageID hasn't caught up yet.
 	imageID := nodeClaim.Status.ImageID
@@ -228,6 +228,9 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 		case task.Failed():
 			failedImageID = task.ImageID
 		}
+	}
+	if drifted := c.areStaticFieldsDrifted(nodeClaim, nodeClass); drifted != "" {
+		return inPlaceEvaluation{reasons: []cloudprovider.DriftReason{drifted}, gate: InPlaceGateNotAMIOnly}, nil
 	}
 	target, err := c.targetAMI(ctx, nodeClaim, nodeClass)
 	if err != nil {
