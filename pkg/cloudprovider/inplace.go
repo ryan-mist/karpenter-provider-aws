@@ -18,16 +18,12 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
 	"github.com/samber/lo"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -45,19 +41,17 @@ import (
 // Node-level gates for an in-place root volume replacement. Each names the check that sent a NodeClaim with AMI-only
 // drift down the replace path. AMI-level gates are reported in status.amis[].inPlaceUpgrade and reuse its reasons.
 const (
-	InPlaceGateNotAMIOnly               = "NotAMIOnlyDrift"
-	InPlaceGateNoTargetAMI              = "NoTargetAMI"
-	InPlaceGatePreviousAttemptFailed    = "PreviousAttemptFailed"
-	InPlaceGateInstanceNotRunning       = "InstanceNotRunning"
-	InPlaceGateBareMetal                = "BareMetal"
-	InPlaceGateInstanceProductCodes     = "InstanceProductCodes"
-	InPlaceGateInstanceNitroTPM         = "InstanceNitroTPM"
-	InPlaceGateBootMode                 = "BootMode"
-	InPlaceGateENA                      = "ENA"
-	InPlaceGateSriovNet                 = "SriovNet"
-	InPlaceGateKubernetesVersion        = "KubernetesVersion"
-	InPlaceGateKubernetesVersionUnknown = "KubernetesVersionUnknown"
-	InPlaceGateTargetIsCurrentImage     = "TargetIsCurrentImage"
+	InPlaceGateNotAMIOnly            = "NotAMIOnlyDrift"
+	InPlaceGateNoTargetAMI           = "NoTargetAMI"
+	InPlaceGatePreviousAttemptFailed = "PreviousAttemptFailed"
+	InPlaceGateInstanceNotRunning    = "InstanceNotRunning"
+	InPlaceGateBareMetal             = "BareMetal"
+	InPlaceGateInstanceProductCodes  = "InstanceProductCodes"
+	InPlaceGateInstanceNitroTPM      = "InstanceNitroTPM"
+	InPlaceGateBootMode              = "BootMode"
+	InPlaceGateENA                   = "ENA"
+	InPlaceGateSriovNet              = "SriovNet"
+	InPlaceGateTargetIsCurrentImage  = "TargetIsCurrentImage"
 	// InPlaceGateRootVolumeDetached is the cause when a drift reboot is issued again for an operation whose task left
 	// the instance without a root volume.
 	InPlaceGateRootVolumeDetached = "RootVolumeDetached"
@@ -84,10 +78,6 @@ const InPlaceUpgradeUnknownGracePeriod = 15 * time.Minute
 var (
 	deterministicCreateErrorCodes        = []string{awserrors.UnauthorizedOperationErrorCode, "InvalidSnapshot.NotFound", "OperationNotPermitted", "IdempotentParameterMismatch"}
 	deterministicCreateErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
-	// kubernetesMinorInName matches the Kubernetes version in EKS optimized and Bottlerocket AMI names, such as
-	// amazon-eks-node-al2023-x86_64-standard-1.33-v20250101 and bottlerocket-aws-k8s-1.33-x86_64-v1.40.0-abc.
-	kubernetesMinorInName = regexp.MustCompile(`(?:^|[-_])1\.(\d{1,3})(?:[-_]|$)`)
-	kubeletMinor          = regexp.MustCompile(`^v?1\.(\d{1,3})(?:\.|$)`)
 )
 
 // inPlaceChecksIncompleteError is returned while the target AMI's in-place checks are Unknown within the grace period.
@@ -291,7 +281,7 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 	if c.instanceProvider.IsZonalShifted(ctx, inst) {
 		return inPlaceEvaluation{}, fmt.Errorf("instance %s is in zonally shifted availability zone %s (%s), skipping in-place drift", inst.ID, inst.Zone, inst.ZoneID)
 	}
-	e.gate, err = c.inPlaceNodeGate(ctx, nodeClaim, nodeClass, inst, target, imageID)
+	e.gate, err = c.inPlaceNodeGate(ctx, nodeClass, inst, target, imageID)
 	if err != nil {
 		return inPlaceEvaluation{}, err
 	}
@@ -302,7 +292,7 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 // a root volume from an AMI. It returns the first failed gate, or "" when every gate passes.
 //
 //nolint:gocyclo
-func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, inst *instance.Instance, target *v1.AMI, currentImageID string) (string, error) {
+func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2NodeClass, inst *instance.Instance, target *v1.AMI, currentImageID string) (string, error) {
 	if _, ok := c.rootVolumeProvider.Unauthorized(target.ID); ok {
 		// EC2 just refused a real swap toward the AMI. The EC2NodeClass reports it on its next reconcile; until then,
 		// no other node is drained for a swap that would be refused the same way.
@@ -355,40 +345,7 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.N
 	case inst.SriovNetSupport == sriovNetSupportSimple && targetImage.SriovNetSupport != sriovNetSupportSimple:
 		return InPlaceGateSriovNet, nil
 	}
-	// The target is the AMI a fresh launch of this instance type would use, so it already has the variant (standard,
-	// nvidia or neuron) the instance type needs. Only the Kubernetes minor has to match the running node.
-	currentMinor := c.currentKubernetesMinor(ctx, nodeClaim)
-	targetMinor := kubernetesMinorFromName(lo.Ternary(target.Name != "", target.Name, targetImage.Name))
-	switch {
-	case currentMinor == "" || targetMinor == "":
-		return InPlaceGateKubernetesVersionUnknown, nil
-	case currentMinor != targetMinor:
-		return InPlaceGateKubernetesVersion, nil
-	}
 	return "", nil
-}
-
-// currentKubernetesMinor returns the node's Kubernetes minor version from the kubelet the Node reports, or "" when
-// there is no Node.
-func (c *CloudProvider) currentKubernetesMinor(ctx context.Context, nodeClaim *karpv1.NodeClaim) string {
-	if nodeClaim.Status.NodeName != "" {
-		node := &corev1.Node{}
-		if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: nodeClaim.Status.NodeName}, node); err == nil {
-			if m := kubeletMinor.FindStringSubmatch(node.Status.NodeInfo.KubeletVersion); m != nil {
-				return m[1]
-			}
-		} else if client.IgnoreNotFound(err) != nil {
-			log.FromContext(ctx).V(1).Error(err, "failed getting node for in-place drift")
-		}
-	}
-	return ""
-}
-
-func kubernetesMinorFromName(name string) string {
-	if m := kubernetesMinorInName.FindStringSubmatch(name); m != nil {
-		return m[1]
-	}
-	return ""
 }
 
 // isBareMetal reports whether EC2 refuses root volume replacement for the instance type. Mac bare metal is the

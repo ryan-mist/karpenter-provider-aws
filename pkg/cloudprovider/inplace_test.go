@@ -552,25 +552,14 @@ var _ = Describe("In-place AMI drift", func() {
 				apply()
 				expectFallback(cloudprovider.InPlaceGateSriovNet)
 			})
-			It("should replace when the target AMI is for a different Kubernetes minor", func() {
-				target(newStandardAMI).Name = eksImageName("standard", 34, "v2")
-				apply()
-				expectFallback(cloudprovider.InPlaceGateKubernetesVersion)
-			})
-			It("should take the current minor from the kubelet over the image name", func() {
+			It("should swap in place when the kubelet's Kubernetes minor differs from the target AMI's", func() {
+				// The Kubernetes version isn't checked: the target AMI's version can't be known reliably before boot.
 				node.Status.NodeInfo.KubeletVersion = "v1.32.9"
 				ExpectApplied(ctx, env.Client, node)
-				expectFallback(cloudprovider.InPlaceGateKubernetesVersion)
-			})
-			It("should replace when the node is gone, since its Kubernetes minor is unknown", func() {
-				nodeClaim.Status.NodeName = ""
-				expectFallback(cloudprovider.InPlaceGateKubernetesVersionUnknown)
-			})
-			It("should replace when the target AMI's Kubernetes minor is unknown", func() {
-				target(newStandardAMI).Name = "my-custom-ami"
-				images[newStandardAMI].Name = aws.String("my-custom-ami")
+				target(newStandardAMI).Name = eksImageName("standard", 34, "v2")
+				images[newStandardAMI].Name = aws.String(eksImageName("standard", 34, "v2"))
 				apply()
-				expectFallback(cloudprovider.InPlaceGateKubernetesVersionUnknown)
+				expectRebootNode()
 			})
 			It("should return an error instead of draining in a zonally shifted availability zone", func() {
 				shiftZone(zoneID)
@@ -952,9 +941,9 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
 		It("should fail the reboot and name the gate when a gate fails at issue time", func() {
-			target(newStandardAMI).Name = eksImageName("standard", 34, "v2")
+			images[newStandardAMI].EnaSupport = aws.Bool(false)
 			apply()
-			expectRebootFailed(cloudprovider.InPlaceGateKubernetesVersion)
+			expectRebootFailed(cloudprovider.InPlaceGateENA)
 			Expect(rootVolumes.CreateCalls).To(BeEmpty())
 		})
 		It("should fail the reboot when the node picked up another drift reason", func() {
@@ -1059,9 +1048,9 @@ var _ = Describe("In-place AMI drift", func() {
 		It("should replace the drained node rather than reboot it again on the next drift pass", func() {
 			// A failed reboot deletes the NodeClaim, so there is nothing left to loop on. A node whose gate cleared
 			// before the deletion would still be swapped, never plainly rebooted.
-			target(newStandardAMI).Name = eksImageName("standard", 34, "v2")
+			images[newStandardAMI].EnaSupport = aws.Bool(false)
 			apply()
-			expectRebootFailed(cloudprovider.InPlaceGateKubernetesVersion)
+			expectRebootFailed(cloudprovider.InPlaceGateENA)
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 	})

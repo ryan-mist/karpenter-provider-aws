@@ -88,7 +88,7 @@ type AMI struct {
 // Reasons an AMI can't be used for an in-place root volume replacement, reported in status.amis[].inPlaceUpgrade.
 const (
 	// InPlaceUpgradeReasonUnsupportedAMIFamily is set for Windows and Custom AMI families. Windows takes a long first
-	// boot on a fresh root, and Karpenter can't tell which OS or Kubernetes version a Custom AMI carries.
+	// boot on a fresh root, and Karpenter can't tell which OS a Custom AMI carries.
 	InPlaceUpgradeReasonUnsupportedAMIFamily = "UnsupportedAMIFamily"
 	// InPlaceUpgradeReasonProductCodes is set when the AMI carries Marketplace product codes.
 	InPlaceUpgradeReasonProductCodes = "ProductCodes"

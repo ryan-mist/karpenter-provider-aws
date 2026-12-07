@@ -1070,7 +1070,7 @@ Karpenter replaces the root volume only when AMI drift is the node's only drift 
 
 The AMI checks are reported per AMI in [`status.amis`]({{< ref "#statusamis" >}}) and run again every time Karpenter refreshes the EC2NodeClass AMIs:
 
-- The AMI family isn't `Custom` or a Windows family (`UnsupportedAMIFamily`). Karpenter can't tell which Kubernetes version a `Custom` AMI runs; custom AMIs built from AL2023 or Bottlerocket can set that `amiFamily` instead.
+- The AMI family isn't `Custom` or a Windows family (`UnsupportedAMIFamily`). Karpenter can't tell which OS a `Custom` AMI runs; custom AMIs built from AL2023 or Bottlerocket can set that `amiFamily` instead.
 - The AMI has no AWS Marketplace product codes (`ProductCodes`).
 - The account can create a volume from the AMI's root snapshot (`SnapshotNotReadable`). AMIs shared from another account need their snapshots shared too: launch permission on the AMI is not enough.
 - The controller is authorized to make the calls the replacement needs (`Unauthorized`). See [Permissions](#permissions).
@@ -1079,11 +1079,16 @@ The node checks compare the AMI with the running instance. When one fails, Karpe
 
 - The instance is running (`InstanceNotRunning`) and isn't bare metal (`BareMetal`).
 - The instance has no AWS Marketplace product codes (`InstanceProductCodes`).
-- The node's kubelet runs the same Kubernetes minor version as the AMI (`KubernetesVersion`, or `KubernetesVersionUnknown` when either can't be determined, for example for AMIs whose name doesn't carry the version).
 - The AMI supports NitroTPM when the instance has it enabled (`InstanceNitroTPM`).
 - The AMI supports ENA when the instance has it enabled (`ENA`), and enhanced networking with the Intel 82599 VF interface when the instance has it enabled (`SriovNet`).
 - The AMI's boot mode matches the instance's current boot mode when the AMI sets it to `uefi` or `legacy-bios` (`BootMode`).
 - Karpenter's last replacement of the node's root volume, toward any AMI, didn't fail (`PreviousAttemptFailed`).
+
+{{% alert title="Note" color="primary" %}}
+In-place updates don't check the AMI's Kubernetes version against the node's.
+Aliases resolve to AMIs for your cluster's Kubernetes version, so they never move a node to an older version.
+With `amiSelectorTerms`, don't select an AMI with an older Kubernetes minor version than your nodes run; use `ReplaceInstance` for that change.
+{{% /alert %}}
 
 While an AMI's checks haven't run yet or couldn't complete, for example because EC2 throttled a call, drifted nodes wait.
 If the checks are still incomplete after 15 minutes, Karpenter replaces the nodes and records an `InPlaceUpgradeIncomplete` event on the EC2NodeClass naming the check.
