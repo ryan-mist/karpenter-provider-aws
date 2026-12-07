@@ -16,6 +16,7 @@ package nodeclass_test
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/events"
+	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
@@ -82,6 +84,10 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 	}
 
 	BeforeEach(func() {
+		ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{
+			ReservedCapacity: lo.ToPtr(true),
+			RebootForDrift:   lo.ToPtr(true),
+		}}))
 		snapshotAPI = awsEnv.EC2API.Snapshots
 		inPlaceController = newController()
 		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{
@@ -309,7 +315,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			{ID: "ami-amd64", Requirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelInstanceGPUCount, Operator: corev1.NodeSelectorOpExists}}},
 			{ID: "ami-amd64", Requirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelInstanceAcceleratorCount, Operator: corev1.NodeSelectorOpExists}}},
 		}
-		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, awsEnv.AMIProvider, awsEnv.EC2API, nil).Reconcile(ctx, nodeClass)
+		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, nil).Reconcile(ctx, nodeClass)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(withoutTime(nodeClass.Status.AMIs[0].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		Expect(withoutTime(nodeClass.Status.AMIs[1].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
@@ -382,6 +388,67 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectApplied(ctx, env.Client, nodeClaim, armNodeClaim)
 		})
 
+		Context("RebootForDrift disabled", func() {
+			var recorder *record.FakeRecorder
+			// inactiveEvents drains the events the real recorder let through, which dedupes them.
+			inactiveEvents := func() []string {
+				var out []string
+				for {
+					select {
+					case e := <-recorder.Events:
+						if strings.Contains(e, "InPlaceUpgradeInactive") {
+							out = append(out, e)
+						}
+					default:
+						return out
+					}
+				}
+			}
+			BeforeEach(func() {
+				ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{
+					ReservedCapacity: lo.ToPtr(true),
+					RebootForDrift:   lo.ToPtr(false),
+				}}))
+				recorder = record.NewFakeRecorder(100)
+				dryRunController = nodeclass.NewController(awsEnv.Clock, env.Client, cloudProvider, events.NewRecorder(recorder), fake.DefaultRegion,
+					awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider,
+					awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.EC2API, awsEnv.ValidationCache,
+					awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun, nodeclass.WithRootVolumeProvider(rootVolumes))
+			})
+			It("should make no in-place EC2 calls and write no inPlaceUpgrade", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+				Expect(nodeClass.Status.AMIs).To(HaveLen(2))
+				for _, ami := range nodeClass.Status.AMIs {
+					Expect(ami.InPlaceUpgrade).To(BeNil())
+				}
+				Expect(snapshotAPI.CallCount()).To(Equal(0))
+				Expect(dryRuns()).To(BeEmpty())
+				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(0))
+			})
+			It("should clear inPlaceUpgrade written while the gate was enabled", func() {
+				gateOn := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{RebootForDrift: lo.ToPtr(true)}}))
+				ExpectObjectReconciled(gateOn, env.Client, dryRunController, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(BeNil())
+				Expect(inPlaceUpgrade("ami-arm64")).To(BeNil())
+			})
+			It("should warn once that ReplaceRootVolume is inactive", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				warnings := inactiveEvents()
+				Expect(warnings).To(HaveLen(1))
+				Expect(warnings[0]).To(HavePrefix(corev1.EventTypeWarning))
+				Expect(warnings[0]).To(ContainSubstring("RebootForDrift"))
+			})
+			It("should not warn for an EC2NodeClass with amiDriftPolicy ReplaceInstance", func() {
+				nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+				ExpectApplied(ctx, env.Client, nodeClass)
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(inactiveEvents()).To(BeEmpty())
+			})
+		})
 		It("should mark AMIs supported when the dry run is allowed, with the same parameters and tags as the real call", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))

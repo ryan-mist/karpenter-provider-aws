@@ -16,6 +16,7 @@ package nodeclass
 
 import (
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -32,5 +33,19 @@ func WaitingOnNodeClaimTerminationEvent(nodeClass *v1.EC2NodeClass, names []stri
 		Reason:         "WaitingOnNodeClaimTermination",
 		Message:        fmt.Sprintf("Waiting on NodeClaim termination for %s", utils.PrettySlice(names, 5)),
 		DedupeValues:   []string{string(nodeClass.UID)},
+	}
+}
+
+// InPlaceUpgradeInactiveEvent reports that amiDriftPolicy ReplaceRootVolume has no effect because the RebootForDrift
+// feature gate is disabled, so drifted nodes are replaced. It repeats at most hourly while the EC2NodeClass keeps the
+// policy, so a long-lived misconfiguration stays visible without an event on every reconcile.
+func InPlaceUpgradeInactiveEvent(nodeClass *v1.EC2NodeClass) events.Event {
+	return events.Event{
+		InvolvedObject: nodeClass,
+		Type:           corev1.EventTypeWarning,
+		Reason:         "InPlaceUpgradeInactive",
+		Message:        "amiDriftPolicy ReplaceRootVolume has no effect while the RebootForDrift feature gate is disabled, so drifted nodes are replaced",
+		DedupeValues:   []string{string(nodeClass.UID)},
+		DedupeTimeout:  time.Hour,
 	}
 }

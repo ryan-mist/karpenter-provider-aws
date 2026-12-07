@@ -33,6 +33,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/events"
+	karpoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	nodeclaimutils "sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
 
@@ -94,10 +96,12 @@ type dryRunResult struct {
 // including whether the controller is authorized to make the calls a swap to each AMI needs. It only writes
 // status.amis, never an EC2NodeClass condition, so it never blocks validation or launches. It runs right after the AMI
 // reconciler and never fails the EC2NodeClass reconcile: a check that can't complete marks the AMI with reason
-// Unknown, which holds AMI drift on that AMI for a grace period instead of replacing nodes.
+// Unknown, which holds AMI drift on that AMI for a grace period instead of replacing nodes. With the RebootForDrift
+// feature gate disabled, core never asks the cloud provider to resolve drift in place, so the checks don't run.
 type InPlaceUpgrade struct {
 	clk                clock.Clock
 	kubeClient         client.Client
+	recorder           events.Recorder
 	amiProvider        amifamily.Provider
 	ec2api             sdk.EC2API
 	rootVolumeProvider rootvolume.Provider
@@ -107,10 +111,12 @@ type InPlaceUpgrade struct {
 
 // NewInPlaceUpgradeReconciler builds the reconciler. rootVolumeProvider may be nil, in which case the permission dry runs are skipped; the cloud
 // provider never replaces root volumes without one.
-func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, amiProvider amifamily.Provider, ec2api sdk.EC2API, rootVolumeProvider rootvolume.Provider) *InPlaceUpgrade {
+func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, recorder events.Recorder, amiProvider amifamily.Provider, ec2api sdk.EC2API,
+	rootVolumeProvider rootvolume.Provider) *InPlaceUpgrade {
 	return &InPlaceUpgrade{
 		clk:                clk,
 		kubeClient:         kubeClient,
+		recorder:           recorder,
 		amiProvider:        amiProvider,
 		ec2api:             ec2api,
 		rootVolumeProvider: rootVolumeProvider,
@@ -121,7 +127,11 @@ func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, amiP
 
 //nolint:gocyclo
 func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeClass) (reconcile.Result, error) {
-	if !nodeClass.ReplacesRootVolumeOnAMIDrift() {
+	gated := !karpoptions.FromContext(ctx).FeatureGates.RebootForDrift
+	if gated && nodeClass.ReplacesRootVolumeOnAMIDrift() {
+		u.recorder.Publish(InPlaceUpgradeInactiveEvent(nodeClass))
+	}
+	if gated || !nodeClass.ReplacesRootVolumeOnAMIDrift() {
 		for i := range nodeClass.Status.AMIs {
 			nodeClass.Status.AMIs[i].InPlaceUpgrade = nil
 		}

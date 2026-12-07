@@ -115,7 +115,7 @@ func NewController(
 		reconcilers: []reconcile.TypedReconciler[*v1.EC2NodeClass]{
 			NewAMIReconciler(clk, amiProvider),
 			// Must run right after the AMI reconciler, which rebuilds status.amis.
-			NewInPlaceUpgradeReconciler(clk, kubeClient, amiProvider, ec2api, o.rootVolumeProvider),
+			NewInPlaceUpgradeReconciler(clk, kubeClient, recorder, amiProvider, ec2api, o.rootVolumeProvider),
 			NewCapacityReservationReconciler(clk, capacityReservationProvider),
 			NewPlacementGroupReconciler(clk, placementGroupProvider),
 			NewSubnetReconciler(clk, subnetProvider),
