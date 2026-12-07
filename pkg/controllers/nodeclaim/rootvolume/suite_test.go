@@ -374,6 +374,35 @@ var _ = Describe("Controller", func() {
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
 	})
 	Context("detached", func() {
+		It("should count the failing-detached failure it acts on", func() {
+			count := func() float64 {
+				total := 0.0
+				for _, o := range []string{"succeeded", "failed", "failed_detached"} {
+					if m, ok := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": o}); ok {
+						total += m.GetCounter().GetValue()
+					}
+				}
+				return total
+			}
+			detached := func() float64 {
+				m, ok := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "failed_detached"})
+				return lo.Ternary(ok, m.GetCounter().GetValue(), 0)
+			}
+			before, beforeDetached := count(), detached()
+			nodeClaim.Finalizers = []string{karpv1.TerminationFinalizer}
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{karpv1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now().Add(-10*time.Minute))
+			putTask(targetImageID, token, rootvolumeprovider.TaskStateFailingDetached)
+			ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+			deleted := ExpectExists(ctx, env.Client, nodeClaim)
+			Expect(deleted.DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(count()).To(Equal(before + 1))
+			Expect(detached()).To(Equal(beforeDetached + 1))
+			// Reading the task again while the NodeClaim terminates doesn't count it twice.
+			ExpectObjectReconciled(ctx, env.Client, controller, deleted)
+			Expect(count()).To(Equal(before + 1))
+			ExpectFinalizersRemoved(ctx, env.Client, deleted)
+		})
 		DescribeTable("should fail the reboot right away when this reboot's task left the instance without a root volume",
 			func(state ec2types.ReplaceRootVolumeTaskState) {
 				nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{karpv1.RebootTerminationGracePeriodAnnotationKey: "1m"})

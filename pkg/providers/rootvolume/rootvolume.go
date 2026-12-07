@@ -403,9 +403,11 @@ func (p *DefaultProvider) store(task Task) {
 		// Terminal tasks never change, so a non-terminal read is stale
 		return
 	}
-	seenRunning := ok && !e.task.Terminal()
+	seenRunning := ok && !e.task.Terminal() && !e.task.Detached()
 	e.task = task
-	if task.Terminal() && !e.observed {
+	// A detached task is counted as soon as it is seen failing-detached, since Karpenter acts on it then and the
+	// NodeClaim, with the provider's interest in the task, is usually gone before EC2 fails it.
+	if (task.Terminal() || task.Detached()) && !e.observed {
 		e.observed = true
 		if seenRunning || p.clk.Since(completed(task)) <= metricsMaxAge {
 			observe(task)
@@ -467,10 +469,10 @@ func (p *DefaultProvider) gc() {
 
 func observe(task Task) {
 	outcome := OutcomeFailed
-	switch task.State {
-	case ec2types.ReplaceRootVolumeTaskStateSucceeded:
+	switch {
+	case task.Succeeded():
 		outcome = OutcomeSucceeded
-	case ec2types.ReplaceRootVolumeTaskStateFailedDetached:
+	case task.Detached():
 		outcome = OutcomeFailedDetached
 	}
 	labels := map[string]string{outcomeLabel: outcome}

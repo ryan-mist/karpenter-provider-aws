@@ -33,24 +33,25 @@ const (
 
 var Outcome = opmetrics.Label{
 	Name: outcomeLabel,
-	Help: "The terminal state of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.",
+	Help: "The outcome of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.",
 	Values: []opmetrics.Value{
 		{Name: OutcomeSucceeded, Help: "The replacement root volume is attached and the instance is available."},
 		{Name: OutcomeFailed, Help: "The task failed and the original root volume is still attached."},
-		{Name: OutcomeFailedDetached, Help: "The task failed and the instance has no root volume attached."},
+		{Name: OutcomeFailedDetached, Help: "The task failed after detaching the root volume: it is failing-detached or failed-detached."},
 	},
 }
 
 var (
-	// TasksTotal and TaskDurationSeconds are observed once per task, when the provider first sees it terminal. Tasks
-	// that completed long before the provider first saw them, as when the cache hydrates after a restart, are skipped.
+	// TasksTotal and TaskDurationSeconds are observed once per task, when the provider first sees it terminal or
+	// failing-detached. Tasks that completed long before the provider first saw them, as when the cache hydrates after
+	// a restart, are skipped. A failing-detached task has no completion time yet, so it adds no duration sample.
 	TasksTotal = opmetrics.NewPrometheusCounter(
 		crmetrics.Registry,
 		prometheus.CounterOpts{
 			Namespace: metrics.Namespace,
 			Subsystem: cloudProviderSubsystem,
 			Name:      "root_volume_replacement_tasks_total",
-			Help:      "Number of replace root volume tasks Karpenter created that reached a terminal state, dimensioned by outcome.",
+			Help:      "Number of replace root volume tasks Karpenter created whose outcome is known, dimensioned by outcome. A task that fails after detaching the root volume is counted when EC2 reports it failing-detached.",
 		},
 		[]opmetrics.Label{Outcome},
 		opmetrics.Alpha,

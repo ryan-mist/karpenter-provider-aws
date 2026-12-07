@@ -1150,24 +1150,24 @@ Current count of nodes in cluster state
 ## Cloudprovider Metrics
 
 ### `karpenter_cloudprovider_root_volume_replacement_tasks_total`
-Number of replace root volume tasks Karpenter created that reached a terminal state, dimensioned by outcome.
+Number of replace root volume tasks Karpenter created whose outcome is known, dimensioned by outcome. A task that fails after detaching the root volume is counted when EC2 reports it failing-detached.
 - Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
 - Stability Level: ALPHA
 - Dimensions:
-  - `outcome` — The terminal state of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.
+  - `outcome` — The outcome of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.
     - `succeeded` — The replacement root volume is attached and the instance is available.
     - `failed` — The task failed and the original root volume is still attached.
-    - `failed_detached` — The task failed and the instance has no root volume attached.
+    - `failed_detached` — The task failed after detaching the root volume: it is failing-detached or failed-detached.
 
 ### `karpenter_cloudprovider_root_volume_replacement_task_duration_seconds`
 Time from a replace root volume task's start to its completion as reported by EC2, dimensioned by outcome.
 - Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
 - Stability Level: ALPHA
 - Dimensions:
-  - `outcome` — The terminal state of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.
+  - `outcome` — The outcome of the replace root volume task. See https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRootVolumeTask.html.
     - `succeeded` — The replacement root volume is attached and the instance is available.
     - `failed` — The task failed and the original root volume is still attached.
-    - `failed_detached` — The task failed and the instance has no root volume attached.
+    - `failed_detached` — The task failed after detaching the root volume: it is failing-detached or failed-detached.
 
 ### `karpenter_cloudprovider_instance_type_offering_price_estimate`
 Instance type offering estimated hourly price used when making informed decisions on node cost calculation, based on instance type, capacity type, and zone.

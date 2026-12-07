@@ -698,6 +698,24 @@ var _ = Describe("Metrics", func() {
 		Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed, "failed"),
 		Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached, "failed_detached"),
 	)
+	It("should count a failing-detached task once, as failed_detached, when EC2 later fails it", func() {
+		id := putTask(instanceID, imageID, token, rootvolume.TaskStateFailingDetached, fakeClock.Now().Add(-10*time.Minute))
+		for range 2 {
+			_, err := provider.Latest(ctx, instanceID, time.Time{})
+			Expect(err).ToNot(HaveOccurred())
+		}
+		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "failed_detached"})
+		// No completion time yet, so no duration sample.
+		_, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_task_duration_seconds", map[string]string{"outcome": "failed_detached"})
+		Expect(found).To(BeFalse())
+
+		fakeEC2API.SetReplaceRootVolumeTaskState(id, ec2types.ReplaceRootVolumeTaskStateFailedDetached)
+		_, err := provider.Latest(ctx, instanceID, time.Time{})
+		Expect(err).ToNot(HaveOccurred())
+		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "failed_detached"})
+		_, found = FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "failed"})
+		Expect(found).To(BeFalse())
+	})
 	It("should not observe tasks that finished long before the provider first saw them", func() {
 		putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-3*time.Hour))
 		_, err := provider.Latest(ctx, instanceID, time.Time{})
