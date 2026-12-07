@@ -614,14 +614,13 @@ var _ = Describe("In-place AMI drift", func() {
 				t.CompleteTime = time.Time{}
 				rootVolumes.AddTask(t)
 				expectInProgress("is failing")
-				// Once it fails toward the target, the node is replaced rather than swapped again.
+				// Once it fails, the node is replaced rather than swapped again.
 				t.State = ec2types.ReplaceRootVolumeTaskStateFailed
 				t.CompleteTime = clk.Now()
 				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
-				// The window after the task finished closes the scope.
-				clk.Step(rootvolume.Window)
-				rootVolumes.LatestError = fmt.Errorf("must not be called")
-				expectRebootNode()
+				// The failure isn't forgotten after the window, for example while disruption budgets hold the node.
+				clk.Step(2 * rootvolume.Window)
+				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			})
 			It("should return an error while rebooting before the swap created its task", func() {
 				setRebooting(karpv1.RebootReasonRequested, metav1.ConditionTrue)
@@ -736,10 +735,17 @@ var _ = Describe("In-place AMI drift", func() {
 				Entry("failing-detached toward an older target", rootvolume.TaskStateFailingDetached, false, "ami-older"),
 				Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached, false, newStandardAMI),
 			)
-			It("should retry in place when the failed task was toward an older target", func() {
+			It("should replace rather than retry in place when the failed task was toward an older target", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 				rootVolumes.AddTask(task("ami-older", ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
-				expectRebootNode()
+				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
+			})
+			It("should not replace a node whose swap failed once it is no longer drifted", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
+				useInstanceType("m5.large", newStandardAMI)
+				apply()
+				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
 			It("should ignore tasks Karpenter didn't create", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
@@ -776,6 +782,27 @@ var _ = Describe("In-place AMI drift", func() {
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 			rebootingSince(clk.Now().Add(-2 * rootvolume.Window))
 			expectInProgress("is in-progress")
+		})
+		It("should remember a swap that failed before a restart, long after the window, from the cache", func() {
+			awsEnv.EC2API.PutReplaceRootVolumeTask(ec2types.ReplaceRootVolumeTask{
+				ReplaceRootVolumeTaskId: aws.String(fake.ReplaceRootVolumeTaskID()),
+				InstanceId:              instance.InstanceId,
+				ImageId:                 aws.String("ami-older"),
+				TaskState:               ec2types.ReplaceRootVolumeTaskStateFailed,
+				StartTime:               aws.String(clk.Now().Add(-5 * rootvolume.Window).UTC().Format(time.RFC3339)),
+				CompleteTime:            aws.String(clk.Now().Add(-4 * rootvolume.Window).UTC().Format(time.RFC3339)),
+				Tags: []ec2types.Tag{
+					{Key: aws.String("kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName), Value: aws.String("owned")},
+					{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(rootvolume.Token("operation"))},
+				},
+			})
+			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+			rebootingSince(clk.Now().Add(-5 * rootvolume.Window))
+			expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
+			calls := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
+			clk.Step(rootvolume.Window)
+			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
 		})
 		It("should read a NodeClaim whose reboot ended before the window once, then use status.imageID", func() {
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)

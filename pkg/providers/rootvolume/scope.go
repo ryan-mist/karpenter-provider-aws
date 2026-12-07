@@ -43,7 +43,9 @@ type CachedTask func() (task *Task, known bool)
 //   - its Rebooting condition is True, or went False within Window
 //   - Karpenter's latest task on the instance hasn't finished, however long ago the reboot ended, so a task that is
 //     stuck past Window is never mistaken for no task and the node is never drained for a second swap
-//   - that task finished within Window
+//   - that task failed, however long ago, so a node whose swap failed is replaced rather than swapped again even
+//     when disruption budgets hold it past Window
+//   - that task succeeded within Window
 //   - the cache doesn't know the instance yet, for example after a restart, so one read finds a task still running
 //     from before it
 //
@@ -64,7 +66,7 @@ func LookupSince(nodeClaim *karpv1.NodeClaim, now time.Time, cached CachedTask) 
 		return time.Time{}, false
 	}
 	task, known := cached()
-	if !known || (task != nil && (!task.Terminal() || now.Sub(completed(*task)) < Window)) {
+	if !known || (task != nil && (!task.Terminal() || task.Failed() || now.Sub(completed(*task)) < Window)) {
 		return cond.LastTransitionTime.Time, true
 	}
 	return time.Time{}, false

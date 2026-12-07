@@ -143,12 +143,20 @@ var _ = Describe("InScope", func() {
 			Entry("failing", ec2types.ReplaceRootVolumeTaskStateFailing),
 			Entry("failing-detached", ec2types.ReplaceRootVolumeTaskState("failing-detached")),
 		)
-		It("should include it for the window after the task finished", func() {
-			task := &rootvolumeprovider.Task{State: ec2types.ReplaceRootVolumeTaskStateFailed, Token: "token", StartTime: now.Add(-time.Hour), CompleteTime: now.Add(-29 * time.Minute)}
+		It("should include it for the window after the task succeeded", func() {
+			task := &rootvolumeprovider.Task{State: ec2types.ReplaceRootVolumeTaskStateSucceeded, Token: "token", StartTime: now.Add(-time.Hour), CompleteTime: now.Add(-29 * time.Minute)}
 			Expect(rootvolume.InScope(nodeClaim, now, cachedTask(task, true))).To(BeTrue())
 			task.CompleteTime = now.Add(-31 * time.Minute)
 			Expect(rootvolume.InScope(nodeClaim, now, cachedTask(task, true))).To(BeFalse())
 		})
+		DescribeTable("should include it however long ago the task failed, so the failure isn't forgotten",
+			func(state ec2types.ReplaceRootVolumeTaskState) {
+				task := &rootvolumeprovider.Task{State: state, Token: "token", StartTime: now.Add(-48 * time.Hour), CompleteTime: now.Add(-47 * time.Hour)}
+				Expect(rootvolume.InScope(nodeClaim, now, cachedTask(task, true))).To(BeTrue())
+			},
+			Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed),
+			Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached),
+		)
 		It("should exclude it when the cache knows the instance has no task", func() {
 			Expect(rootvolume.InScope(nodeClaim, now, cachedTask(nil, true))).To(BeFalse())
 		})

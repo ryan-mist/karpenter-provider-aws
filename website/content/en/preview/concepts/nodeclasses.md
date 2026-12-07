@@ -1083,7 +1083,7 @@ The node checks compare the AMI with the running instance. When one fails, Karpe
 - The AMI supports NitroTPM when the instance has it enabled (`InstanceNitroTPM`).
 - The AMI supports ENA when the instance has it enabled (`ENA`), and enhanced networking with the Intel 82599 VF interface when the instance has it enabled (`SriovNet`).
 - The AMI's boot mode matches the instance's current boot mode when the AMI sets it to `uefi` or `legacy-bios` (`BootMode`).
-- The last replacement toward the same AMI didn't fail (`PreviousAttemptFailed`).
+- Karpenter's last replacement of the node's root volume, toward any AMI, didn't fail (`PreviousAttemptFailed`).
 
 While an AMI's checks haven't run yet or couldn't complete, for example because EC2 throttled a call, drifted nodes wait.
 If the checks are still incomplete after 15 minutes, Karpenter replaces the nodes and records an `InPlaceUpgradeIncomplete` event on the EC2NodeClass naming the check.

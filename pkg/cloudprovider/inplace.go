@@ -215,7 +215,7 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 	// The image the node runs. A succeeded task means the node already runs the task's image, even if
 	// status.imageID hasn't caught up yet.
 	imageID := nodeClaim.Status.ImageID
-	var failedImageID string
+	var failed bool
 	if task := rv.task; rv.inScope {
 		switch {
 		case task.Detached():
@@ -233,7 +233,7 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 		case task.Succeeded() && task.ImageID != "":
 			imageID = task.ImageID
 		case task.Failed():
-			failedImageID = task.ImageID
+			failed = true
 		}
 	}
 	if drifted := c.areStaticFieldsDrifted(nodeClaim, nodeClass); drifted != "" {
@@ -281,8 +281,9 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 	case target == nil:
 		e.gate = InPlaceGateNoTargetAMI
 		return e, nil
-	case failedImageID != "" && failedImageID == target.ID:
-		// Karpenter's last attempt toward this exact target failed. Retrying in place would likely fail the same way.
+	case failed:
+		// Karpenter's latest swap on the instance failed, toward this target or an earlier one. The node is being
+		// disrupted anyway, so it is replaced rather than risk draining it again for a swap that may fail the same way.
 		e.gate = InPlaceGatePreviousAttemptFailed
 		return e, nil
 	}
