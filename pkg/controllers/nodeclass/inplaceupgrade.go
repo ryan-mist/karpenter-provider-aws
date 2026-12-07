@@ -37,6 +37,7 @@ import (
 	nodeclaimutils "sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
+	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
@@ -89,11 +90,6 @@ type dryRunResult struct {
 	at           time.Time
 }
 
-// SnapshotAPI is the EC2 call the snapshot check needs.
-type SnapshotAPI interface {
-	DescribeSnapshots(context.Context, *ec2.DescribeSnapshotsInput, ...func(*ec2.Options)) (*ec2.DescribeSnapshotsOutput, error)
-}
-
 // InPlaceUpgrade fills status.amis[].inPlaceUpgrade for EC2NodeClasses with amiDriftPolicy ReplaceRootVolume,
 // including whether the controller is authorized to make the calls a swap to each AMI needs. It only writes
 // status.amis, never an EC2NodeClass condition, so it never blocks validation or launches. It runs right after the AMI
@@ -103,21 +99,20 @@ type InPlaceUpgrade struct {
 	clk                clock.Clock
 	kubeClient         client.Client
 	amiProvider        amifamily.Provider
-	snapshotAPI        SnapshotAPI
+	ec2api             sdk.EC2API
 	rootVolumeProvider rootvolume.Provider
 	snapshotCache      *cache.Cache
 	dryRunCache        *cache.Cache
 }
 
-// NewInPlaceUpgradeReconciler builds the reconciler. snapshotAPI may be nil, in which case every AMI is
-// reported Unknown. rootVolumeProvider may be nil, in which case the permission dry runs are skipped; the cloud
+// NewInPlaceUpgradeReconciler builds the reconciler. rootVolumeProvider may be nil, in which case the permission dry runs are skipped; the cloud
 // provider never replaces root volumes without one.
-func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, amiProvider amifamily.Provider, snapshotAPI SnapshotAPI, rootVolumeProvider rootvolume.Provider) *InPlaceUpgrade {
+func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, amiProvider amifamily.Provider, ec2api sdk.EC2API, rootVolumeProvider rootvolume.Provider) *InPlaceUpgrade {
 	return &InPlaceUpgrade{
 		clk:                clk,
 		kubeClient:         kubeClient,
 		amiProvider:        amiProvider,
-		snapshotAPI:        snapshotAPI,
+		ec2api:             ec2api,
 		rootVolumeProvider: rootVolumeProvider,
 		snapshotCache:      cache.New(snapshotReadableTTL, time.Minute),
 		dryRunCache:        cache.New(time.Hour, time.Hour),
@@ -222,12 +217,12 @@ func (u *InPlaceUpgrade) permissionChecksEnabled(ctx context.Context) bool {
 // checkSnapshotPermission runs a DryRun DescribeSnapshots for one of the AMIs' root snapshots. It returns the denied
 // action, or "" when the call is allowed or couldn't be checked, and whether to requeue.
 func (u *InPlaceUpgrade) checkSnapshotPermission(ctx context.Context, nodeClass *v1.EC2NodeClass, snapshotID string) (string, bool) {
-	if !u.permissionChecksEnabled(ctx) || u.snapshotAPI == nil {
+	if !u.permissionChecksEnabled(ctx) {
 		return "", false
 	}
 	result, ok := u.cachedDryRun(nodeClass, dryRunKeyDescribeSnapshots)
 	if !ok {
-		_, err := u.snapshotAPI.DescribeSnapshots(ctx, &ec2.DescribeSnapshotsInput{
+		_, err := u.ec2api.DescribeSnapshots(ctx, &ec2.DescribeSnapshotsInput{
 			Filters: []ec2types.Filter{{Name: aws.String("snapshot-id"), Values: []string{snapshotID}}},
 			DryRun:  aws.Bool(true),
 		})
@@ -451,15 +446,12 @@ func (u *InPlaceUpgrade) readableSnapshots(ctx context.Context, snapshotIDs []st
 	if len(misses) == 0 {
 		return out, nil
 	}
-	if u.snapshotAPI == nil {
-		return out, fmt.Errorf("describing snapshots, no snapshot API configured")
-	}
 	// Without owner or restorable-by parameters, DescribeSnapshots returns every snapshot the account can create a
 	// volume from: its own, those shared with it and public ones. The snapshot-id filter drops the ones it can't
 	// read from the result, where listing them in SnapshotIds would fail the whole call.
 	found := map[string]bool{}
 	for _, chunk := range lo.Chunk(misses, 200) {
-		paginator := ec2.NewDescribeSnapshotsPaginator(u.snapshotAPI, &ec2.DescribeSnapshotsInput{
+		paginator := ec2.NewDescribeSnapshotsPaginator(u.ec2api, &ec2.DescribeSnapshotsInput{
 			Filters: []ec2types.Filter{{Name: aws.String("snapshot-id"), Values: chunk}},
 		})
 		for paginator.HasMorePages() {

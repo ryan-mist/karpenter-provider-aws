@@ -82,8 +82,8 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 	}
 
 	BeforeEach(func() {
-		snapshotAPI = fake.NewSnapshotAPI()
-		inPlaceController = newController(nodeclass.WithSnapshotAPI(snapshotAPI))
+		snapshotAPI = awsEnv.EC2API.Snapshots
+		inPlaceController = newController()
 		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{
 			Spec: v1.EC2NodeClassSpec{
 				AMIFamily:        lo.ToPtr(v1.AMIFamilyAL2023),
@@ -251,10 +251,11 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		Expect(nodeClass.StatusConditions().Get(v1.ConditionTypeAMIsReady).IsTrue()).To(BeTrue())
 		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "describing the AMI failed"}))
 	})
-	It("should report Unknown when no snapshot API is configured", func() {
+	It("should check snapshots through the EC2 API the controller is given, with no other option", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, newController(), nodeClass)
-		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
+		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+		Expect(awsEnv.EC2API.Snapshots.CallCount()).To(BeNumerically(">", 0))
 	})
 	It("should cache snapshot results across reconciles", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
@@ -308,7 +309,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			{ID: "ami-amd64", Requirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelInstanceGPUCount, Operator: corev1.NodeSelectorOpExists}}},
 			{ID: "ami-amd64", Requirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelInstanceAcceleratorCount, Operator: corev1.NodeSelectorOpExists}}},
 		}
-		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, awsEnv.AMIProvider, snapshotAPI, nil).Reconcile(ctx, nodeClass)
+		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, awsEnv.AMIProvider, awsEnv.EC2API, nil).Reconcile(ctx, nodeClass)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(withoutTime(nodeClass.Status.AMIs[0].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		Expect(withoutTime(nodeClass.Status.AMIs[1].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
@@ -373,7 +374,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 
 		BeforeEach(func() {
 			rootVolumes = rootvolume.NewDefaultProvider(ctx, awsEnv.EC2API, awsEnv.Clock, options.FromContext(ctx).ClusterName)
-			dryRunController = newController(nodeclass.WithSnapshotAPI(snapshotAPI), nodeclass.WithRootVolumeProvider(rootVolumes))
+			dryRunController = newController(nodeclass.WithRootVolumeProvider(rootVolumes))
 			nodeClass.Spec.Tags = map[string]string{"team": "a"}
 			ExpectApplied(ctx, env.Client, nodeClass)
 			nodeClaim = nodeClaimFor("i-0123456789abcdef0", karpv1.ArchitectureAmd64)
@@ -614,7 +615,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(lastTransition()).To(BeTemporally("==", first))
 			// A new controller has no in-memory state; the time comes from the status.
 			awsEnv.Clock.Step(10 * time.Minute)
-			ExpectObjectReconciled(ctx, env.Client, newController(nodeclass.WithSnapshotAPI(snapshotAPI)), nodeClass)
+			ExpectObjectReconciled(ctx, env.Client, newController(), nodeClass)
 			Expect(lastTransition()).To(BeTemporally("==", first))
 			Expect(inPlaceUpgrade("ami-amd64").Reason).To(Equal(v1.InPlaceUpgradeReasonUnknown))
 		})
