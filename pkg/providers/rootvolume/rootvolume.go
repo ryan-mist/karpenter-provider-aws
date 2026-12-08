@@ -125,14 +125,6 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 	if err != nil {
 		// The outcome may be a task the cache doesn't hold, so the next Latest describes instead of trusting it.
 		p.markStale(instanceID)
-		switch errorCode(err) {
-		case "IdempotentParameterMismatch":
-			// The operation's task exists, created toward another image or with other tags. The next Latest finds it.
-			return nil, fmt.Errorf("replacing root volume, the operation's task exists with other parameters, %w", err)
-		case "IncorrectInstanceState":
-			// Another token's task is active or the instance isn't running. EC2 returns our own task before this check.
-			return nil, fmt.Errorf("replacing root volume, %w", err)
-		}
 		err = p.createError(imageID, err)
 		if rejected, ok := lo.ErrorsAs[*rejectedError](err); ok {
 			log.FromContext(ctx).Error(err, "failed replacing root volume")
@@ -267,10 +259,16 @@ func (p *DefaultProvider) describeDenied() bool {
 }
 
 // createError classifies a failed create. A denial is remembered for imageID, and a terminated instance is reported as
-// not found. Everything else, such as throttling and server errors, is left to the caller's retry with the same token.
+// not found. Everything else is left to the caller's retry with the same token: throttling and server errors,
+// IdempotentParameterMismatch (the operation's task exists toward another image or with other tags, which the next
+// Latest finds), and IncorrectInstanceState (another token's task is active or the instance isn't running; EC2
+// returns our own task before this check).
 func (p *DefaultProvider) createError(imageID string, err error) error {
 	wrapped := fmt.Errorf("creating replace root volume task, %w", err)
-	code := errorCode(err)
+	var code string
+	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
+		code = apiErr.ErrorCode()
+	}
 	switch {
 	case code == awserrors.UnauthorizedOperationErrorCode:
 		p.recordUnauthorized(imageID, DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
@@ -406,11 +404,4 @@ func observe(task Task) {
 // completed returns when the task completed, falling back to its start time if EC2 did not report a completion time.
 func completed(task Task) time.Time {
 	return lo.Ternary(task.CompleteTime.IsZero(), task.StartTime, task.CompleteTime)
-}
-
-func errorCode(err error) string {
-	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
-		return apiErr.ErrorCode()
-	}
-	return ""
 }
