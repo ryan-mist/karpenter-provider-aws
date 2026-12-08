@@ -106,7 +106,7 @@ func NewControllers(
 ) []controller.Controller {
 	controllers := []controller.Controller{
 		nodeclasshash.NewController(kubeClient, caBundle),
-		nodeclass.NewController(clk, kubeClient, cloudProvider, recorder, cfg.Region, subnetProvider, securityGroupProvider, amiProvider, instanceProfileProvider, instanceTypeProvider, launchTemplateProvider, capacityReservationProvider, placementGroupProvider, ec2api, validationCache, recreationCache, amiResolver, celEnv, options.FromContext(ctx).DisableDryRun, nodeClassOptions(rootVolumeProvider)...),
+		nodeclass.NewController(clk, kubeClient, cloudProvider, recorder, cfg.Region, subnetProvider, securityGroupProvider, amiProvider, instanceProfileProvider, instanceTypeProvider, launchTemplateProvider, capacityReservationProvider, placementGroupProvider, rootVolumeProvider, ec2api, validationCache, recreationCache, amiResolver, celEnv, options.FromContext(ctx).DisableDryRun),
 		nodeclaimgarbagecollection.NewController(kubeClient, cloudProvider),
 		nodeclaimtagging.NewController(kubeClient, cloudProvider, instanceProvider),
 		nodeclaimrootvolume.NewController(kubeClient, cloudProvider, clk, recorder, rootVolumeProvider),
@@ -137,13 +137,4 @@ func NewControllers(
 		controllers = append(controllers, interruption.NewController(kubeClient, clk, cloudProvider, recorder, prov, sqsAPI, unavailableOfferings))
 	}
 	return controllers
-}
-
-// nodeClassOptions wires the in-place upgrade permission checks.
-func nodeClassOptions(rootVolumeProvider rootvolume.Provider) []nodeclass.Option {
-	var opts []nodeclass.Option
-	if rootVolumeProvider != nil {
-		opts = append(opts, nodeclass.WithRootVolumeProvider(rootVolumeProvider))
-	}
-	return opts
 }

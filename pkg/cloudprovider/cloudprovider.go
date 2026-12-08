@@ -331,7 +331,7 @@ func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim,
 		return fmt.Errorf("getting instance ID, %w", err)
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("id", id))
-	if c.rootVolumeProvider != nil && disruptionReason(nodeClaim) == karpv1.DisruptionReasonDrifted {
+	if disruptionReason(nodeClaim) == karpv1.DisruptionReasonDrifted {
 		rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
 		if err != nil {
 			return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
@@ -382,9 +382,6 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
 	if err != nil || nodeClass == nil {
 		return cloudprovider.NotDrifted, err
-	}
-	if c.rootVolumeProvider == nil {
-		return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
 	}
 	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
 	if err != nil {

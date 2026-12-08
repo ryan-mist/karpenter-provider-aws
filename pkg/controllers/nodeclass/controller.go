@@ -92,18 +92,14 @@ func NewController(
 	launchTemplateProvider launchtemplate.Provider,
 	capacityReservationProvider capacityreservation.Provider,
 	placementGroupProvider placementgroup.Provider,
+	rootVolumeProvider rootvolume.Provider,
 	ec2api sdk.EC2API,
 	validationCache *cache.Cache,
 	recreationCache *cache.Cache,
 	amiResolver amifamily.Resolver,
 	celEnv *kubeletcel.CELEnvironment,
 	disableDryRun bool,
-	opts ...Option,
 ) *Controller {
-	o := controllerOptions{}
-	for _, opt := range opts {
-		opt(&o)
-	}
 	validation := NewValidationReconciler(clk, kubeClient, cloudProvider, ec2api, amiResolver, instanceTypeProvider, launchTemplateProvider, validationCache, celEnv, disableDryRun)
 	return &Controller{
 		kubeClient:              kubeClient,
@@ -115,7 +111,7 @@ func NewController(
 		reconcilers: []reconcile.TypedReconciler[*v1.EC2NodeClass]{
 			NewAMIReconciler(clk, amiProvider),
 			// Must run right after the AMI reconciler, which rebuilds status.amis.
-			NewInPlaceUpgradeReconciler(clk, kubeClient, recorder, amiProvider, ec2api, o.rootVolumeProvider),
+			NewInPlaceUpgradeReconciler(clk, kubeClient, recorder, amiProvider, ec2api, rootVolumeProvider),
 			NewCapacityReservationReconciler(clk, capacityReservationProvider),
 			NewPlacementGroupReconciler(clk, placementGroupProvider),
 			NewSubnetReconciler(clk, subnetProvider),
@@ -124,19 +120,6 @@ func NewController(
 			validation,
 		},
 	}
-}
-
-type controllerOptions struct {
-	rootVolumeProvider rootvolume.Provider
-}
-
-// Option configures the EC2NodeClass controller.
-type Option func(*controllerOptions)
-
-// WithRootVolumeProvider sets the provider the in-place upgrade permission dry run goes through. Without it, the dry
-// run is skipped.
-func WithRootVolumeProvider(provider rootvolume.Provider) Option {
-	return func(o *controllerOptions) { o.rootVolumeProvider = provider }
 }
 
 func (c *Controller) Name() string {

@@ -109,8 +109,6 @@ type InPlaceUpgrade struct {
 	dryRunCache        *cache.Cache
 }
 
-// NewInPlaceUpgradeReconciler builds the reconciler. rootVolumeProvider may be nil, in which case the permission dry runs are skipped; the cloud
-// provider never replaces root volumes without one.
 func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, recorder events.Recorder, amiProvider amifamily.Provider, ec2api sdk.EC2API,
 	rootVolumeProvider rootvolume.Provider) *InPlaceUpgrade {
 	return &InPlaceUpgrade{
@@ -222,10 +220,10 @@ func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeCla
 	return reconcile.Result{}, nil
 }
 
-// permissionChecksEnabled reports whether the dry runs run. Without a root volume provider the cloud provider never
-// replaces root volumes, and --disable-dry-run skips every dry run, like the other EC2NodeClass validation.
+// permissionChecksEnabled reports whether the dry runs run. --disable-dry-run skips them, like the other EC2NodeClass
+// validation.
 func (u *InPlaceUpgrade) permissionChecksEnabled(ctx context.Context) bool {
-	return u.rootVolumeProvider != nil && !options.FromContext(ctx).DisableDryRun
+	return !options.FromContext(ctx).DisableDryRun
 }
 
 // checkSnapshotPermission runs a DryRun DescribeSnapshots for one of the AMIs' root snapshots. It returns the denied

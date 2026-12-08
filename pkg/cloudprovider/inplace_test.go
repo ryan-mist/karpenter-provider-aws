@@ -70,7 +70,7 @@ var _ = Describe("In-place AMI drift", func() {
 	var instance ec2types.Instance
 	var images map[string]*ec2types.Image
 	var fakeRecorder *record.FakeRecorder
-	var rootVolumes *fake.RootVolumeProvider
+	var rootVolumes *rootvolume.DefaultProvider
 	var provider *cloudprovider.CloudProvider
 	var clk *clock.FakeClock
 	var newProvider func() *cloudprovider.CloudProvider
@@ -210,11 +210,47 @@ var _ = Describe("In-place AMI drift", func() {
 		}
 	}
 
+	// addTask stores the task in EC2 as DescribeReplaceRootVolumeTasks returns it.
+	addTask := func(t *rootvolume.Task) {
+		tags := []ec2types.Tag{{Key: aws.String("kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName), Value: aws.String("owned")}}
+		if t.Token != "" {
+			tags = append(tags, ec2types.Tag{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(t.Token)})
+		}
+		awsEnv.EC2API.PutReplaceRootVolumeTask(ec2types.ReplaceRootVolumeTask{
+			ReplaceRootVolumeTaskId: aws.String(t.ID),
+			InstanceId:              aws.String(t.InstanceID),
+			ImageId:                 aws.String(t.ImageID),
+			TaskState:               t.State,
+			StartTime:               aws.String(t.StartTime.UTC().Format(time.RFC3339Nano)),
+			CompleteTime:            lo.Ternary(t.CompleteTime.IsZero(), nil, aws.String(t.CompleteTime.UTC().Format(time.RFC3339Nano))),
+			Tags:                    tags,
+		})
+	}
+	// creates returns the CreateReplaceRootVolumeTask calls that weren't dry runs.
+	creates := func() []*ec2.CreateReplaceRootVolumeTaskInput {
+		var out []*ec2.CreateReplaceRootVolumeTaskInput
+		awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.CalledWithInput.ForEach(func(input *ec2.CreateReplaceRootVolumeTaskInput) {
+			if !aws.ToBool(input.DryRun) {
+				out = append(out, input)
+			}
+		})
+		return out
+	}
+	denied := func(imageID string) bool {
+		_, ok := rootVolumes.Unauthorized(imageID)
+		return ok
+	}
+	expectNoTaskReads := func() {
+		DeferCleanup(func() {
+			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeZero())
+		})
+	}
+
 	BeforeEach(func() {
 		sg, subnet = fake.SecurityGroupID(), fake.SubnetID()
 		fakeRecorder = record.NewFakeRecorder(100)
-		rootVolumes = fake.NewRootVolumeProvider()
-		clk = clock.NewFakeClock(time.Now())
+		rootVolumes = awsEnv.RootVolumeProvider
+		clk = awsEnv.Clock
 		provider = newProvider()
 
 		// The alias resolves to the fixture images, so the AMI provider lists them with the target's attributes.
@@ -286,7 +322,7 @@ var _ = Describe("In-place AMI drift", func() {
 		It("should replace AMI drift when amiDriftPolicy is ReplaceInstance, without reading root volume tasks for a node that never rebooted", func() {
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			apply()
-			rootVolumes.LatestError = fmt.Errorf("must not be called")
+			expectNoTaskReads()
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			Expect(fakeRecorder.Events).ToNot(Receive())
 		})
@@ -302,15 +338,15 @@ var _ = Describe("In-place AMI drift", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 			})
 			It("should confirm a swap from its task before status.imageID is updated, instead of replacing the node", func() {
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
 				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
 			It("should wait while a swap's task is still running", func() {
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
 				expectInProgress("is in-progress")
 			})
 			It("should wait on static drift while a swap's task is still running", func() {
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
 				nodeClaim.Annotations[v1.AnnotationEC2NodeClassHash] = "different"
 				ExpectApplied(ctx, env.Client, nodeClaim)
 				expectInProgress("is in-progress")
@@ -318,19 +354,13 @@ var _ = Describe("In-place AMI drift", func() {
 			It("should replace as soon as the swap's task detached the root volume", func() {
 				t := task(newStandardAMI, rootvolume.TaskStateFailingDetached, "token")
 				t.CompleteTime = time.Time{}
-				rootVolumes.AddTask(t)
+				addTask(t)
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			})
 			It("should replace when the swap failed", func() {
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			})
-		})
-		It("should keep today's behavior when no root volume provider is configured", func() {
-			provider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, events.NewRecorder(fakeRecorder), env.Client,
-				awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider,
-				awsEnv.InstanceTypeStore, testCABundle, nil)
-			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 		})
 		It("should return the same first reason as IsDrifted for other drift on a ReplaceInstance EC2NodeClass", func() {
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
@@ -388,12 +418,12 @@ var _ = Describe("In-place AMI drift", func() {
 				apply()
 				expectRebootNode()
 				Expect(provider.Reboot(ctx, drifted(nodeClaim), "op")).To(Succeed())
-				Expect(rootVolumes.CreateCalls).To(HaveLen(1))
-				Expect(rootVolumes.CreateCalls[0].ImageID).To(Equal(newNvidiaAMI))
+				Expect(creates()).To(HaveLen(1))
+				Expect(aws.ToString(creates()[0].ImageId)).To(Equal(newNvidiaAMI))
 			})
 			It("should target the standard variant for a standard instance type", func() {
 				Expect(provider.Reboot(ctx, drifted(nodeClaim), "op")).To(Succeed())
-				Expect(rootVolumes.CreateCalls[0].ImageID).To(Equal(newStandardAMI))
+				Expect(aws.ToString(creates()[0].ImageId)).To(Equal(newStandardAMI))
 			})
 			It("should move a node to its instance type's target whatever the current image is named", func() {
 				// A fresh launch of a GPU instance type would use the nvidia AMI, so that is the target, even though the
@@ -583,7 +613,7 @@ var _ = Describe("In-place AMI drift", func() {
 
 		Context("Rebooting", func() {
 			It("should not read root volume tasks for NodeClaims that never rebooted", func() {
-				rootVolumes.LatestError = fmt.Errorf("must not be called")
+				expectNoTaskReads()
 				expectRebootNode()
 			})
 			It("should evaluate normally when no task exists after the reboot ended", func() {
@@ -595,12 +625,15 @@ var _ = Describe("In-place AMI drift", func() {
 				since := clk.Now().Add(-10 * time.Minute)
 				rebootingSince(since)
 				expectRebootNode()
-				Expect(rootVolumes.LatestCalls).To(Equal([]fake.LatestInput{{InstanceID: aws.ToString(instance.InstanceId), Since: since}}))
+				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(1))
 			})
 			It("should not read tasks once the reboot ended more than the window ago", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 				rebootingSince(clk.Now().Add(-rootvolume.Window))
-				rootVolumes.LatestError = fmt.Errorf("must not be called")
+				// The first read tells the cache the instance has no task.
+				expectRebootNode()
+				awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Reset()
+				expectNoTaskReads()
 				expectRebootNode()
 			})
 			It("should keep waiting on a task stuck past the window instead of draining the node again", func() {
@@ -608,11 +641,10 @@ var _ = Describe("In-place AMI drift", func() {
 				rebootingSince(clk.Now().Add(-2 * rootvolume.Window))
 				t := task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailing, "token")
 				t.CompleteTime = time.Time{}
-				rootVolumes.AddTask(t)
+				addTask(t)
 				expectInProgress("is failing")
 				// Once it fails, the node is replaced rather than swapped again.
-				t.State = ec2types.ReplaceRootVolumeTaskStateFailed
-				t.CompleteTime = clk.Now()
+				awsEnv.EC2API.SetReplaceRootVolumeTaskState(t.ID, ec2types.ReplaceRootVolumeTaskStateFailed)
 				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
 				// The failure isn't forgotten after the window, for example while disruption budgets hold the node.
 				clk.Step(2 * rootvolume.Window)
@@ -624,24 +656,24 @@ var _ = Describe("In-place AMI drift", func() {
 			})
 			It("should return an error while rebooting when the latest task is from an earlier reboot", func() {
 				setRebooting(karpv1.RebootReasonIssued, metav1.ConditionTrue)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "earlier"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "earlier"))
 				expectInProgress("waiting for its root volume replacement outcome")
 			})
 			It("should confirm this reboot's succeeded task while still rebooting", func() {
 				setRebooting(karpv1.RebootReasonIssued, metav1.ConditionTrue)
 				t := task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token")
 				t.StartTime = time.Now().Add(time.Minute)
-				rootVolumes.AddTask(t)
+				addTask(t)
 				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
 			It("should return an error while the task is still running after the reboot ended", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
 				expectInProgress("is in-progress")
 			})
 			It("should return an error while the task is running", func() {
 				setRebooting(karpv1.RebootReasonIssued, metav1.ConditionTrue)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
 				expectInProgress("is in-progress")
 			})
 			DescribeTable("should report the swap in progress for every unfinished task state, during and after the reboot",
@@ -654,7 +686,7 @@ var _ = Describe("In-place AMI drift", func() {
 					t := task(newStandardAMI, state, "token")
 					t.StartTime = time.Now().Add(time.Minute)
 					t.CompleteTime = time.Time{}
-					rootVolumes.AddTask(t)
+					addTask(t)
 					expectInProgress(fmt.Sprintf("is %s", state))
 				},
 				Entry("pending, rebooting", ec2types.ReplaceRootVolumeTaskStatePending, true),
@@ -667,12 +699,13 @@ var _ = Describe("In-place AMI drift", func() {
 			)
 			It("should report the swap in progress instead of replacing on static drift while the task runs", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
+				t := task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token")
+				addTask(t)
 				nodeClaim.Annotations[v1.AnnotationEC2NodeClassHash] = "different"
 				ExpectApplied(ctx, env.Client, nodeClaim)
 				expectInProgress("is in-progress")
 				// Once the task ends, the static drift replaces the node.
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
+				awsEnv.EC2API.SetReplaceRootVolumeTaskState(t.ID, ec2types.ReplaceRootVolumeTaskStateSucceeded)
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.NodeClassDrift}))
 			})
 			It("should report the swap in progress instead of replacing on static drift while rebooting before the task exists", func() {
@@ -683,31 +716,31 @@ var _ = Describe("In-place AMI drift", func() {
 			})
 			It("should report the swap in progress instead of replacing on security group drift while the task runs", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
 				instance.SecurityGroups = []ec2types.GroupIdentifier{{GroupId: aws.String(fake.SecurityGroupID())}}
 				apply()
 				expectInProgress("is in-progress")
 			})
 			It("should return an error when the task can't be read", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.LatestError = fmt.Errorf("throttled")
+				awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(fmt.Errorf("throttled"), fake.MaxCalls(0))
 				expectPlainError("throttled")
 			})
 			It("should evaluate against the succeeded task's image before status.imageID is updated", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
 				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
 			It("should reboot again when the succeeded task's image has since drifted", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 				images["ami-older"] = image("ami-older", eksImageName("standard", 33, "v0"))
 				apply()
-				rootVolumes.AddTask(task("ami-older", ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
+				addTask(task("ami-older", ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
 				expectRebootNode()
 			})
 			It("should replace when our task toward the current target failed", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
 				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
 			})
 			DescribeTable("should replace as soon as our task detached the root volume, without waiting for EC2 to fail it",
@@ -722,7 +755,7 @@ var _ = Describe("In-place AMI drift", func() {
 					if !t.Terminal() {
 						t.CompleteTime = time.Time{}
 					}
-					rootVolumes.AddTask(t)
+					addTask(t)
 					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 					Expect(drainEvents()).To(ContainElement(And(ContainSubstring("Warning RootVolumeReplacementDetached"), ContainSubstring(t.ID))))
 				},
@@ -733,31 +766,25 @@ var _ = Describe("In-place AMI drift", func() {
 			)
 			It("should replace rather than retry in place when the failed task was toward an older target", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.AddTask(task("ami-older", ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
+				addTask(task("ami-older", ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
 				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
 			})
 			It("should not replace a node whose swap failed once it is no longer drifted", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
 				useInstanceType("m5.large", newStandardAMI)
 				apply()
 				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
 			It("should ignore tasks Karpenter didn't create", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, ""))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, ""))
 				expectRebootNode()
 			})
 		})
 	})
 
-	Context("with the EC2 root volume provider", func() {
-		BeforeEach(func() {
-			provider = cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, events.NewRecorder(fakeRecorder), env.Client,
-				awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider,
-				awsEnv.InstanceTypeStore, testCABundle, rootvolume.NewDefaultProvider(ctx, awsEnv.EC2API, clk, options.FromContext(ctx).ClusterName),
-				cloudprovider.WithClock(clk))
-		})
+	Context("Tasks read from EC2", func() {
 		It("should treat a role that can't describe tasks as having none instead of holding drift", func() {
 			awsEnv.EC2API.DenyDescribeReplaceRootVolumeTasks(true)
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
@@ -859,18 +886,20 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 		It("should replace the root volume from the target AMI with a 64 character token and the instance's tags", func() {
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(Equal([]fake.CreateRootVolumeTaskInput{{
-				InstanceID: aws.ToString(instance.InstanceId),
-				ImageID:    newStandardAMI,
-				Token:      token,
-				Tags: map[string]string{
-					"kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName: "owned",
-					v1.EKSClusterNameTagKey: options.FromContext(ctx).ClusterName,
-					karpv1.NodePoolLabelKey: nodePool.Name,
-					v1.LabelNodeClass:       nodeClass.Name,
-					"team":                  "a",
-				},
-			}}))
+			Expect(creates()).To(HaveLen(1))
+			input := creates()[0]
+			Expect(aws.ToString(input.InstanceId)).To(Equal(aws.ToString(instance.InstanceId)))
+			Expect(aws.ToString(input.ImageId)).To(Equal(newStandardAMI))
+			Expect(aws.ToString(input.ClientToken)).To(Equal(token))
+			Expect(input.TagSpecifications).To(HaveLen(1))
+			Expect(lo.SliceToMap(input.TagSpecifications[0].Tags, func(t ec2types.Tag) (string, string) { return aws.ToString(t.Key), aws.ToString(t.Value) })).To(Equal(map[string]string{
+				"kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName: "owned",
+				v1.EKSClusterNameTagKey: options.FromContext(ctx).ClusterName,
+				karpv1.NodePoolLabelKey: nodePool.Name,
+				v1.LabelNodeClass:       nodeClass.Name,
+				"team":                  "a",
+				rootvolume.TokenTagKey:  token,
+			}))
 			Expect(token).To(HaveLen(64))
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
@@ -878,99 +907,99 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			// The retry joins the task the first call created.
-			Expect(rootVolumes.CreateCalls).To(HaveLen(1))
+			Expect(creates()).To(HaveLen(1))
 			latest, err := rootVolumes.Latest(ctx, aws.ToString(instance.InstanceId), time.Time{})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(latest.Token).To(Equal(token))
 		})
 		It("should adopt this operation's running task even if the target changed since", func() {
-			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
 			target(newStandardAMI).ID = "ami-newer"
 			apply()
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		It("should adopt this operation's task even if static drift appeared since", func() {
-			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
 			nodeClaim.Annotations[v1.AnnotationEC2NodeClassHash] = "different"
 			ExpectApplied(ctx, env.Client, nodeClaim)
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		It("should leave this operation's running task alone when the EC2NodeClass was deleted since the commit", func() {
-			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
 			ExpectDeleted(ctx, env.Client, nodeClass)
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		It("should plainly reboot when the EC2NodeClass was deleted since the commit and no task exists", func() {
 			ExpectDeleted(ctx, env.Client, nodeClass)
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
 		It("should fail a reissued reboot when this operation's task failed", func() {
-			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, token))
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, token))
 			expectRebootFailed(cloudprovider.InPlaceGatePreviousAttemptFailed)
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should fail a reissued reboot when this operation's task detached the root volume", func() {
 			t := task(newStandardAMI, rootvolume.TaskStateFailingDetached, token)
 			t.CompleteTime = time.Time{}
-			rootVolumes.AddTask(t)
+			addTask(t)
 			expectRebootFailed(cloudprovider.InPlaceGateRootVolumeDetached)
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should plainly reboot when the reboot isn't for drift", func() {
 			nodeClaim.StatusConditions().SetTrueWithReason(karpv1.ConditionTypeDisruptionReason, string(karpv1.DisruptionReasonUnhealthy), string(karpv1.DisruptionReasonUnhealthy))
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
 		It("should plainly reboot without a disruption reason", func() {
 			_ = nodeClaim.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
 		It("should fail the reboot when the EC2NodeClass switched to ReplaceInstance and the node is still drifted", func() {
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			apply()
 			expectRebootFailed(cloudprovider.InPlaceGateReplaceInstancePolicy)
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should plainly reboot when the EC2NodeClass switched to ReplaceInstance and the drift is gone", func() {
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			useInstanceType("m5.large", newStandardAMI)
 			apply()
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
 		It("should leave this operation's task to finish when the EC2NodeClass switched to ReplaceInstance", func() {
-			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			apply()
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		It("should wait on another operation's running task when the EC2NodeClass switched to ReplaceInstance", func() {
-			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "other"))
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "other"))
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			apply()
 			err := provider.Reboot(ctx, nodeClaim, operationID)
 			Expect(err).To(HaveOccurred())
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeFalse(), err.Error())
 			Expect(err.Error()).To(ContainSubstring("is in-progress"))
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		It("should plainly reboot when the EC2NodeClass switched to ReplaceInstance and another operation's swap reached the target", func() {
-			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "other"))
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "other"))
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			apply()
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
@@ -980,37 +1009,37 @@ var _ = Describe("In-place AMI drift", func() {
 			useInstanceType("m5.large", newStandardAMI)
 			apply()
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
 		It("should fail the reboot and name the gate when a gate fails at issue time", func() {
 			images[newStandardAMI].EnaSupport = aws.Bool(false)
 			apply()
 			expectRebootFailed(cloudprovider.InPlaceGateENA)
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should fail the reboot when the node picked up another drift reason", func() {
 			instance.SubnetId = aws.String(fake.SubnetID())
 			apply()
 			expectRebootFailed(cloudprovider.InPlaceGateNotAMIOnly)
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should fail the reboot while the target AMI's checks are Unknown within the grace period", func() {
 			target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now())
 			apply()
 			expectRebootFailed(cloudprovider.InPlaceGateChecksIncomplete)
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should fail the reboot when the target AMI's checks are Unknown past the grace period", func() {
 			target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now().Add(-time.Hour))
 			apply()
 			expectRebootFailed(cloudprovider.InPlaceGateChecksIncomplete)
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should fail the reboot when EC2 refused a real swap toward the target since the commit", func() {
 			rootVolumes.RecordUnauthorized(newStandardAMI, "ec2:CreateReplaceRootVolumeTask")
 			expectRebootFailed(string(v1.InPlaceUpgradeReasonUnauthorized))
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should retry while the target AMI's checks are pending", func() {
 			target(newStandardAMI).InPlaceUpgrade = nil
@@ -1018,7 +1047,7 @@ var _ = Describe("In-place AMI drift", func() {
 			err := provider.Reboot(ctx, nodeClaim, operationID)
 			Expect(err).To(HaveOccurred())
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeFalse())
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 		})
 		It("should retry without calling EC2 in a zonally shifted availability zone", func() {
 			shiftZone(zoneID)
@@ -1026,18 +1055,18 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeFalse())
 			Expect(err.Error()).To(ContainSubstring("zonally shifted"))
-			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		DescribeTable("should fail the reboot on deterministic EC2 errors and name the error",
 			func(code string) {
-				rootVolumes.CreateError = &smithy.GenericAPIError{Code: code, Message: "nope"}
+				awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: code, Message: "nope"})
 				expectRebootFailed(code)
-				Expect(rootVolumes.CreateCalls).To(HaveLen(1))
+				Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(1))
 				if code == "UnauthorizedOperation" {
-					Expect(rootVolumes.Denials).To(HaveKey(newStandardAMI))
+					Expect(denied(newStandardAMI)).To(BeTrue())
 				} else {
-					Expect(rootVolumes.Denials).To(BeEmpty())
+					Expect(denied(newStandardAMI)).To(BeFalse())
 				}
 			},
 			Entry("UnauthorizedOperation", "UnauthorizedOperation"),
@@ -1050,9 +1079,10 @@ var _ = Describe("In-place AMI drift", func() {
 			Entry("IdempotentParameterMismatch", "IdempotentParameterMismatch"),
 		)
 		It("should record the action EC2 denied so other nodes aren't drained toward the AMI", func() {
-			rootVolumes.CreateError = &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "User is not authorized to perform: ec2:CreateTags on resource: arn"}
+			awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "User is not authorized to perform: ec2:CreateTags on resource: arn"})
 			expectRebootFailed("UnauthorizedOperation")
-			Expect(rootVolumes.Denials[newStandardAMI].Action).To(Equal("ec2:CreateTags"))
+			d, _ := rootVolumes.Unauthorized(newStandardAMI)
+			Expect(d.Action).To(Equal("ec2:CreateTags"))
 			// Another node drifting to the same AMI is replaced instead of drained.
 			other := nodeClaim.DeepCopy()
 			_ = other.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
@@ -1062,13 +1092,13 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 		DescribeTable("should retry transient EC2 errors",
 			func(err error) {
-				rootVolumes.CreateError = err
+				awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(err)
 				out := provider.Reboot(ctx, nodeClaim, operationID)
 				Expect(out).To(HaveOccurred())
 				Expect(corecloudprovider.IsNodeRebootFailedError(out)).To(BeFalse())
 				Expect(corecloudprovider.IsNodeClaimNotFoundError(out)).To(BeFalse())
 				Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
-				Expect(rootVolumes.Denials).To(BeEmpty())
+				Expect(denied(newStandardAMI)).To(BeFalse())
 			},
 			Entry("throttling", &smithy.GenericAPIError{Code: "RequestLimitExceeded"}),
 			// EC2's query protocol errors carry only a code and a message, never a fault, so 5xx codes must be retried
@@ -1081,7 +1111,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Entry("a non-API error", fmt.Errorf("connection reset")),
 		)
 		It("should report a terminated instance as not found", func() {
-			rootVolumes.CreateError = &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"}
+			awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"})
 			Expect(corecloudprovider.IsNodeClaimNotFoundError(provider.Reboot(ctx, nodeClaim, operationID))).To(BeTrue())
 		})
 		It("should fail the reboot when the plain reboot for a drift that is gone is denied", func() {

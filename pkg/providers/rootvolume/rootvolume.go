@@ -142,6 +142,17 @@ func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock,
 	}
 }
 
+// Reset drops everything the provider has cached. It is for tests.
+func (p *DefaultProvider) Reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.tasks = map[string]*entry{}
+	p.instances = map[string]*instanceEntry{}
+	p.unauthorized = map[string]Denial{}
+	p.describeDeniedAt = time.Time{}
+	p.lastGC = p.clk.Now()
+}
+
 func (p *DefaultProvider) Create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error) {
 	if token == "" {
 		return nil, fmt.Errorf("creating replace root volume task, token is empty")
