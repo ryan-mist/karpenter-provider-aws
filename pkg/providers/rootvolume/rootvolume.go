@@ -19,7 +19,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -68,21 +67,13 @@ func (e *rejectedError) Error() string { return e.err.Error() }
 
 func (e *rejectedError) Unwrap() error { return e.err }
 
-// instanceTasks is an instance's cache entry. Expiry is decided on the injected clock from lastAccess; the cache's own
-// expiry only cleans up.
-type instanceTasks struct {
-	// tasks are Karpenter's tasks on the instance; others are never stored
-	tasks []observedTask
-	// checkedAt is when the tasks were last described successfully, zero if only Replace has written them or a failed
-	// create marked them stale
-	checkedAt  time.Time
-	lastAccess time.Time
-}
-
-type observedTask struct {
-	Task
-	// observed is set once the task's terminal metrics have been recorded, or deliberately skipped
-	observed bool
+// entry is an instance's cache entry: Karpenter's tasks on it, keyed by task ID.
+type entry struct {
+	tasks map[string]Task
+	// checkedAt is when the instance was last described, zero if only Replace has written it or a failed create
+	// marked it stale
+	checkedAt time.Time
+	readAt    time.Time
 }
 
 var _ Provider = (*DefaultProvider)(nil)
@@ -160,7 +151,7 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 	task.Token = token
 	task.InstanceID = lo.CoalesceOrEmpty(task.InstanceID, instanceID)
 	task.ImageID = lo.CoalesceOrEmpty(task.ImageID, imageID)
-	p.merge(instanceID, []Task{task}, time.Time{})
+	p.store(instanceID, []Task{task}, time.Time{})
 	if task.Failed() || task.Detached() {
 		// A retry got back the operation's task, which has failed.
 		return &task, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, task %s %s", task.ID, task.State))
@@ -231,7 +222,7 @@ func (p *DefaultProvider) Latest(ctx context.Context, instanceID string, since t
 	if p.describeDenied() {
 		return p.cachedLatest(instanceID), nil
 	}
-	if _, err := p.describe(ctx, instanceID); err != nil {
+	if err := p.describe(ctx, instanceID); err != nil {
 		if awserrors.IsUnauthorizedOperationError(err) {
 			// The role can't read tasks, so it can't have the permissions a swap needs either. Treat the instance as
 			// having no tasks Karpenter can see, which is what drift and the imageID controller act on.
@@ -249,7 +240,7 @@ func (p *DefaultProvider) Latest(ctx context.Context, instanceID string, since t
 func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Task, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.entry(instanceID, false)
+	e := p.get(instanceID)
 	if e == nil || e.checkedAt.IsZero() || e.checkedAt.Before(since) {
 		return nil, false
 	}
@@ -265,11 +256,8 @@ func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Tas
 func (p *DefaultProvider) Cached(instanceID string) (*Task, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.entry(instanceID, false)
-	if e == nil {
-		return nil, false
-	}
-	return e.latest(), !e.checkedAt.IsZero() || len(e.tasks) > 0
+	e := p.get(instanceID)
+	return e.latest(), e != nil && (!e.checkedAt.IsZero() || len(e.tasks) > 0)
 }
 
 func (p *DefaultProvider) describeDenied() bool {
@@ -307,120 +295,97 @@ func (p *DefaultProvider) Unauthorized(imageID string) (Denial, bool) {
 	return v.(Denial), true
 }
 
-// describe returns every task on the instance, ours or not, stores ours and records when the instance was checked.
-// An UnauthorizedOperation is logged once until a describe succeeds again.
-func (p *DefaultProvider) describe(ctx context.Context, instanceID string) ([]*Task, error) {
+// describe stores the instance's Karpenter tasks and when it was checked. An UnauthorizedOperation is logged once
+// until a describe succeeds again.
+func (p *DefaultProvider) describe(ctx context.Context, instanceID string) error {
 	checkedAt := p.clk.Now()
 	out, err := p.batcher.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{
 		Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{instanceID}}},
 	})
-	if err != nil {
-		if awserrors.IsUnauthorizedOperationError(err) {
-			p.mu.Lock()
-			first := p.describeDeniedAt.IsZero()
-			p.describeDeniedAt = p.clk.Now()
-			p.mu.Unlock()
-			if first {
-				log.FromContext(ctx).Error(err, "not authorized to describe replace root volume tasks, treating instances as having none")
-			}
-		}
-		return nil, err
+	denied := awserrors.IsUnauthorizedOperationError(err)
+	p.mu.Lock()
+	first := p.describeDeniedAt.IsZero()
+	if denied || err == nil {
+		p.describeDeniedAt = lo.Ternary(denied, p.clk.Now(), time.Time{})
 	}
-	tasks := lo.Map(out.ReplaceRootVolumeTasks, func(t ec2types.ReplaceRootVolumeTask, _ int) *Task { return lo.ToPtr(newTask(t)) })
-	p.merge(instanceID, lo.FilterMap(tasks, func(t *Task, _ int) (Task, bool) { return *t, t.Ours() && t.ID != "" }), checkedAt)
-	return tasks, nil
+	p.mu.Unlock()
+	if denied && first {
+		log.FromContext(ctx).Error(err, "not authorized to describe replace root volume tasks, treating instances as having none")
+	}
+	if err != nil {
+		return err
+	}
+	p.store(instanceID, lo.FilterMap(out.ReplaceRootVolumeTasks, func(t ec2types.ReplaceRootVolumeTask, _ int) (Task, bool) {
+		task := newTask(t)
+		return task, task.Ours() && task.ID != ""
+	}), checkedAt)
+	return nil
 }
 
-// markStale makes the next Latest for the instance describe it. The entry keeps its tasks, so their metrics aren't
-// recorded again.
+// markStale makes the next Latest for the instance describe it.
 func (p *DefaultProvider) markStale(instanceID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e := p.entry(instanceID, false); e != nil {
+	if e := p.get(instanceID); e != nil {
 		e.checkedAt = time.Time{}
 	}
 }
 
-// entry returns the instance's cache entry, creating it when create is set, and marks it read. It must be called with
-// p.mu held.
-func (p *DefaultProvider) entry(instanceID string, create bool) *instanceTasks {
+// get returns the instance's entry, or nil if it went unread for awscache.RootVolumeTasksTTL, and marks it read. It
+// must be called with p.mu held.
+func (p *DefaultProvider) get(instanceID string) *entry {
 	v, ok := p.instances.Get(instanceID)
-	e, _ := v.(*instanceTasks)
-	if !ok || p.clk.Since(e.lastAccess) >= awscache.RootVolumeTasksTTL {
-		if !create {
-			return nil
-		}
-		e = &instanceTasks{}
+	if !ok || p.clk.Since(v.(*entry).readAt) >= awscache.RootVolumeTasksTTL {
+		return nil
 	}
-	e.lastAccess = p.clk.Now()
-	p.instances.SetDefault(instanceID, e)
+	e := v.(*entry)
+	e.readAt = p.clk.Now()
 	return e
 }
 
-// merge folds tasks into the instance's entry. It never drops a task, so a describe that started before a create can't
-// hide the created task. checkedAt only moves forward, so describes that finish out of order keep the newest; the zero
-// time, from Replace, leaves it.
-func (p *DefaultProvider) merge(instanceID string, tasks []Task, checkedAt time.Time) {
+// store upserts tasks into the instance's entry and observes each the first time it is seen finished. A task missing
+// from tasks is kept, since a describe can start before a create or EC2 may not list a new task yet, and a cached
+// terminal task never goes back to unfinished. checkedAt only moves forward; Replace passes the zero time.
+func (p *DefaultProvider) store(instanceID string, tasks []Task, checkedAt time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.entry(instanceID, true)
-	if checkedAt.After(e.checkedAt) {
-		e.checkedAt = checkedAt
+	e := p.get(instanceID)
+	if e == nil {
+		e = &entry{tasks: map[string]Task{}, readAt: p.clk.Now()}
+		p.instances.SetDefault(instanceID, e)
 	}
-	if !checkedAt.IsZero() {
-		p.describeDeniedAt = time.Time{}
-	}
+	e.checkedAt = lo.Latest(e.checkedAt, checkedAt)
 	for _, task := range tasks {
-		p.put(e, task)
+		old, seen := e.tasks[task.ID]
+		if seen && old.Terminal() && !task.Terminal() {
+			continue
+		}
+		e.tasks[task.ID] = task
+		// A task first seen finished long ago, as after a restart, is not observed.
+		if finished(task) && (!seen || !finished(old)) && (seen || p.clk.Since(completed(task)) <= awscache.RootVolumeTaskMetricsMaxAge) {
+			observe(task)
+		}
 	}
 }
 
-// put stores the task in the entry, unless the entry already holds it terminal and the task isn't, and records its
-// metrics once. It must be called with p.mu held.
-func (p *DefaultProvider) put(e *instanceTasks, task Task) {
-	i := slices.IndexFunc(e.tasks, func(o observedTask) bool { return o.ID == task.ID })
-	if i < 0 {
-		e.tasks = append(e.tasks, observedTask{Task: task})
-		p.observeOnce(&e.tasks[len(e.tasks)-1], false)
-		return
-	}
-	o := &e.tasks[i]
-	if o.Terminal() && !task.Terminal() {
-		return
-	}
-	seenRunning := !o.Terminal() && !o.Detached()
-	o.Task = task
-	p.observeOnce(o, seenRunning)
-}
-
-// observeOnce records a finished task's metrics the first time it is seen finished, skipping tasks that finished long
-// before the provider first saw them. A detached task counts as soon as it is seen failing-detached, since Karpenter
-// acts on it then and the NodeClaim, with the provider's interest in the task, is usually gone before EC2 fails it.
-func (p *DefaultProvider) observeOnce(o *observedTask, seenRunning bool) {
-	if o.observed || (!o.Terminal() && !o.Detached()) {
-		return
-	}
-	o.observed = true
-	if seenRunning || p.clk.Since(completed(o.Task)) <= awscache.RootVolumeTaskMetricsMaxAge {
-		observe(o.Task)
-	}
-}
+// finished reports whether the task's outcome is known: it is terminal, or failing-detached, which Karpenter acts on
+// before EC2 fails it.
+func finished(t Task) bool { return t.Terminal() || t.Detached() }
 
 func (p *DefaultProvider) cachedLatest(instanceID string) *Task {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.entry(instanceID, false).latest()
+	return p.get(instanceID).latest()
 }
 
 // latest returns a copy of the task with the latest start time, or nil.
-func (e *instanceTasks) latest() *Task {
+func (e *entry) latest() *Task {
 	if e == nil || len(e.tasks) == 0 {
 		return nil
 	}
-	latest := lo.MaxBy(e.tasks, func(a, b observedTask) bool {
+	return lo.ToPtr(lo.MaxBy(lo.Values(e.tasks), func(a, b Task) bool {
 		return a.StartTime.After(b.StartTime) || (a.StartTime.Equal(b.StartTime) && a.ID > b.ID)
-	})
-	return lo.ToPtr(latest.Task)
+	}))
 }
 
 func observe(task Task) {
@@ -441,37 +406,6 @@ func observe(task Task) {
 // completed returns when the task completed, falling back to its start time if EC2 did not report a completion time.
 func completed(task Task) time.Time {
 	return lo.Ternary(task.CompleteTime.IsZero(), task.StartTime, task.CompleteTime)
-}
-
-func newTask(t ec2types.ReplaceRootVolumeTask) Task {
-	return Task{
-		ID:           aws.ToString(t.ReplaceRootVolumeTaskId),
-		InstanceID:   aws.ToString(t.InstanceId),
-		ImageID:      aws.ToString(t.ImageId),
-		State:        t.TaskState,
-		StartTime:    parseTime(t.StartTime),
-		CompleteTime: parseTime(t.CompleteTime),
-		Token: lo.FromPtr(lo.FindOrElse(t.Tags, ec2types.Tag{}, func(tag ec2types.Tag) bool {
-			return aws.ToString(tag.Key) == TokenTagKey
-		}).Value),
-	}
-}
-
-// timeLayouts are the formats EC2 uses for task times, which the SDK models as strings. The API reference shows
-// ISO 8601 and the CLI documentation shows "2006-01-02 15:04:05".
-var timeLayouts = []string{time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02T15:04:05"}
-
-// parseTime returns the zero time for an empty or unrecognized value.
-func parseTime(s *string) time.Time {
-	if aws.ToString(s) == "" {
-		return time.Time{}
-	}
-	for _, layout := range timeLayouts {
-		if t, err := time.Parse(layout, *s); err == nil {
-			return t
-		}
-	}
-	return time.Time{}
 }
 
 func errorCode(err error) string {

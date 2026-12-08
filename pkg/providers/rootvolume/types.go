@@ -18,7 +18,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/samber/lo"
 )
 
 // TokenTagKey tags every replace root volume task Karpenter creates with the SHA-256 of its operationID. EC2 does
@@ -36,6 +38,37 @@ type Task struct {
 	CompleteTime time.Time
 	// Token is the value of TokenTagKey, or empty for tasks Karpenter did not create.
 	Token string
+}
+
+func newTask(t ec2types.ReplaceRootVolumeTask) Task {
+	return Task{
+		ID:           aws.ToString(t.ReplaceRootVolumeTaskId),
+		InstanceID:   aws.ToString(t.InstanceId),
+		ImageID:      aws.ToString(t.ImageId),
+		State:        t.TaskState,
+		StartTime:    parseTime(t.StartTime),
+		CompleteTime: parseTime(t.CompleteTime),
+		Token: lo.FromPtr(lo.FindOrElse(t.Tags, ec2types.Tag{}, func(tag ec2types.Tag) bool {
+			return aws.ToString(tag.Key) == TokenTagKey
+		}).Value),
+	}
+}
+
+// timeLayouts are the formats EC2 uses for task times, which the SDK models as strings. The API reference shows
+// ISO 8601 and the CLI documentation shows "2006-01-02 15:04:05".
+var timeLayouts = []string{time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02T15:04:05"}
+
+// parseTime returns the zero time for an empty or unrecognized value.
+func parseTime(s *string) time.Time {
+	if aws.ToString(s) == "" {
+		return time.Time{}
+	}
+	for _, layout := range timeLayouts {
+		if t, err := time.Parse(layout, *s); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 // EC2 task states the SDK enum doesn't declare.
