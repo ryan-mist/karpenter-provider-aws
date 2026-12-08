@@ -332,16 +332,32 @@ func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim,
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("id", id))
 	if c.rootVolumeProvider != nil && disruptionReason(nodeClaim) == karpv1.DisruptionReasonDrifted {
+		rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
+		if err != nil {
+			return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
+		}
+		// The task is checked before the EC2NodeClass, so nothing that changed since the commit reboots or replaces
+		// the instance over this operation's swap.
+		switch t := rv.task; {
+		case t.Detached():
+			return c.failReboot(nodeClaim, InPlaceGateRootVolumeDetached, nil)
+		case t != nil && t.Token == rootvolume.Token(operationID) && t.Failed():
+			return c.failReboot(nodeClaim, InPlaceGatePreviousAttemptFailed, nil)
+		case t != nil && t.Token == rootvolume.Token(operationID):
+			return nil
+		}
 		nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
 		if err != nil {
 			return err
 		}
 		switch {
 		case nodeClass == nil:
+			// The NodePool or EC2NodeClass is gone or terminating, so drift can't be evaluated. Finish the committed
+			// reboot.
 		case nodeClass.ReplacesRootVolumeOnAMIDrift():
-			return c.replaceRootVolume(ctx, nodeClaim, nodeClass, id, operationID)
+			return c.replaceRootVolume(ctx, nodeClaim, nodeClass, id, operationID, rv)
 		default:
-			return c.rebootAfterPolicyChange(ctx, nodeClaim, nodeClass, id, operationID)
+			return c.finishDriftRebootAfterPolicyChange(ctx, nodeClaim, nodeClass, id, operationID, rv)
 		}
 	}
 	return c.instanceProvider.Reboot(ctx, id, operationID)

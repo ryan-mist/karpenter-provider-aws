@@ -877,8 +877,8 @@ var _ = Describe("In-place AMI drift", func() {
 		It("should use the same token on every retry", func() {
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(HaveLen(2))
-			Expect(rootVolumes.CreateCalls[1].Token).To(Equal(rootVolumes.CreateCalls[0].Token))
+			// The retry joins the task the first call created.
+			Expect(rootVolumes.CreateCalls).To(HaveLen(1))
 			latest, err := rootVolumes.Latest(ctx, aws.ToString(instance.InstanceId), time.Time{})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(latest.Token).To(Equal(token))
@@ -888,16 +888,34 @@ var _ = Describe("In-place AMI drift", func() {
 			target(newStandardAMI).ID = "ami-newer"
 			apply()
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(HaveLen(1))
-			Expect(rootVolumes.CreateCalls[0].ImageID).To(Equal(newStandardAMI))
+			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		It("should adopt this operation's task even if static drift appeared since", func() {
 			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
 			nodeClaim.Annotations[v1.AnnotationEC2NodeClassHash] = "different"
 			ExpectApplied(ctx, env.Client, nodeClaim)
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
-			Expect(rootVolumes.CreateCalls).To(HaveLen(1))
-			Expect(rootVolumes.CreateCalls[0].ImageID).To(Equal(newStandardAMI))
+			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
+		})
+		It("should leave this operation's running task alone when the EC2NodeClass was deleted since the commit", func() {
+			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
+			ExpectDeleted(ctx, env.Client, nodeClass)
+			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
+			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
+		})
+		It("should plainly reboot when the EC2NodeClass was deleted since the commit and no task exists", func() {
+			ExpectDeleted(ctx, env.Client, nodeClass)
+			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
+			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
+		})
+		It("should fail a reissued reboot when this operation's task failed", func() {
+			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, token))
+			expectRebootFailed(cloudprovider.InPlaceGatePreviousAttemptFailed)
+			Expect(rootVolumes.CreateCalls).To(BeEmpty())
 		})
 		It("should fail a reissued reboot when this operation's task detached the root volume", func() {
 			t := task(newStandardAMI, rootvolume.TaskStateFailingDetached, token)
@@ -939,6 +957,24 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			Expect(rootVolumes.CreateCalls).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
+		})
+		It("should wait on another operation's running task when the EC2NodeClass switched to ReplaceInstance", func() {
+			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "other"))
+			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+			apply()
+			err := provider.Reboot(ctx, nodeClaim, operationID)
+			Expect(err).To(HaveOccurred())
+			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeFalse(), err.Error())
+			Expect(err.Error()).To(ContainSubstring("is in-progress"))
+			Expect(rootVolumes.CreateCalls).To(BeEmpty())
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
+		})
+		It("should plainly reboot when the EC2NodeClass switched to ReplaceInstance and another operation's swap reached the target", func() {
+			rootVolumes.AddTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "other"))
+			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+			apply()
+			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
 		It("should plainly reboot when the node is no longer drifted", func() {
 			useInstanceType("m5.large", newStandardAMI)
