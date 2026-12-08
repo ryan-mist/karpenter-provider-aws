@@ -389,6 +389,14 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 				return aws.ToString(i.ImageId), aws.ToString(i.InstanceId)
 			})
 		}
+		// refuseSwap has EC2 refuse a real swap toward the image, as a drift reboot would see it.
+		refuseSwap := func(imageID, action string) {
+			GinkgoHelper()
+			awsEnv.EC2API.DenyReplaceRootVolumeTask(action)
+			_, err := rootVolumes.Create(ctx, "i-0123456789abcdef0", imageID, "refused", nil)
+			Expect(err).To(HaveOccurred())
+			awsEnv.EC2API.DenyReplaceRootVolumeTask("")
+		}
 		// expectNoCondition checks that the permission checks only report through status.amis.
 		expectNoCondition := func() {
 			GinkgoHelper()
@@ -587,10 +595,10 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64").Supported).To(BeTrue())
 			expectNoCondition()
-			calls := awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()
 			// A drift reboot found out that the role lost a permission the dry run didn't cover.
 			awsEnv.Clock.Step(time.Second)
-			rootVolumes.RecordUnauthorized("ami-amd64", "ec2:CreateTags")
+			refuseSwap("ami-amd64", "ec2:CreateTags")
+			calls := awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(calls))
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: "Controller isn't authorized to call ec2:CreateTags to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)"}))
@@ -679,7 +687,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		It("should name each AMI's own denied call when several are denied", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			awsEnv.Clock.Step(time.Second)
-			rootVolumes.RecordUnauthorized("ami-amd64", "ec2:CreateReplaceRootVolumeTask")
+			refuseSwap("ami-amd64", "ec2:CreateReplaceRootVolumeTask")
 			// The allowed results expire; the create denial for ami-amd64 doesn't yet.
 			awsEnv.Clock.Step(5*time.Minute - time.Second)
 			awsEnv.EC2API.DenyDescribeReplaceRootVolumeTasks(true)

@@ -240,6 +240,16 @@ var _ = Describe("In-place AMI drift", func() {
 		_, ok := rootVolumes.Unauthorized(imageID)
 		return ok
 	}
+	// refuseSwap has EC2 refuse a real swap toward the image, as a drift reboot of another node would see it.
+	refuseSwap := func(imageID string) {
+		GinkgoHelper()
+		awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
+		_, err := rootVolumes.Create(ctx, fake.InstanceID(), imageID, "refused", nil)
+		Expect(err).To(HaveOccurred())
+		awsEnv.EC2API.DenyReplaceRootVolumeTask("")
+		awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Reset()
+		awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Reset()
+	}
 	expectNoTaskReads := func() {
 		DeferCleanup(func() {
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeZero())
@@ -456,7 +466,7 @@ var _ = Describe("In-place AMI drift", func() {
 				Entry("permission dry run", v1.InPlaceUpgradeReasonUnauthorized),
 			)
 			It("should replace as soon as EC2 refused a real swap toward the target, before the EC2NodeClass reports it", func() {
-				rootVolumes.RecordUnauthorized(newStandardAMI, "ec2:CreateReplaceRootVolumeTask")
+				refuseSwap(newStandardAMI)
 				expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
 				// Other targets are unaffected.
 				useInstanceType("g4dn.8xlarge", oldNvidiaAMI)
@@ -1037,7 +1047,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(creates()).To(BeEmpty())
 		})
 		It("should fail the reboot when EC2 refused a real swap toward the target since the commit", func() {
-			rootVolumes.RecordUnauthorized(newStandardAMI, "ec2:CreateReplaceRootVolumeTask")
+			refuseSwap(newStandardAMI)
 			expectRebootFailed(string(v1.InPlaceUpgradeReasonUnauthorized))
 			Expect(creates()).To(BeEmpty())
 		})

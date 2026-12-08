@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +33,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
 	"github.com/aws/karpenter-provider-aws/pkg/batcher"
@@ -93,6 +96,23 @@ func IsTaskConflictError(err error) bool {
 	_, ok := lo.ErrorsAs[*TaskConflictError](err)
 	return ok
 }
+
+// deterministicCreateErrorCodes are create errors a retry can't fix. Prefix matches cover the families EC2 returns.
+var (
+	deterministicCreateErrorCodes        = []string{awserrors.UnauthorizedOperationErrorCode, "InvalidSnapshot.NotFound", "OperationNotPermitted", "IdempotentParameterMismatch"}
+	deterministicCreateErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
+)
+
+// RejectedError is returned by Create when EC2 rejected the task with an error a retry can't fix. Code is EC2's error
+// code.
+type RejectedError struct {
+	Code string
+	err  error
+}
+
+func (e *RejectedError) Error() string { return e.err.Error() }
+
+func (e *RejectedError) Unwrap() error { return e.err }
 
 type entry struct {
 	task Task
@@ -169,7 +189,7 @@ func (p *DefaultProvider) Create(ctx context.Context, instanceID, imageID, token
 	out, err := p.ec2api.CreateReplaceRootVolumeTask(ctx, p.createInput(instanceID, imageID, token, tags))
 	if err != nil {
 		if !isIncorrectInstanceState(err) {
-			return nil, fmt.Errorf("creating replace root volume task, %w", err)
+			return nil, p.createError(imageID, err)
 		}
 		// A task is already active on the instance. If it is ours (a concurrent or retried create), adopt it.
 		tasks, derr := p.describeForCreate(ctx, instanceID)
@@ -319,7 +339,27 @@ func (p *DefaultProvider) describeDenied() bool {
 	return !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < describeDeniedBackoff
 }
 
-func (p *DefaultProvider) RecordUnauthorized(imageID, action string) {
+// createError classifies a failed create. A denial is remembered for imageID, and a terminated instance is reported as
+// not found. Everything else, such as throttling and server errors, is left to the caller's retry with the same token.
+func (p *DefaultProvider) createError(imageID string, err error) error {
+	wrapped := fmt.Errorf("creating replace root volume task, %w", err)
+	var code string
+	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
+		code = apiErr.ErrorCode()
+	}
+	switch {
+	case code == awserrors.UnauthorizedOperationErrorCode:
+		p.recordUnauthorized(imageID, DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
+		return &RejectedError{Code: code, err: wrapped}
+	case lo.Contains(deterministicCreateErrorCodes, code) || lo.SomeBy(deterministicCreateErrorCodePrefixes, func(p string) bool { return strings.HasPrefix(code, p) }):
+		return &RejectedError{Code: code, err: wrapped}
+	case awserrors.IsNotFound(err):
+		return cloudprovider.NewNodeClaimNotFoundError(wrapped)
+	}
+	return wrapped
+}
+
+func (p *DefaultProvider) recordUnauthorized(imageID, action string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.unauthorized[imageID] = Denial{Action: action, At: p.clk.Now()}

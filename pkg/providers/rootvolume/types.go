@@ -84,7 +84,9 @@ type Denial struct {
 type Provider interface {
 	// Create replaces the instance's root volume from imageID for the operation identified by token. If a task tagged
 	// with token already exists on the instance, in any state, it is returned instead of creating another. tags are the
-	// tags Karpenter puts on the instance; the task carries them plus the cluster tag and TokenTagKey.
+	// tags Karpenter puts on the instance; the task carries them plus the cluster tag and TokenTagKey. A create a retry
+	// can't fix returns a *RejectedError, and an UnauthorizedOperation is also remembered for Unauthorized. A
+	// terminated instance returns a NodeClaimNotFoundError.
 	Create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error)
 	// DryRun checks with a DryRun CreateReplaceRootVolumeTask, using the same parameters and tags as Create, whether
 	// the caller may replace the instance's root volume from imageID. It returns nil when the call would be allowed.
@@ -101,10 +103,7 @@ type Provider interface {
 	// Cached returns the instance's latest cached Karpenter task without calling EC2, and whether the cache knows the
 	// instance: its tasks were described in this process, or this process created one. It is what LookupSince reads.
 	Cached(instanceID string) (task *Task, known bool)
-	// RecordUnauthorized remembers that EC2 refused a real CreateReplaceRootVolumeTask toward imageID with
-	// UnauthorizedOperation naming action. Records are kept in memory for UnauthorizedTTL.
-	RecordUnauthorized(imageID, action string)
-	// Unauthorized returns the denial recorded toward imageID within the last UnauthorizedTTL, if any.
+	// Unauthorized returns the denial Create got toward imageID within the last UnauthorizedTTL, if any.
 	Unauthorized(imageID string) (Denial, bool)
 	// Failures returns Karpenter's failed tasks toward imageID that completed after since, across all instances. It
 	// only reads the cache.

@@ -29,6 +29,8 @@ import (
 	"github.com/samber/lo"
 	clock "k8s.io/utils/clock/testing"
 
+	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
+
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 
@@ -168,7 +170,11 @@ var _ = Describe("Unauthorized", func() {
 	It("should remember a denied create per image for UnauthorizedTTL", func() {
 		_, ok := provider.Unauthorized("ami-1")
 		Expect(ok).To(BeFalse())
-		provider.RecordUnauthorized("ami-1", "ec2:CreateTags")
+		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
+		_, err := provider.Create(ctx, fake.InstanceID(), "ami-1", "token", nil)
+		rejected, ok := lo.ErrorsAs[*rootvolume.RejectedError](err)
+		Expect(ok).To(BeTrue())
+		Expect(rejected.Code).To(Equal("UnauthorizedOperation"))
 		denial, ok := provider.Unauthorized("ami-1")
 		Expect(ok).To(BeTrue())
 		Expect(denial).To(Equal(rootvolume.Denial{Action: "ec2:CreateTags", At: fakeClock.Now()}))
@@ -308,17 +314,47 @@ var _ = Describe("Create", func() {
 		conflict, _ := lo.ErrorsAs[*rootvolume.TaskConflictError](err)
 		Expect(conflict.ActiveTaskID).To(BeEmpty())
 	})
-	It("should return other create errors unchanged in kind", func() {
-		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "InvalidAMIID.NotFound"})
+	DescribeTable("should reject errors a retry can't fix, naming EC2's code",
+		func(code string) {
+			fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: code, Message: "nope"})
+			_, err := provider.Create(ctx, instanceID, imageID, token, nil)
+			rejected, ok := lo.ErrorsAs[*rootvolume.RejectedError](err)
+			Expect(ok).To(BeTrue(), "expected a RejectedError, got %v", err)
+			Expect(rejected.Code).To(Equal(code))
+			_, denied := provider.Unauthorized(imageID)
+			Expect(denied).To(Equal(code == "UnauthorizedOperation"))
+			Expect(describeCalls()).To(Equal(1))
+		},
+		Entry("UnauthorizedOperation", "UnauthorizedOperation"),
+		Entry("InvalidParameterValue", "InvalidParameterValue"),
+		Entry("InvalidParameterCombination", "InvalidParameterCombination"),
+		Entry("InvalidSnapshot.NotFound", "InvalidSnapshot.NotFound"),
+		Entry("InvalidAMIID.NotFound", "InvalidAMIID.NotFound"),
+		Entry("InvalidAMIID.Malformed", "InvalidAMIID.Malformed"),
+		Entry("OperationNotPermitted", "OperationNotPermitted"),
+		Entry("IdempotentParameterMismatch", "IdempotentParameterMismatch"),
+	)
+	It("should report a terminated instance as not found", func() {
+		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"})
 		_, err := provider.Create(ctx, instanceID, imageID, token, nil)
-		Expect(err).To(HaveOccurred())
-		Expect(rootvolume.IsTaskConflictError(err)).To(BeFalse())
-		apiErr, ok := lo.ErrorsAs[smithy.APIError](err)
-		Expect(ok).To(BeTrue())
-		Expect(apiErr.ErrorCode()).To(Equal("InvalidAMIID.NotFound"))
-		// only the adoption describe ran
-		Expect(describeCalls()).To(Equal(1))
+		Expect(corecloudprovider.IsNodeClaimNotFoundError(err)).To(BeTrue())
 	})
+	DescribeTable("should leave errors a retry can fix to the caller",
+		func(err error) {
+			fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(err)
+			_, out := provider.Create(ctx, instanceID, imageID, token, nil)
+			Expect(out).To(HaveOccurred())
+			_, rejected := lo.ErrorsAs[*rootvolume.RejectedError](out)
+			Expect(rejected).To(BeFalse())
+			Expect(corecloudprovider.IsNodeClaimNotFoundError(out)).To(BeFalse())
+		},
+		Entry("throttling", &smithy.GenericAPIError{Code: "RequestLimitExceeded"}),
+		// EC2's query protocol errors carry only a code and a message, never a fault.
+		Entry("an internal error", &smithy.GenericAPIError{Code: "InternalError", Message: "An internal error has occurred."}),
+		Entry("an unavailable service", &smithy.GenericAPIError{Code: "ServiceUnavailable"}),
+		Entry("state change in progress", &smithy.GenericAPIError{Code: "IncorrectState"}),
+		Entry("a non-API error", fmt.Errorf("connection reset")),
+	)
 	It("should still create, with its client token, when the role can't describe tasks", func() {
 		fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
 		task, err := provider.Create(ctx, instanceID, imageID, token, nil)

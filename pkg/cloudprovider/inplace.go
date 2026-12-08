@@ -16,13 +16,11 @@ package cloudprovider
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"strings"
 	"time"
 
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
-	"github.com/aws/smithy-go"
 	"github.com/samber/lo"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -31,7 +29,6 @@ import (
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
-	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instance"
@@ -73,13 +70,6 @@ const (
 // measured from when the AMI's status.amis result became Unknown. It covers transient EC2 errors, which the
 // EC2NodeClass controller retries every minute. After it, the node is replaced so AMI drift isn't held forever.
 const InPlaceUpgradeUnknownGracePeriod = 15 * time.Minute
-
-// deterministicCreateErrorCodes are CreateReplaceRootVolumeTask errors that won't succeed on retry, so the reboot
-// fails right away instead of waiting out core's issuance timeout. Prefix matches cover the families EC2 returns.
-var (
-	deterministicCreateErrorCodes        = []string{awserrors.UnauthorizedOperationErrorCode, "InvalidSnapshot.NotFound", "OperationNotPermitted", "IdempotentParameterMismatch"}
-	deterministicCreateErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
-)
 
 // inPlaceChecksIncompleteError is returned while the target AMI's in-place checks are Unknown within the grace period.
 // GetDriftStatus waits on it; Reboot, which runs on a node that is already drained, fails the reboot instead.
@@ -387,15 +377,12 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 		return c.failReboot(nodeClaim, "InvalidTags", err)
 	}
 	task, err := c.rootVolumeProvider.Create(ctx, instanceID, imageID, token, tags)
+	if rejected, ok := lo.ErrorsAs[*rootvolume.RejectedError](err); ok {
+		log.FromContext(ctx).Error(err, "failed replacing root volume")
+		return c.failReboot(nodeClaim, rejected.Code, err)
+	}
 	if err != nil {
-		if code := deterministicCreateErrorCode(err); code != "" {
-			log.FromContext(ctx).Error(err, "failed replacing root volume")
-			if code == awserrors.UnauthorizedOperationErrorCode {
-				c.rootVolumeProvider.RecordUnauthorized(imageID, rootvolume.DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
-			}
-			return c.failReboot(nodeClaim, code, err)
-		}
-		return classifyCreateError(err)
+		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}
 	log.FromContext(ctx).V(1).WithValues("task-id", task.ID, "state", task.State).Info("replacing root volume")
 	return nil
@@ -424,27 +411,4 @@ func (c *CloudProvider) failReboot(nodeClaim *karpv1.NodeClaim, cause string, er
 		return cloudprovider.NewNodeRebootFailedError(fmt.Errorf("%s, %s", rootVolumeReplacementOperationPrefix, cause))
 	}
 	return cloudprovider.NewNodeRebootFailedError(fmt.Errorf("%s, %s, %w", rootVolumeReplacementOperationPrefix, cause, err))
-}
-
-// deterministicCreateErrorCode returns the EC2 error code when retrying the create can't succeed, or "".
-func deterministicCreateErrorCode(err error) string {
-	var apiErr smithy.APIError
-	if !stderrors.As(err, &apiErr) {
-		return ""
-	}
-	code := apiErr.ErrorCode()
-	if lo.Contains(deterministicCreateErrorCodes, code) || lo.SomeBy(deterministicCreateErrorCodePrefixes, func(p string) bool { return strings.HasPrefix(code, p) }) {
-		return code
-	}
-	return ""
-}
-
-// classifyCreateError reports a terminated instance as not found, and leaves everything else, such as throttling,
-// server errors and a task already running on the instance, to core's retry with the same token.
-func classifyCreateError(err error) error {
-	wrapped := fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
-	if awserrors.IsNotFound(err) {
-		return cloudprovider.NewNodeClaimNotFoundError(wrapped)
-	}
-	return wrapped
 }
