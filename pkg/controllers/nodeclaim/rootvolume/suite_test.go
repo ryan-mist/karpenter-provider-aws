@@ -103,9 +103,8 @@ func withConditions(nc *karpv1.NodeClaim, rebooting *metav1.ConditionStatus, rea
 }
 
 var (
-	conditionTrue    = lo.ToPtr(metav1.ConditionTrue)
-	conditionFalse   = lo.ToPtr(metav1.ConditionFalse)
-	conditionUnknown = lo.ToPtr(metav1.ConditionUnknown)
+	conditionTrue  = lo.ToPtr(metav1.ConditionTrue)
+	conditionFalse = lo.ToPtr(metav1.ConditionFalse)
 )
 
 var _ = Describe("InScope", func() {
@@ -115,77 +114,32 @@ var _ = Describe("InScope", func() {
 	})
 	now := time.Now()
 
-	It("should include a rebooting NodeClaim regardless of how long it has been rebooting", func() {
-		Expect(rootvolume.InScope(withConditions(nodeClaim, conditionTrue, karpv1.RebootReasonIssued, now.Add(-24*time.Hour)), now, nil)).To(BeTrue())
-	})
-	DescribeTable("should include a NodeClaim whose reboot finished within the window, for any reason",
-		func(reason string) {
-			Expect(rootvolume.InScope(withConditions(nodeClaim, conditionFalse, reason, now.Add(-29*time.Minute)), now, nil)).To(BeTrue())
+	DescribeTable("should include a NodeClaim that has rebooted, however long ago",
+		func(status *metav1.ConditionStatus, reason string) {
+			Expect(rootvolume.InScope(withConditions(nodeClaim, status, reason, now.Add(-48*time.Hour)))).To(BeTrue())
 		},
-		Entry("succeeded", karpv1.RebootReasonSucceeded),
-		Entry("failed", karpv1.RebootReasonFailed),
-		Entry("other", "SomethingElse"),
+		Entry("rebooting", conditionTrue, karpv1.RebootReasonIssued),
+		Entry("succeeded", conditionFalse, karpv1.RebootReasonSucceeded),
+		Entry("failed", conditionFalse, karpv1.RebootReasonFailed),
+		Entry("other", conditionFalse, "SomethingElse"),
 	)
-	It("should exclude a NodeClaim whose reboot finished before the window", func() {
-		Expect(rootvolume.InScope(withConditions(nodeClaim, conditionFalse, karpv1.RebootReasonSucceeded, now.Add(-31*time.Minute)), now, nil)).To(BeFalse())
-	})
-	Context("after the reboot finished before the window", func() {
-		BeforeEach(func() {
-			withConditions(nodeClaim, conditionFalse, karpv1.RebootReasonSucceeded, now.Add(-2*rootvolume.Window))
-		})
-		cachedTask := func(task *rootvolumeprovider.Task, known bool) rootvolumeprovider.CachedTask {
-			return func() (*rootvolumeprovider.Task, bool) { return task, known }
-		}
-		DescribeTable("should include it while Karpenter's latest task hasn't finished",
-			func(state ec2types.ReplaceRootVolumeTaskState) {
-				Expect(rootvolume.InScope(nodeClaim, now, cachedTask(&rootvolumeprovider.Task{State: state, Token: "token", StartTime: now.Add(-2 * rootvolume.Window)}, true))).To(BeTrue())
-			},
-			Entry("pending", ec2types.ReplaceRootVolumeTaskStatePending),
-			Entry("in-progress", ec2types.ReplaceRootVolumeTaskStateInProgress),
-			Entry("failing", ec2types.ReplaceRootVolumeTaskStateFailing),
-			Entry("failing-detached", ec2types.ReplaceRootVolumeTaskState("failing-detached")),
-		)
-		It("should include it for the window after the task succeeded", func() {
-			task := &rootvolumeprovider.Task{State: ec2types.ReplaceRootVolumeTaskStateSucceeded, Token: "token", StartTime: now.Add(-time.Hour), CompleteTime: now.Add(-29 * time.Minute)}
-			Expect(rootvolume.InScope(nodeClaim, now, cachedTask(task, true))).To(BeTrue())
-			task.CompleteTime = now.Add(-31 * time.Minute)
-			Expect(rootvolume.InScope(nodeClaim, now, cachedTask(task, true))).To(BeFalse())
-		})
-		DescribeTable("should include it however long ago the task failed, so the failure isn't forgotten",
-			func(state ec2types.ReplaceRootVolumeTaskState) {
-				task := &rootvolumeprovider.Task{State: state, Token: "token", StartTime: now.Add(-48 * time.Hour), CompleteTime: now.Add(-47 * time.Hour)}
-				Expect(rootvolume.InScope(nodeClaim, now, cachedTask(task, true))).To(BeTrue())
-			},
-			Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed),
-			Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached),
-		)
-		It("should exclude it when the cache knows the instance has no task", func() {
-			Expect(rootvolume.InScope(nodeClaim, now, cachedTask(nil, true))).To(BeFalse())
-		})
-		It("should include it once when the cache doesn't know the instance yet", func() {
-			Expect(rootvolume.InScope(nodeClaim, now, cachedTask(nil, false))).To(BeTrue())
-		})
-	})
 	It("should exclude a NodeClaim that never rebooted", func() {
-		Expect(rootvolume.InScope(withConditions(nodeClaim, nil, "", now), now, nil)).To(BeFalse())
-	})
-	It("should exclude an Unknown Rebooting condition", func() {
-		Expect(rootvolume.InScope(withConditions(nodeClaim, conditionUnknown, "", now), now, nil)).To(BeFalse())
+		Expect(rootvolume.InScope(withConditions(nodeClaim, nil, "", now))).To(BeFalse())
 	})
 	It("should exclude a NodeClaim that is not launched", func() {
 		withConditions(nodeClaim, conditionTrue, karpv1.RebootReasonIssued, now)
 		nodeClaim.Status.Conditions[0].Status = metav1.ConditionFalse
-		Expect(rootvolume.InScope(nodeClaim, now, nil)).To(BeFalse())
+		Expect(rootvolume.InScope(nodeClaim)).To(BeFalse())
 	})
 	It("should exclude a NodeClaim without a provider ID", func() {
 		withConditions(nodeClaim, conditionTrue, karpv1.RebootReasonIssued, now)
 		nodeClaim.Status.ProviderID = ""
-		Expect(rootvolume.InScope(nodeClaim, now, nil)).To(BeFalse())
+		Expect(rootvolume.InScope(nodeClaim)).To(BeFalse())
 	})
 	It("should exclude a deleting NodeClaim", func() {
 		withConditions(nodeClaim, conditionTrue, karpv1.RebootReasonIssued, now)
 		nodeClaim.DeletionTimestamp = lo.ToPtr(metav1.NewTime(now))
-		Expect(rootvolume.InScope(nodeClaim, now, nil)).To(BeFalse())
+		Expect(rootvolume.InScope(nodeClaim)).To(BeFalse())
 	})
 })
 
@@ -251,13 +205,13 @@ var _ = Describe("Controller", func() {
 		Expect(result.RequeueAfter).To(BeZero())
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
 	})
-	It("should keep requeueing an unfinished task past the window and patch the image once it succeeds", func() {
+	It("should keep requeueing an unfinished task long after the reboot ended and patch the image once it succeeds", func() {
 		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now())
 		id := putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateInProgress)
 		result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(result.RequeueAfter).To(Equal(rootvolume.PollInterval))
-		// A task stuck past the window stays in scope, so its result isn't lost
-		fakeClock.Step(2 * rootvolume.Window)
+		// A task that runs long after the reboot ended stays in scope, so its result isn't lost
+		fakeClock.Step(time.Hour)
 		result = ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(result.RequeueAfter).To(Equal(rootvolume.PollInterval))
 
@@ -266,15 +220,15 @@ var _ = Describe("Controller", func() {
 		result = ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(result.RequeueAfter).To(BeZero())
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
-		// Once the task finished more than the window ago, the NodeClaim leaves scope without another describe
-		fakeClock.Step(rootvolume.Window)
+		// The finished task is then served from the cache without another describe
+		fakeClock.Step(30 * time.Minute)
 		calls := fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
 		result = ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(result.RequeueAfter).To(BeZero())
 		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
 	})
-	It("should read once after a restart for a reboot that ended before the window, then leave scope", func() {
-		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-2*rootvolume.Window))
+	It("should read once after a restart for a reboot that ended long ago, then answer from the cache", func() {
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-2*time.Hour))
 		// The new process hasn't read this instance, so one describe checks for a task still running from before
 		calls := fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
 		result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
@@ -283,8 +237,8 @@ var _ = Describe("Controller", func() {
 		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls + 1))
 	})
-	It("should patch the image for a reboot that finished within the window", func() {
-		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-10*time.Minute))
+	It("should patch the image however long ago the reboot finished", func() {
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-2*time.Hour))
 		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
 		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))

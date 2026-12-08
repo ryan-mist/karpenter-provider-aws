@@ -131,8 +131,6 @@ type Provider interface {
 	// read the instance at or after since, so a task another leader created since is found; an unfinished task is read
 	// again after a few seconds. Without describe permission, only tasks this process created are known.
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
-	// Cached returns the instance's latest cached task, and whether this process described or created its tasks.
-	Cached(instanceID string) (task *Task, known bool)
 	// Unauthorized returns the denial Replace got toward imageID within the last awscache.ValidationTTL, if any.
 	Unauthorized(imageID string) (Denial, bool)
 }

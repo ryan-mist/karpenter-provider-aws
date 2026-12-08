@@ -245,13 +245,6 @@ func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Tas
 	return nil, false
 }
 
-func (p *DefaultProvider) Cached(instanceID string) (*Task, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	e := p.get(instanceID)
-	return e.latest(), e != nil && (!e.checkedAt.IsZero() || len(e.tasks) > 0)
-}
-
 func (p *DefaultProvider) describeDenied() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

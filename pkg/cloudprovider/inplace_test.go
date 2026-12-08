@@ -654,18 +654,18 @@ var _ = Describe("In-place AMI drift", func() {
 				expectRebootNode()
 				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(1))
 			})
-			It("should not read tasks once the reboot ended more than the window ago", func() {
+			It("should answer from the cache once a read found no task, however long ago the reboot ended", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rebootingSince(clk.Now().Add(-rootvolume.Window))
+				rebootingSince(clk.Now().Add(-2 * time.Hour))
 				// The first read tells the cache the instance has no task.
 				expectRebootNode()
 				awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Reset()
 				expectNoTaskReads()
 				expectRebootNode()
 			})
-			It("should keep waiting on a task stuck past the window instead of draining the node again", func() {
+			It("should keep waiting on a task stuck long after the reboot ended instead of draining the node again", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				rebootingSince(clk.Now().Add(-2 * rootvolume.Window))
+				rebootingSince(clk.Now().Add(-time.Hour))
 				t := task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailing, "token")
 				t.CompleteTime = time.Time{}
 				addTask(t)
@@ -675,8 +675,8 @@ var _ = Describe("In-place AMI drift", func() {
 				// An unfinished task is read again after a few seconds.
 				clk.Step(time.Minute)
 				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
-				// The failure isn't forgotten after the window, for example while disruption budgets hold the node.
-				clk.Step(2 * rootvolume.Window)
+				// The failure isn't forgotten, for example while disruption budgets hold the node.
+				clk.Step(2 * time.Hour)
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			})
 			It("should return an error while rebooting before the swap created its task", func() {
@@ -762,6 +762,16 @@ var _ = Describe("In-place AMI drift", func() {
 				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
 				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
+			It("should not reboot again for a swap that succeeded long ago when status.imageID was never updated", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				rebootingSince(clk.Now().Add(-time.Hour))
+				t := task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token")
+				t.StartTime = clk.Now().Add(-70 * time.Minute)
+				t.CompleteTime = clk.Now().Add(-time.Hour)
+				addTask(t)
+				Expect(nodeClaim.Status.ImageID).ToNot(Equal(newStandardAMI))
+				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
+			})
 			It("should reboot again when the succeeded task's image has since drifted", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 				images["ami-older"] = image("ami-older", eksImageName("standard", 33, "v0"))
@@ -821,46 +831,46 @@ var _ = Describe("In-place AMI drift", func() {
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 			expectRebootNode()
 		})
-		It("should find a task still running from before a restart after the window, and not drain the node again", func() {
+		It("should find a task still running from before a restart long after the reboot ended, and not drain the node again", func() {
 			awsEnv.EC2API.PutReplaceRootVolumeTask(ec2types.ReplaceRootVolumeTask{
 				ReplaceRootVolumeTaskId: aws.String(fake.ReplaceRootVolumeTaskID()),
 				InstanceId:              instance.InstanceId,
 				ImageId:                 aws.String(newStandardAMI),
 				TaskState:               ec2types.ReplaceRootVolumeTaskStateInProgress,
-				StartTime:               aws.String(clk.Now().Add(-2 * rootvolume.Window).UTC().Format(time.RFC3339)),
+				StartTime:               aws.String(clk.Now().Add(-time.Hour).UTC().Format(time.RFC3339)),
 				Tags: []ec2types.Tag{
 					{Key: aws.String("kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName), Value: aws.String("owned")},
 					{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(rootvolume.Token("operation"))},
 				},
 			})
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-			rebootingSince(clk.Now().Add(-2 * rootvolume.Window))
+			rebootingSince(clk.Now().Add(-time.Hour))
 			expectInProgress("is in-progress")
 		})
-		It("should remember a swap that failed before a restart, long after the window, from the cache", func() {
+		It("should remember a swap that failed long before a restart, from the cache", func() {
 			awsEnv.EC2API.PutReplaceRootVolumeTask(ec2types.ReplaceRootVolumeTask{
 				ReplaceRootVolumeTaskId: aws.String(fake.ReplaceRootVolumeTaskID()),
 				InstanceId:              instance.InstanceId,
 				ImageId:                 aws.String("ami-older"),
 				TaskState:               ec2types.ReplaceRootVolumeTaskStateFailed,
-				StartTime:               aws.String(clk.Now().Add(-5 * rootvolume.Window).UTC().Format(time.RFC3339)),
-				CompleteTime:            aws.String(clk.Now().Add(-4 * rootvolume.Window).UTC().Format(time.RFC3339)),
+				StartTime:               aws.String(clk.Now().Add(-150 * time.Minute).UTC().Format(time.RFC3339)),
+				CompleteTime:            aws.String(clk.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)),
 				Tags: []ec2types.Tag{
 					{Key: aws.String("kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName), Value: aws.String("owned")},
 					{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(rootvolume.Token("operation"))},
 				},
 			})
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-			rebootingSince(clk.Now().Add(-5 * rootvolume.Window))
+			rebootingSince(clk.Now().Add(-150 * time.Minute))
 			expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
 			calls := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
-			clk.Step(rootvolume.Window)
+			clk.Step(30 * time.Minute)
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
 		})
-		It("should read a NodeClaim whose reboot ended before the window once, then use status.imageID", func() {
+		It("should read a NodeClaim whose reboot ended long ago once, then answer from the cache", func() {
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-			rebootingSince(clk.Now().Add(-2 * rootvolume.Window))
+			rebootingSince(clk.Now().Add(-2 * time.Hour))
 			expectRebootNode()
 			calls := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
 			Expect(calls).To(BeNumerically(">", 0))

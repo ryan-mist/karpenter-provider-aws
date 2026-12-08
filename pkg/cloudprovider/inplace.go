@@ -88,28 +88,17 @@ func taskInProgressError(task *rootvolume.Task) error {
 
 // lookupRootVolumeTask reads the instance's latest Karpenter task when the NodeClaim is in rootvolume.LookupSince's scope.
 func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *karpv1.NodeClaim) (rootVolumeTask, error) {
-	instanceID, parseErr := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
-	now := c.clk.Now()
-	since, ok := rootvolume.LookupSince(nodeClaim, now, func() (*rootvolume.Task, bool) {
-		if parseErr != nil {
-			return nil, false
-		}
-		return c.rootVolumeProvider.Cached(instanceID)
-	})
+	since, ok := rootvolume.LookupSince(nodeClaim)
 	if !ok {
 		return rootVolumeTask{}, nil
 	}
-	if parseErr != nil {
-		return rootVolumeTask{}, parseErr
+	instanceID, err := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
+	if err != nil {
+		return rootVolumeTask{}, err
 	}
 	task, err := c.rootVolumeProvider.Latest(ctx, instanceID, since)
 	if err != nil {
 		return rootVolumeTask{}, fmt.Errorf("getting root volume replacement task, %w", err)
-	}
-	// A read for an instance the cache didn't know can find a task that finished long ago. Apply the scope to what
-	// was read, so the answer doesn't depend on whether this process read the instance before.
-	if _, ok := rootvolume.LookupSince(nodeClaim, now, func() (*rootvolume.Task, bool) { return task, true }); !ok {
-		return rootVolumeTask{}, nil
 	}
 	return rootVolumeTask{
 		task:      task,

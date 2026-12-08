@@ -382,40 +382,6 @@ var _ = Describe("Replace", func() {
 	})
 })
 
-var _ = Describe("Cached", func() {
-	It("should not know an instance before it is read, and know it after a describe or a create", func() {
-		task, known := provider.Cached("i-unread")
-		Expect(task).To(BeNil())
-		Expect(known).To(BeFalse())
-
-		Expect(provider.Latest(ctx, "i-unread", time.Time{})).To(BeNil())
-		calls := describeCalls()
-		task, known = provider.Cached("i-unread")
-		Expect(task).To(BeNil())
-		Expect(known).To(BeTrue())
-		Expect(describeCalls()).To(Equal(calls))
-
-		created, err := provider.Replace(ctx, "i-created", "ami-target", "op", nil)
-		Expect(err).ToNot(HaveOccurred())
-		task, known = provider.Cached("i-created")
-		Expect(known).To(BeTrue())
-		Expect(task.ID).To(Equal(created.ID))
-	})
-	It("should not know an instance whose describe was denied", func() {
-		fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
-		Expect(provider.Latest(ctx, "i-denied", time.Time{})).To(BeNil())
-		_, known := provider.Cached("i-denied")
-		Expect(known).To(BeFalse())
-	})
-	It("should return the unfinished task Latest last read", func() {
-		putTask("i-running", "ami-target", rootvolume.Token("op"), ec2types.ReplaceRootVolumeTaskStateFailing, fakeClock.Now())
-		Expect(provider.Latest(ctx, "i-running", time.Time{})).ToNot(BeNil())
-		task, known := provider.Cached("i-running")
-		Expect(known).To(BeTrue())
-		Expect(task.State).To(Equal(ec2types.ReplaceRootVolumeTaskStateFailing))
-	})
-})
-
 var _ = Describe("Latest", func() {
 	var instanceID, imageID string
 	BeforeEach(func() {
