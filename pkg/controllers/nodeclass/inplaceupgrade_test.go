@@ -617,6 +617,10 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(expected))
 			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(0))
 			expectNoCondition()
+			// The wait never runs out, since no node waits on the AMI.
+			awsEnv.Clock.Step(time.Hour)
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(expected))
 			// Once a node runs, the next reconcile checks.
 			ExpectApplied(ctx, env.Client, nodeClaimFor("i-0aaaaaaaaaaaaaaaa", karpv1.ArchitectureAmd64))
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
@@ -719,14 +723,35 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 			first := lastTransition()
-			awsEnv.Clock.Step(10 * time.Minute)
+			awsEnv.Clock.Step(7 * time.Minute)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 			Expect(lastTransition()).To(BeTemporally("==", first))
 			// A new controller has no in-memory state; the time comes from the status.
-			awsEnv.Clock.Step(10 * time.Minute)
+			awsEnv.Clock.Step(7 * time.Minute)
 			ExpectObjectReconciled(ctx, env.Client, newController(), nodeClass)
 			Expect(lastTransition()).To(BeTemporally("==", first))
 			Expect(inPlaceUpgrade("ami-amd64").Reason).To(Equal(v1.InPlaceUpgradeReasonUnknown))
+		})
+		It("should report checks Unknown for the grace period as ChecksIncomplete, measured from the status across a restart", func() {
+			snapshotAPI.Error = fmt.Errorf("throttled")
+			ExpectApplied(ctx, env.Client, nodeClass)
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			awsEnv.Clock.Step(nodeclass.InPlaceUpgradeUnknownGracePeriod - time.Second)
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64").Reason).To(Equal(v1.InPlaceUpgradeReasonUnknown))
+			awsEnv.Clock.Step(time.Second)
+			ExpectObjectReconciled(ctx, env.Client, newController(), nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonChecksIncomplete, Message: "checking the root snapshot's permissions failed"}))
+			incomplete := lastTransition()
+			Expect(incomplete).To(BeTemporally("~", awsEnv.Clock.Now(), time.Second))
+			// It stays incomplete while the checks keep failing, and clears once they pass.
+			awsEnv.Clock.Step(time.Hour)
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64").Reason).To(Equal(v1.InPlaceUpgradeReasonChecksIncomplete))
+			Expect(lastTransition()).To(BeTemporally("==", incomplete))
+			snapshotAPI.Error = nil
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		})
 		It("should move the time when the result changes", func() {
 			snapshotAPI.Error = fmt.Errorf("throttled")
@@ -746,7 +771,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
 			first := lastTransition()
 			// The in-place reconciler is driven directly, so its own AMI List can fail while status.amis is kept.
-			reconciler := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, nil)
+			reconciler := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider)
 			amd64 := func() *v1.InPlaceUpgrade {
 				GinkgoHelper()
 				ami, ok := lo.Find(nodeClass.Status.AMIs, func(a v1.AMI) bool { return a.ID == "ami-amd64" })

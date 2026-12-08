@@ -44,58 +44,56 @@ const (
 )
 
 func (c *CloudProvider) isNodeClassDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (cloudprovider.DriftReason, error) {
+	reasons, _, err := c.driftReasons(ctx, nodeClaim, nodeClass, nodeClaim.Status.ImageID, false)
+	return lo.FirstOrEmpty(reasons), err
+}
+
+// driftReasons returns the NodeClaim's drift reasons in the order IsDrifted reports them, judged against imageID, and
+// the AMI a node of its instance type would launch with today. Static drift is returned alone. Unless all is set, AMI
+// drift is returned without checking the instance.
+func (c *CloudProvider) driftReasons(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, imageID string, all bool) ([]cloudprovider.DriftReason, *v1.AMI, error) {
 	// First check if the node class is statically drifted to save on API calls.
 	if drifted := c.areStaticFieldsDrifted(nodeClaim, nodeClass); drifted != "" {
-		return drifted, nil
+		return []cloudprovider.DriftReason{drifted}, nil, nil
 	}
-	amiDrifted, err := c.isAMIDrifted(ctx, nodeClaim, nodeClass)
+	target, err := c.targetAMI(ctx, nodeClaim, nodeClass)
 	if err != nil {
-		return "", fmt.Errorf("calculating ami drift, %w", err)
+		return nil, nil, fmt.Errorf("calculating ami drift, %w", err)
 	}
-	if amiDrifted != "" {
-		return amiDrifted, nil
+	// Should never happen as ImageID is resolved when setting Launched status condition
+	if imageID == "" {
+		return nil, nil, fmt.Errorf("calculating ami drift, no ami ID found in nodeClaim status")
+	}
+	var reasons []cloudprovider.DriftReason
+	if target == nil || target.ID != imageID {
+		reasons = append(reasons, AMIDrift)
+		if !all {
+			return reasons, target, nil
+		}
 	}
 	instance, err := c.getInstance(ctx, nodeClaim.Status.ProviderID)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	securitygroupDrifted, err := c.areSecurityGroupsDrifted(instance, nodeClass)
 	if err != nil {
-		return "", fmt.Errorf("calculating securitygroup drift, %w", err)
+		return nil, nil, fmt.Errorf("calculating securitygroup drift, %w", err)
 	}
 	subnetDrifted, err := c.isSubnetDrifted(instance, nodeClass)
 	if err != nil {
-		return "", fmt.Errorf("calculating subnet drift, %w", err)
+		return nil, nil, fmt.Errorf("calculating subnet drift, %w", err)
 	}
 	capacityReservationsDrifted, err := c.isCapacityReservationDrifted(ctx, nodeClaim.Status.ProviderID, instance, nodeClass)
 	if err != nil {
-		return "", fmt.Errorf("calculating capacity reservation drift, %w", err)
+		return nil, nil, fmt.Errorf("calculating capacity reservation drift, %w", err)
 	}
 	placementGroupDrifted := c.isPlacementGroupDrifted(ctx, nodeClaim, nodeClass)
-	drifted := lo.FindOrElse([]cloudprovider.DriftReason{
+	return append(reasons, lo.Without([]cloudprovider.DriftReason{
 		securitygroupDrifted,
 		subnetDrifted,
 		capacityReservationsDrifted,
 		placementGroupDrifted,
-	}, "", func(i cloudprovider.DriftReason) bool {
-		return string(i) != ""
-	})
-	return drifted, nil
-}
-
-func (c *CloudProvider) isAMIDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (cloudprovider.DriftReason, error) {
-	target, err := c.targetAMI(ctx, nodeClaim, nodeClass)
-	if err != nil {
-		return "", err
-	}
-	// Should never happen as ImageID is resolved when setting Launched status condition
-	if nodeClaim.Status.ImageID == "" {
-		return "", fmt.Errorf("no ami ID found in nodeClaim status")
-	}
-	if target == nil || target.ID != nodeClaim.Status.ImageID {
-		return AMIDrift, nil
-	}
-	return "", nil
+	}, "")...), target, nil
 }
 
 // targetAMI returns the status.amis entry a node of this NodeClaim's instance type would launch with today, or nil if

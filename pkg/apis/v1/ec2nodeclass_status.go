@@ -126,6 +126,9 @@ const (
 	// InPlaceUpgradeReasonUnknown is set when a check couldn't be completed. Nodes wait for a grace period instead of
 	// being replaced right away.
 	InPlaceUpgradeReasonUnknown InPlaceUpgradeReason = "Unknown"
+	// InPlaceUpgradeReasonChecksIncomplete is set when the checks stayed Unknown for the grace period. Nodes drifting
+	// to the AMI are replaced. Message names the check that still can't complete.
+	InPlaceUpgradeReasonChecksIncomplete InPlaceUpgradeReason = "ChecksIncomplete"
 )
 
 type CapacityReservation struct {

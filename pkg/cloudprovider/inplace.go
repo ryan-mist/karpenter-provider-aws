@@ -53,9 +53,6 @@ const (
 	// InPlaceGateRootVolumeDetached is the cause when a drift reboot is issued again for an operation whose task left
 	// the instance without a root volume.
 	InPlaceGateRootVolumeDetached = "RootVolumeDetached"
-	// InPlaceGateChecksIncomplete is the gate when the target AMI's checks stayed Unknown past
-	// InPlaceUpgradeUnknownGracePeriod.
-	InPlaceGateChecksIncomplete = "InPlaceUpgradeUnknown"
 	// InPlaceGateReplaceInstancePolicy is the cause when a drift reboot is issued after the EC2NodeClass switched to
 	// amiDriftPolicy ReplaceInstance and the node is still drifted.
 	InPlaceGateReplaceInstancePolicy = "ReplaceInstancePolicy"
@@ -65,22 +62,6 @@ const (
 	sriovNetSupportSimple                = "simple"
 	rootVolumeReplacementOperationPrefix = "replacing root volume"
 )
-
-// InPlaceUpgradeUnknownGracePeriod is how long nodes wait on a target AMI whose in-place checks couldn't complete,
-// measured from when the AMI's status.amis result became Unknown. It covers transient EC2 errors, which the
-// EC2NodeClass controller retries every minute. After it, the node is replaced so AMI drift isn't held forever.
-const InPlaceUpgradeUnknownGracePeriod = 15 * time.Minute
-
-// inPlaceChecksIncompleteError is returned while the target AMI's in-place checks are Unknown within the grace period.
-// GetDriftStatus waits on it; Reboot, which runs on a node that is already drained, fails the reboot instead.
-type inPlaceChecksIncompleteError struct {
-	amiID   string
-	message string
-}
-
-func (e *inPlaceChecksIncompleteError) Error() string {
-	return fmt.Sprintf("in-place upgrade checks for ami %s couldn't complete (%s)", e.amiID, e.message)
-}
 
 // rootVolumeTask is the instance's latest Karpenter task, read for NodeClaims in rootvolume.LookupSince's scope.
 type rootVolumeTask struct {
@@ -165,8 +146,12 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 	if len(e.reasons) == 0 {
 		return cloudprovider.NotDrifted, nil
 	}
-	if e.gate == "" {
+	switch e.gate {
+	case "":
 		return cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: AMIDrift}, nil
+	case string(v1.InPlaceUpgradeReasonUnknown):
+		// The EC2NodeClass controller retries the checks and reports ChecksIncomplete after its grace period.
+		return cloudprovider.DriftStatus{}, fmt.Errorf("in-place upgrade checks for ami %s couldn't complete (%s)", e.target.ID, e.target.InPlaceUpgrade.Message)
 	}
 	if lo.Contains(e.reasons, AMIDrift) {
 		c.recorder.Publish(cloudproviderevents.NodeClaimInPlaceUpgradeFallback(nodeClaim, e.gate))
@@ -210,41 +195,14 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 			failed = true
 		}
 	}
-	if drifted := c.areStaticFieldsDrifted(nodeClaim, nodeClass); drifted != "" {
-		return inPlaceEvaluation{reasons: []cloudprovider.DriftReason{drifted}, gate: InPlaceGateNotAMIOnly}, nil
-	}
-	target, err := c.targetAMI(ctx, nodeClaim, nodeClass)
-	if err != nil {
-		return inPlaceEvaluation{}, fmt.Errorf("calculating ami drift, %w", err)
-	}
-	if imageID == "" {
-		return inPlaceEvaluation{}, fmt.Errorf("calculating ami drift, no ami ID found in nodeClaim status")
-	}
-	inst, err := c.getInstance(ctx, nodeClaim.Status.ProviderID)
+	reasons, target, err := c.driftReasons(ctx, nodeClaim, nodeClass, imageID, true)
 	if err != nil {
 		return inPlaceEvaluation{}, err
 	}
-	securitygroupDrifted, err := c.areSecurityGroupsDrifted(inst, nodeClass)
-	if err != nil {
-		return inPlaceEvaluation{}, fmt.Errorf("calculating securitygroup drift, %w", err)
-	}
-	subnetDrifted, err := c.isSubnetDrifted(inst, nodeClass)
-	if err != nil {
-		return inPlaceEvaluation{}, fmt.Errorf("calculating subnet drift, %w", err)
-	}
-	capacityReservationsDrifted, err := c.isCapacityReservationDrifted(ctx, nodeClaim.Status.ProviderID, inst, nodeClass)
-	if err != nil {
-		return inPlaceEvaluation{}, fmt.Errorf("calculating capacity reservation drift, %w", err)
-	}
-	placementGroupDrifted := c.isPlacementGroupDrifted(ctx, nodeClaim, nodeClass)
-	e := inPlaceEvaluation{reasons: lo.Filter([]cloudprovider.DriftReason{
-		securitygroupDrifted,
-		subnetDrifted,
-		capacityReservationsDrifted,
-		placementGroupDrifted,
-	}, func(r cloudprovider.DriftReason, _ int) bool { return r != "" })}
-	if target == nil || target.ID != imageID {
-		e.reasons = append(e.reasons, AMIDrift)
+	// AMIDrift goes last, so a NodeClaim with other drift reports the other reason.
+	e := inPlaceEvaluation{reasons: reasons}
+	if lo.Contains(reasons, AMIDrift) {
+		e.reasons = append(lo.Without(reasons, AMIDrift), AMIDrift)
 	}
 	switch {
 	case len(e.reasons) == 0:
@@ -262,6 +220,10 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 		return e, nil
 	}
 	e.target = target
+	inst, err := c.getInstance(ctx, nodeClaim.Status.ProviderID)
+	if err != nil {
+		return inPlaceEvaluation{}, err
+	}
 	if c.instanceProvider.IsZonalShifted(ctx, inst) {
 		return inPlaceEvaluation{}, fmt.Errorf("instance %s is in zonally shifted availability zone %s (%s), skipping in-place drift", inst.ID, inst.Zone, inst.ZoneID)
 	}
@@ -287,12 +249,6 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 		// The EC2NodeClass controller fills in every entry of a ReplaceRootVolume EC2NodeClass, as Unknown when a check
 		// fails, in the same reconcile that writes it. A missing result only lasts until that reconcile.
 		return "", fmt.Errorf("in-place upgrade checks for ami %s haven't run yet", target.ID)
-	case !target.InPlaceUpgrade.Supported && target.InPlaceUpgrade.Reason == v1.InPlaceUpgradeReasonUnknown:
-		if since := target.InPlaceUpgrade.LastTransitionTime; since != nil && c.clk.Since(since.Time) < InPlaceUpgradeUnknownGracePeriod {
-			return "", &inPlaceChecksIncompleteError{amiID: target.ID, message: target.InPlaceUpgrade.Message}
-		}
-		c.recorder.Publish(cloudproviderevents.EC2NodeClassInPlaceUpgradeIncomplete(nodeClass, target.ID, target.InPlaceUpgrade.Message))
-		return InPlaceGateChecksIncomplete, nil
 	case !target.InPlaceUpgrade.Supported:
 		return string(target.InPlaceUpgrade.Reason), nil
 	case target.ID == currentImageID:
@@ -357,9 +313,6 @@ func disruptionReason(nodeClaim *karpv1.NodeClaim) karpv1.DisruptionReason {
 func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, instanceID, operationID string, rv rootVolumeTask) error {
 	e, err := c.evaluateInPlace(ctx, nodeClaim, nodeClass, rv, true)
 	if err != nil {
-		if incomplete, ok := lo.ErrorsAs[*inPlaceChecksIncompleteError](err); ok {
-			return c.failReboot(nodeClaim, InPlaceGateChecksIncomplete, incomplete)
-		}
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}
 	switch {

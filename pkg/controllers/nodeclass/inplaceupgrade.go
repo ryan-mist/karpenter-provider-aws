@@ -59,6 +59,11 @@ const (
 	inPlaceUpgradeRequeue = time.Minute
 )
 
+// InPlaceUpgradeUnknownGracePeriod is how long an AMI's checks can stay Unknown before they are reported as
+// ChecksIncomplete and nodes drifting to it are replaced. It rides out transient EC2 errors without holding AMI drift
+// forever.
+const InPlaceUpgradeUnknownGracePeriod = 15 * time.Minute
+
 // Messages for an Unknown result, naming the check that couldn't complete. They are fixed strings so a repeated
 // failure doesn't rewrite the status.
 const (
@@ -431,6 +436,9 @@ func dryRunCacheKey(nodeClass *v1.EC2NodeClass, key string) string {
 func (u *InPlaceUpgrade) apply(nodeClass *v1.EC2NodeClass, results map[string]*v1.InPlaceUpgrade) {
 	for i := range nodeClass.Status.AMIs {
 		current, result := nodeClass.Status.AMIs[i].InPlaceUpgrade, results[nodeClass.Status.AMIs[i].ID]
+		if result != nil {
+			result = u.checksIncomplete(current, result)
+		}
 		// Only write when the value changes, so an unchanged result never produces a status patch.
 		if result == nil || current == nil || current.Supported != result.Supported || current.Reason != result.Reason || current.Message != result.Message {
 			if result != nil {
@@ -440,6 +448,23 @@ func (u *InPlaceUpgrade) apply(nodeClass *v1.EC2NodeClass, results map[string]*v
 			nodeClass.Status.AMIs[i].InPlaceUpgrade = result
 		}
 	}
+}
+
+// checksIncomplete reports an Unknown result as ChecksIncomplete once the AMI has been Unknown for
+// InPlaceUpgradeUnknownGracePeriod. The time comes from the persisted status, so a restart doesn't reset it. The wait
+// for a running node is never escalated, since no node waits on the AMI then.
+func (u *InPlaceUpgrade) checksIncomplete(current, result *v1.InPlaceUpgrade) *v1.InPlaceUpgrade {
+	if current == nil || result.Reason != v1.InPlaceUpgradeReasonUnknown || result.Message == inPlaceUpgradeMessageNoInstance {
+		return result
+	}
+	switch {
+	case current.Reason == v1.InPlaceUpgradeReasonChecksIncomplete:
+	case current.Reason == v1.InPlaceUpgradeReasonUnknown && current.Message != inPlaceUpgradeMessageNoInstance &&
+		(current.LastTransitionTime == nil || u.clk.Since(current.LastTransitionTime.Time) >= InPlaceUpgradeUnknownGracePeriod):
+	default:
+		return result
+	}
+	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonChecksIncomplete, Message: result.Message}
 }
 
 // transitionTime returns the LastTransitionTime for a changed result. The time only moves when Supported or Reason

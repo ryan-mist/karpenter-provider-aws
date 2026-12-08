@@ -155,6 +155,9 @@ var _ = Describe("In-place AMI drift", func() {
 	unknownSince := func(t time.Time) *v1.InPlaceUpgrade {
 		return &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed", LastTransitionTime: lo.ToPtr(metav1.NewTime(t))}
 	}
+	checksIncomplete := func() *v1.InPlaceUpgrade {
+		return &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonChecksIncomplete, Message: "checking the root snapshot's permissions failed", LastTransitionTime: lo.ToPtr(metav1.NewTime(clk.Now()))}
+	}
 	drainEvents := func() []string {
 		var out []string
 		for {
@@ -479,49 +482,23 @@ var _ = Describe("In-place AMI drift", func() {
 				expectPlainError("haven't run yet")
 			})
 			Context("Unknown", func() {
-				It("should wait within the grace period", func() {
-					target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now().Add(-cloudprovider.InPlaceUpgradeUnknownGracePeriod + time.Minute))
+				It("should wait while the EC2NodeClass retries the checks", func() {
+					target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now().Add(-time.Hour))
 					apply()
-					// No operation is running, so this wait stays a plain error.
-					expectPlainError("couldn't complete")
+					// No operation is running, so this wait stays a plain error. The EC2NodeClass controller ends it.
+					expectPlainError("couldn't complete (checking the root snapshot's permissions failed)")
 					Expect(drainEvents()).To(BeEmpty())
 				})
-				It("should replace past the grace period and say which check couldn't complete", func() {
-					target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now().Add(-cloudprovider.InPlaceUpgradeUnknownGracePeriod - time.Second))
+				It("should replace once the checks are incomplete and say which check couldn't complete", func() {
+					target(newStandardAMI).InPlaceUpgrade = checksIncomplete()
 					apply()
 					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
-					evts := drainEvents()
-					Expect(evts).To(ContainElement(And(ContainSubstring("Normal InPlaceUpgradeFallback"), ContainSubstring(cloudprovider.InPlaceGateChecksIncomplete))))
-					Expect(evts).To(ContainElement(And(ContainSubstring("Warning InPlaceUpgradeIncomplete"), ContainSubstring(newStandardAMI), ContainSubstring("root snapshot"))))
-					// Both events are deduped.
+					Expect(drainEvents()).To(ConsistOf(And(ContainSubstring("Normal InPlaceUpgradeFallback"), ContainSubstring(string(v1.InPlaceUpgradeReasonChecksIncomplete)))))
 					driftStatus()
 					Expect(drainEvents()).To(BeEmpty())
 				})
-				It("should start replacing once the grace period runs out", func() {
-					target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now())
-					apply()
-					_, err := provider.GetDriftStatus(ctx, nodeClaim)
-					Expect(err).To(HaveOccurred())
-					clk.Step(cloudprovider.InPlaceUpgradeUnknownGracePeriod)
-					Expect(driftStatus().Action).To(Equal(corecloudprovider.ReplaceNode))
-				})
-				It("should measure the grace period from the persisted status across a controller restart", func() {
-					target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now().Add(-10 * time.Minute))
-					apply()
-					_, err := provider.GetDriftStatus(ctx, nodeClaim)
-					Expect(err).To(HaveOccurred())
-					// A restarted controller starts with no in-memory state and reads the time from the EC2NodeClass.
-					clk.Step(6 * time.Minute)
-					provider = newProvider()
-					Expect(driftStatus().Action).To(Equal(corecloudprovider.ReplaceNode))
-				})
-				It("should treat an Unknown result without a time as past the grace period", func() {
-					target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown}
-					apply()
-					Expect(driftStatus().Action).To(Equal(corecloudprovider.ReplaceNode))
-				})
 				It("should go back to rebooting once a later evaluation succeeds", func() {
-					target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now().Add(-time.Hour))
+					target(newStandardAMI).InPlaceUpgrade = checksIncomplete()
 					apply()
 					Expect(driftStatus().Action).To(Equal(corecloudprovider.ReplaceNode))
 					target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Supported: true, LastTransitionTime: lo.ToPtr(metav1.NewTime(clk.Now()))}
@@ -1034,16 +1011,16 @@ var _ = Describe("In-place AMI drift", func() {
 			expectRebootFailed(cloudprovider.InPlaceGateNotAMIOnly)
 			Expect(creates()).To(BeEmpty())
 		})
-		It("should fail the reboot while the target AMI's checks are Unknown within the grace period", func() {
+		It("should fail the reboot while the target AMI's checks are Unknown", func() {
 			target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now())
 			apply()
-			expectRebootFailed(cloudprovider.InPlaceGateChecksIncomplete)
+			expectRebootFailed(string(v1.InPlaceUpgradeReasonUnknown))
 			Expect(creates()).To(BeEmpty())
 		})
-		It("should fail the reboot when the target AMI's checks are Unknown past the grace period", func() {
-			target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now().Add(-time.Hour))
+		It("should fail the reboot when the target AMI's checks are incomplete", func() {
+			target(newStandardAMI).InPlaceUpgrade = checksIncomplete()
 			apply()
-			expectRebootFailed(cloudprovider.InPlaceGateChecksIncomplete)
+			expectRebootFailed(string(v1.InPlaceUpgradeReasonChecksIncomplete))
 			Expect(creates()).To(BeEmpty())
 		})
 		It("should fail the reboot when EC2 refused a real swap toward the target since the commit", func() {
