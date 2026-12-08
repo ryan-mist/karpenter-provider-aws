@@ -60,7 +60,8 @@ func (c *CloudProvider) driftReasons(ctx context.Context, nodeClaim *karpv1.Node
 	if err != nil {
 		return nil, nil, fmt.Errorf("calculating ami drift, %w", err)
 	}
-	// Should never happen as ImageID is resolved when setting Launched status condition
+	// Only a malformed NodeClaim gets here. Core writes status.imageID and Launched=True in one status patch, and drift
+	// returns early unless Launched, so even a stale cache can't serve a launched NodeClaim without an image ID.
 	if imageID == "" {
 		return nil, nil, fmt.Errorf("calculating ami drift, no ami ID found in nodeClaim status")
 	}
