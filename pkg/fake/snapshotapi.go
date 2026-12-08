@@ -28,19 +28,15 @@ import (
 )
 
 // SnapshotAPI fakes ec2:DescribeSnapshots. Snapshots maps each snapshot the account can create a volume from to the
-// restorable-by values it matches: "self" for snapshots the account owns or that are shared with it, "all" for public
-// ones. Snapshots missing from the map aren't visible to the account. Like EC2, a call without restorable-by values
-// returns every visible snapshot, and listing an invisible one in SnapshotIds fails the whole call.
+// restorable-by values it matches, "self" or "all". Like EC2, a call without restorable-by values returns every visible
+// snapshot, and listing an invisible one in SnapshotIds fails the whole call.
 type SnapshotAPI struct {
 	mu        sync.Mutex
 	Snapshots map[string][]string
 	Calls     []*ec2.DescribeSnapshotsInput
-	// Error, when set, is returned by every call.
-	Error error
-	// Denied makes every call, dry run or not, fail with UnauthorizedOperation, as EC2 does when the role lacks
-	// ec2:DescribeSnapshots.
-	Denied bool
-	// PageSize, when set, returns at most that many snapshots per page, with a NextToken for the rest.
+	Error     error
+	// Denied fails every call, dry run or not, with UnauthorizedOperation.
+	Denied   bool
 	PageSize int
 }
 

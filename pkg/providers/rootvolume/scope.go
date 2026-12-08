@@ -24,33 +24,25 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 )
 
-// Window is how long Karpenter keeps reading an instance's tasks after the NodeClaim's Rebooting condition goes
-// terminal, and after Karpenter's latest task on the instance finishes. The reboot lifecycle can finish, with a new
-// boot ID, long before EC2 marks the task terminal, and the NodeClaim's status.imageID is updated from the task within
-// this window.
+// Window is how long tasks are still read after the Rebooting condition goes terminal or the latest task finishes.
+// The reboot lifecycle can finish before EC2 marks the task terminal.
 const Window = 30 * time.Minute
 
 // deniedActionPattern finds the action EC2 names in an UnauthorizedOperation message.
 var deniedActionPattern = regexp.MustCompile(`not authorized to perform:? (ec2:[A-Za-z]+)`)
 
-// CachedTask returns the instance's latest task from the provider's cache without calling EC2, and whether the cache
-// knows the instance: its tasks were described in this process, or this process created one.
+// CachedTask is Provider.Cached for one instance.
 type CachedTask func() (task *Task, known bool)
 
-// LookupSince reports whether the NodeClaim may have a task whose result isn't reflected in its status yet, so its
-// instance's tasks are read. since is when the Rebooting condition last changed, which callers pass to Latest so that
-// an answer cached before the reboot started or ended is read again. A NodeClaim is in scope when:
+// LookupSince reports whether the NodeClaim may have a task whose result isn't in its status yet. since is when the
+// Rebooting condition last changed, which callers pass to Latest. A NodeClaim is in scope when:
 //   - its Rebooting condition is True, or went False within Window
-//   - Karpenter's latest task on the instance hasn't finished, however long ago the reboot ended, so a task that is
-//     stuck past Window is never mistaken for no task and the node is never drained for a second swap
-//   - that task failed, however long ago, so a node whose swap failed is replaced rather than swapped again even
-//     when disruption budgets hold it past Window
+//   - Karpenter's latest task on the instance hasn't finished, however long ago, so the node is never drained again
+//   - that task failed, however long ago, so the node is replaced rather than swapped again
 //   - that task succeeded within Window
-//   - the cache doesn't know the instance yet, for example after a restart, so one read finds a task still running
-//     from before it
+//   - the cache doesn't know the instance, for example after a restart
 //
-// NodeClaims that never rebooted have never had a Karpenter task. A nil cached means the cache knows the instance and
-// holds no task for it.
+// NodeClaims that never rebooted have never had a Karpenter task.
 func LookupSince(nodeClaim *karpv1.NodeClaim, now time.Time, cached CachedTask) (since time.Time, ok bool) {
 	cond := nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting)
 	switch {

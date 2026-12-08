@@ -108,8 +108,7 @@ func (c *CloudProvider) targetAMI(ctx context.Context, nodeClaim *karpv1.NodeCla
 		return nil, fmt.Errorf("no amis exist given constraints")
 	}
 	mappedAMIs := amifamily.MapToInstanceTypes([]*cloudprovider.InstanceType{nodeInstanceType}, nodeClass.Status.AMIs)
-	// MapToInstanceTypes maps each instance type to the first compatible AMI, so a single instance type maps to at
-	// most one AMI.
+	// One instance type maps to at most one AMI.
 	if len(mappedAMIs) != 1 {
 		return nil, nil
 	}

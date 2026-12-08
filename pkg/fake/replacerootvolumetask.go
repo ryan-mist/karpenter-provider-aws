@@ -31,21 +31,17 @@ import (
 	"github.com/samber/lo"
 )
 
-// ReplaceRootVolumeTaskBehavior fakes EC2 replace root volume tasks. Created tasks start pending and only move when a
-// test calls SetReplaceRootVolumeTaskState. Like EC2, a create is rejected with IncorrectInstanceState while another
-// task on the instance has not finished, and a create that reuses a client token returns the original task.
+// ReplaceRootVolumeTaskBehavior fakes EC2 replace root volume tasks. Created tasks stay pending until
+// SetReplaceRootVolumeTaskState. Like EC2, a create fails with IncorrectInstanceState while another task on the
+// instance is unfinished, and a reused client token returns the original task.
 type ReplaceRootVolumeTaskBehavior struct {
 	CreateReplaceRootVolumeTaskBehavior    MockedFunction[ec2.CreateReplaceRootVolumeTaskInput, ec2.CreateReplaceRootVolumeTaskOutput]
 	DescribeReplaceRootVolumeTasksBehavior MockedFunction[ec2.DescribeReplaceRootVolumeTasksInput, ec2.DescribeReplaceRootVolumeTasksOutput]
 
-	mu sync.Mutex
-	// replaceRootVolumeTasks holds every task by ID
-	replaceRootVolumeTasks map[string]ec2types.ReplaceRootVolumeTask
-	// replaceRootVolumeTaskTokens maps a client token to the task it created
-	replaceRootVolumeTaskTokens map[string]string
-	// replaceRootVolumeTaskDeniedAction, when set, is the action the caller's role is missing
-	replaceRootVolumeTaskDeniedAction string
-	// describeReplaceRootVolumeTasksDenied makes DescribeReplaceRootVolumeTasks fail with UnauthorizedOperation
+	mu                                   sync.Mutex
+	replaceRootVolumeTasks               map[string]ec2types.ReplaceRootVolumeTask
+	replaceRootVolumeTaskTokens          map[string]string
+	replaceRootVolumeTaskDeniedAction    string
 	describeReplaceRootVolumeTasksDenied bool
 }
 
@@ -77,12 +73,10 @@ func (b *ReplaceRootVolumeTaskBehavior) resetReplaceRootVolumeTasks() {
 	b.describeReplaceRootVolumeTasksDenied = false
 }
 
-// ReplaceRootVolumeTaskID returns a random task ID in the EC2 format.
 func ReplaceRootVolumeTaskID() string {
 	return fmt.Sprintf("replacevol-%s", strings.ToLower(randomdata.Alphanumeric(17)))
 }
 
-// fakeReplaceRootVolumeTaskTerminal mirrors rootvolume.Task.Terminal without importing it.
 func fakeReplaceRootVolumeTaskTerminal(state ec2types.ReplaceRootVolumeTaskState) bool {
 	return state == ec2types.ReplaceRootVolumeTaskStateSucceeded || state == ec2types.ReplaceRootVolumeTaskStateFailed ||
 		state == ec2types.ReplaceRootVolumeTaskStateFailedDetached
@@ -98,7 +92,6 @@ func (b *ReplaceRootVolumeTaskBehavior) PutReplaceRootVolumeTask(task ec2types.R
 	b.replaceRootVolumeTasks[aws.ToString(task.ReplaceRootVolumeTaskId)] = task
 }
 
-// GetReplaceRootVolumeTask returns the stored task with the given ID.
 func (b *ReplaceRootVolumeTaskBehavior) GetReplaceRootVolumeTask(id string) (ec2types.ReplaceRootVolumeTask, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

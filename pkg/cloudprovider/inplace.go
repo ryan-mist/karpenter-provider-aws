@@ -50,11 +50,7 @@ const (
 	InPlaceGateENA                   = "ENA"
 	InPlaceGateSriovNet              = "SriovNet"
 	InPlaceGateTargetIsCurrentImage  = "TargetIsCurrentImage"
-	// InPlaceGateRootVolumeDetached is the cause when a drift reboot is issued again for an operation whose task left
-	// the instance without a root volume.
-	InPlaceGateRootVolumeDetached = "RootVolumeDetached"
-	// InPlaceGateReplaceInstancePolicy is the cause when a drift reboot is issued after the EC2NodeClass switched to
-	// amiDriftPolicy ReplaceInstance and the node is still drifted.
+	InPlaceGateRootVolumeDetached    = "RootVolumeDetached"
 	InPlaceGateReplaceInstancePolicy = "ReplaceInstancePolicy"
 )
 
@@ -66,13 +62,10 @@ const (
 // rootVolumeTask is the instance's latest Karpenter task, read for NodeClaims in rootvolume.LookupSince's scope.
 type rootVolumeTask struct {
 	// task is the latest task, or nil when there is none or the NodeClaim is out of scope
-	task *rootvolume.Task
-	// inScope is set when the NodeClaim is in rootvolume.LookupSince's scope
-	inScope bool
-	// rebooting is set while the NodeClaim's Rebooting condition is True
+	task      *rootvolume.Task
+	inScope   bool
 	rebooting bool
-	// since is when the Rebooting condition last changed
-	since time.Time
+	since     time.Time
 }
 
 // ofThisReboot reports whether the task was created during the reboot in progress. EC2 and Karpenter clocks may
@@ -81,17 +74,12 @@ func (r rootVolumeTask) ofThisReboot() bool {
 	return r.rebooting && r.task != nil && !r.task.StartTime.Before(r.since)
 }
 
-// taskInProgressError is GetDriftStatus's answer while a task Karpenter created hasn't finished, in any state that
-// isn't terminal (pending, in-progress, failing, or a state this version doesn't know), except failing-detached, which
-// is answered as failed. Core keeps the NodeClaim's drift state and commits no other disruption for it until the task
-// ends.
+// taskInProgressError keeps the NodeClaim's drift state while a Karpenter task is unfinished.
 func taskInProgressError(task *rootvolume.Task) error {
 	return cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State))
 }
 
-// lookupRootVolumeTask reads the instance's latest Karpenter task when the NodeClaim is in rootvolume.LookupSince's
-// scope, on any EC2NodeClass. Other NodeClaims make no call: they never had a task, or its result is already in
-// status.imageID.
+// lookupRootVolumeTask reads the instance's latest Karpenter task when the NodeClaim is in rootvolume.LookupSince's scope.
 func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *karpv1.NodeClaim) (rootVolumeTask, error) {
 	instanceID, parseErr := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
 	now := c.clk.Now()
@@ -125,9 +113,8 @@ func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *kar
 }
 
 // image returns the image the node runs and whether Karpenter's latest swap on it failed. It is checked before any
-// drift, so no drift, static or not, replaces the node while a swap Karpenter started may still be running:
-// terminating the instance mid-swap would leave the original root behind. A succeeded task means the node runs the
-// task's image even before status.imageID catches up.
+// drift: terminating mid-swap would leave the original root behind. A succeeded task means the node runs its image
+// even before status.imageID catches up.
 func (r rootVolumeTask) image(nodeClaim *karpv1.NodeClaim, reboot bool) (string, bool, error) {
 	task := r.task
 	switch {
@@ -151,7 +138,7 @@ func (r rootVolumeTask) image(nodeClaim *karpv1.NodeClaim, reboot bool) (string,
 type inPlaceEvaluation struct {
 	// reasons holds every drift reason, with AMIDrift last. It is empty when the NodeClaim has not drifted.
 	reasons []cloudprovider.DriftReason
-	// target is the AMI a node of the instance type would launch with today, or nil when none is compatible
+	// target is the AMI a new node of the instance type would launch with, or nil when none is compatible
 	target *v1.AMI
 	// gate names the check that rules out an in-place replacement. It is empty when the node can move in place.
 	gate string
@@ -190,17 +177,10 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: e.reasons[0]}, nil
 }
 
-// evaluateInPlace computes every drift reason and, when AMI drift is the only one, whether the node can move to the
-// target AMI in place. It makes no EC2 calls beyond the cached instance, cached image attributes and the task in rv.
-// It returns an error when the answer has to wait, and core skips the NodeClaim for this pass rather than replace it:
-//   - a *DriftOperationInProgressError while the outcome of an in-place replacement Karpenter started isn't confirmed
-//   - a plain error when no operation is running and something else holds the answer: an EC2 or Kubernetes read
-//     failed, the target AMI's checks haven't run or are Unknown within InPlaceUpgradeUnknownGracePeriod, or the
-//     instance is in a zonally shifted availability zone. These waits are not an operation Karpenter started, so they
-//     stay visible as errors.
-//
-// Detached tasks and this operation's own task are answered by the callers before evaluating. reboot is set from
-// Reboot, where the NodeClaim is rebooting by definition.
+// evaluateInPlace returns every drift reason and, when AMI drift is the only one, the first in-place gate that fails.
+// It makes no uncached EC2 calls. A *DriftOperationInProgressError means a swap Karpenter started is unconfirmed; a
+// plain error means the answer has to wait (a read failed, the checks haven't run, a zonal shift). Callers answer
+// detached tasks and this operation's own task first. reboot is set from Reboot, where the NodeClaim is rebooting.
 func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask, reboot bool) (inPlaceEvaluation, error) {
 	imageID, failed, err := rv.image(nodeClaim, reboot)
 	if err != nil {
@@ -244,8 +224,7 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 	return e, nil
 }
 
-// inPlaceNodeGate checks the target AMI's status.amis result and the node-level requirements EC2 places on replacing
-// a root volume from an AMI. It returns the first failed gate, or "" when every gate passes.
+// inPlaceNodeGate returns the first failed AMI or node gate, or "" when every gate passes.
 func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2NodeClass, inst *instance.Instance, target *v1.AMI, currentImageID string) (string, error) {
 	if _, ok := c.rootVolumeProvider.Unauthorized(target.ID); ok {
 		// EC2 just refused a real swap toward the AMI. The EC2NodeClass reports it on its next reconcile; until then,
@@ -254,8 +233,7 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 	}
 	switch {
 	case target.InPlaceUpgrade == nil:
-		// The EC2NodeClass controller fills in every entry of a ReplaceRootVolume EC2NodeClass, as Unknown when a check
-		// fails, in the same reconcile that writes it. A missing result only lasts until that reconcile.
+		// Only until the EC2NodeClass controller's next reconcile.
 		return "", fmt.Errorf("in-place upgrade checks for ami %s haven't run yet", target.ID)
 	case !target.InPlaceUpgrade.Supported:
 		return string(target.InPlaceUpgrade.Reason), nil
@@ -295,9 +273,8 @@ func (c *CloudProvider) imageAttributeGate(ctx context.Context, nodeClass *v1.EC
 	return "", nil
 }
 
-// imageAttributes returns the image's boot mode, ENA, sriov-net and NitroTPM attributes, which status.amis doesn't
-// carry, from the AMI provider's list of the EC2NodeClass's AMIs that the EC2NodeClass controller keeps cached. A
-// target missing from it means status.amis is stale, and the node waits for the next AMI reconcile.
+// imageAttributes reads the attributes status.amis doesn't carry from the AMI provider's cached list. A target missing
+// from it means status.amis is stale, and the node waits for the next AMI reconcile.
 func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2NodeClass, imageID string) (amifamily.AMI, error) {
 	amis, err := c.amiProvider.List(ctx, nodeClass)
 	if err != nil {
@@ -324,13 +301,9 @@ func disruptionReason(nodeClaim *karpv1.NodeClaim) karpv1.DisruptionReason {
 	return ""
 }
 
-// replaceRootVolume issues a drift reboot on a ReplaceRootVolume EC2NodeClass. The gates are re-evaluated from memory
-// because the target AMI or the node may have changed since the reboot was committed.
-//
-// When the drift is gone, for example because the EC2NodeClass or its AMI was rolled back, the node is plainly
-// rebooted. When the node is still drifted but its root volume can't be replaced, because a gate now fails, the
-// target AMI's checks are Unknown, or EC2 deterministically rejects the task, the reboot fails with
-// NodeRebootFailedError and core replaces the drained node.
+// replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. No
+// drift left: plain reboot. Still drifted but a gate fails or EC2 rejects the task: NodeRebootFailedError, and core
+// replaces the drained node.
 func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, instanceID, operationID string, rv rootVolumeTask) error {
 	e, err := c.evaluateInPlace(ctx, nodeClaim, nodeClass, rv, true)
 	if err != nil {

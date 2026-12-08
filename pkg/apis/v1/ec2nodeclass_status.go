@@ -78,14 +78,13 @@ type AMI struct {
 	// Requirements of the AMI to be utilized on an instance type
 	// +required
 	Requirements []corev1.NodeSelectorRequirement `json:"requirements"`
-	// InPlaceUpgrade reports whether nodes can move to this AMI by replacing their root volume in place. It is only
-	// set when the EC2NodeClass's amiDriftPolicy is ReplaceRootVolume. It is excluded from hashing so that changes
-	// to it don't invalidate caches keyed on the resolved AMIs.
+	// InPlaceUpgrade reports whether nodes can move to this AMI by replacing their root volume in place.
+	// Set only when amiDriftPolicy is ReplaceRootVolume.
 	// +optional
 	InPlaceUpgrade *InPlaceUpgrade `json:"inPlaceUpgrade,omitempty" hash:"ignore"`
 }
 
-// InPlaceUpgrade reports whether an AMI passes the AMI-level checks for an in-place root volume replacement.
+// InPlaceUpgrade is the result of the AMI checks for an in-place root volume replacement.
 type InPlaceUpgrade struct {
 	// Supported is true when nodes can move to this AMI in place, subject to per-node checks.
 	// +required
@@ -93,20 +92,17 @@ type InPlaceUpgrade struct {
 	// Reason names the check that failed when Supported is false.
 	// +optional
 	Reason InPlaceUpgradeReason `json:"reason,omitempty"`
-	// Message says which check couldn't complete when Reason is Unknown, and which call was denied when Reason is
-	// Unauthorized.
+	// Message describes the failed check or denied call when Reason is Unknown, ChecksIncomplete or Unauthorized.
 	// +optional
 	Message string `json:"message,omitempty"`
-	// LastTransitionTime is when Supported or Reason last changed. A change to Message alone keeps it. Nodes wait on
-	// an Unknown result only for a grace period measured from this time, then are replaced.
+	// LastTransitionTime is when Supported or Reason last changed. An Unknown result becomes ChecksIncomplete, and
+	// nodes are replaced, 15 minutes after this time.
 	// +optional
 	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 }
 
-// InPlaceUpgradeReason names the check an AMI failed for an in-place root volume replacement, reported in
-// status.amis[].inPlaceUpgrade. It has no enum validation, so a controller that writes a newer reason against an older
-// CRD still patches its status. The values double as InPlaceUpgradeFallback event gate names, so a new reason must not
-// reuse a node gate name.
+// InPlaceUpgradeReason names the AMI check that failed. It has no enum validation so a newer controller can write a
+// new reason against an older CRD.
 type InPlaceUpgradeReason string
 
 const (
@@ -118,16 +114,14 @@ const (
 	// InPlaceUpgradeReasonSnapshotNotReadable is set when the account can't create a volume from the AMI's root
 	// snapshot, or the AMI has no EBS root snapshot.
 	InPlaceUpgradeReasonSnapshotNotReadable InPlaceUpgradeReason = "SnapshotNotReadable"
-	// InPlaceUpgradeReasonUnauthorized is set when the controller isn't authorized to make a call a swap to the AMI
-	// needs: a DryRun CreateReplaceRootVolumeTask toward the AMI with the same parameters and tags as the real call, a
-	// DryRun DescribeReplaceRootVolumeTasks or DescribeSnapshots, or a real CreateReplaceRootVolumeTask toward the AMI.
-	// The message names the denied call, and names the tag-on-create permission when ec2:CreateTags was denied.
+	// InPlaceUpgradeReasonUnauthorized is set when the controller isn't authorized to make a call the replacement
+	// needs. Message names the denied call.
 	InPlaceUpgradeReasonUnauthorized InPlaceUpgradeReason = "Unauthorized"
-	// InPlaceUpgradeReasonUnknown is set when a check couldn't be completed. Nodes wait for a grace period instead of
-	// being replaced right away.
+	// InPlaceUpgradeReasonUnknown is set when a check couldn't complete. Nodes wait for a grace period before being
+	// replaced.
 	InPlaceUpgradeReasonUnknown InPlaceUpgradeReason = "Unknown"
 	// InPlaceUpgradeReasonChecksIncomplete is set when the checks stayed Unknown for the grace period. Nodes drifting
-	// to the AMI are replaced. Message names the check that still can't complete.
+	// to the AMI are replaced.
 	InPlaceUpgradeReasonChecksIncomplete InPlaceUpgradeReason = "ChecksIncomplete"
 )
 

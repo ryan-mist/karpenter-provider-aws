@@ -36,9 +36,7 @@ func WaitingOnNodeClaimTerminationEvent(nodeClass *v1.EC2NodeClass, names []stri
 	}
 }
 
-// InPlaceUpgradeInactiveEvent reports that amiDriftPolicy ReplaceRootVolume has no effect because the RebootForDrift
-// feature gate is disabled, so drifted nodes are replaced. It repeats at most hourly while the EC2NodeClass keeps the
-// policy, so a long-lived misconfiguration stays visible without an event on every reconcile.
+// InPlaceUpgradeInactiveEvent reports that amiDriftPolicy ReplaceRootVolume has no effect without RebootForDrift.
 func InPlaceUpgradeInactiveEvent(nodeClass *v1.EC2NodeClass) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClass,

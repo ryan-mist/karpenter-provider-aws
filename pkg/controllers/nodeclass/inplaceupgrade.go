@@ -49,12 +49,10 @@ import (
 )
 
 const (
-	// snapshotReadableTTL keeps snapshot permission results for about one AMI reconcile period, so sharing changes
-	// made outside Karpenter are picked up on the next pass.
+	// snapshotReadableTTL keeps snapshot results for about one AMI reconcile period, so sharing changes are picked up.
 	snapshotReadableTTL = 5 * time.Minute
-	// dryRunTTL keeps permission dry run results for about one AMI reconcile period, so a role change is picked up on
-	// the next pass. It is measured on the reconciler's clock; the cache's own expiry only cleans up. It equals how
-	// long a denied real swap is remembered, so the dry run decides again once that memory lapses.
+	// dryRunTTL keeps dry run results, measured on the reconciler's clock, as long as a denied real swap is remembered,
+	// so the dry run decides again once that memory lapses.
 	dryRunTTL = rootvolume.UnauthorizedTTL
 	// inPlaceUpgradeRequeue is how soon checks that could not complete are retried.
 	inPlaceUpgradeRequeue = time.Minute
@@ -72,8 +70,8 @@ const (
 	inPlaceUpgradeMessageImageAbsent = "the AMI could not be found"
 	inPlaceUpgradeMessageSnapshot    = "checking the root snapshot's permissions failed"
 	inPlaceUpgradeMessageDryRun      = "the CreateReplaceRootVolumeTask dry run failed"
-	// inPlaceUpgradeMessageNoInstance is reported while the EC2NodeClass has no running node of the AMI's
-	// architecture to run the dry run against. No node can drift to the AMI then, so nothing waits on it.
+	// inPlaceUpgradeMessageNoInstance is reported while no running node of the AMI's architecture exists to dry run
+	// against. No node can drift to the AMI then, so nothing waits on it.
 	inPlaceUpgradeMessageNoInstance = "waiting for a running node to check permissions against"
 )
 
@@ -330,9 +328,8 @@ func checkDescribePermission(_ context.Context, s *inPlaceScope, _ amifamily.AMI
 	return denied(result), false
 }
 
-// checkCreatePermission dry runs the swap's CreateReplaceRootVolumeTask against a running instance of the AMI's
-// architecture, so a role without the permissions the swap needs replaces nodes instead of draining them for a swap
-// EC2 will reject.
+// checkCreatePermission dry runs the swap against a running instance of the AMI's architecture, so a role missing a
+// permission replaces nodes instead of draining them for a swap EC2 will reject.
 func (u *InPlaceUpgrade) checkCreatePermission(ctx context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
 	candidates, _ := s.candidates()
 	nodeClaim, ok := lo.Find(candidates, func(nc karpv1.NodeClaim) bool { return architectureMatches(s.nodeClass, image.AmiID, nc) })
@@ -402,9 +399,8 @@ func denied(result dryRunResult) *v1.InPlaceUpgrade {
 	return lo.Ternary(result.allowed, nil, unauthorized(result.deniedAction))
 }
 
-// unauthorizedMessage names the call the controller isn't authorized to make. A denied ec2:CreateTags is the
-// tag-on-create permission CreateReplaceRootVolumeTask needs to tag the task. The message is fixed for each action,
-// so a repeated denial doesn't rewrite the status.
+// unauthorizedMessage names the denied call, and for ec2:CreateTags the tag-on-create permission the task needs. It is
+// fixed per action, so a repeated denial doesn't rewrite the status.
 func unauthorizedMessage(action string) string {
 	if action == actionCreateTags {
 		return fmt.Sprintf("Controller isn't authorized to call %s to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)", actionCreateTags)
@@ -455,7 +451,6 @@ func (u *InPlaceUpgrade) apply(nodeClass *v1.EC2NodeClass, results map[string]*v
 		if result != nil {
 			result = u.checksIncomplete(current, result)
 		}
-		// Only write when the value changes, so an unchanged result never produces a status patch.
 		if result == nil || current == nil || current.Supported != result.Supported || current.Reason != result.Reason || current.Message != result.Message {
 			if result != nil {
 				result = result.DeepCopy()
@@ -483,10 +478,8 @@ func (u *InPlaceUpgrade) checksIncomplete(current, result *v1.InPlaceUpgrade) *v
 	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonChecksIncomplete, Message: result.Message}
 }
 
-// transitionTime returns the LastTransitionTime for a changed result. The time only moves when Supported or Reason
-// changes: a new message alone, such as a different check failing while the result stays Unknown, keeps the time, so
-// alternating failures don't extend the Unknown grace period. Leaving the wait for a running node does move it, since
-// no node waited on the AMI before.
+// transitionTime moves only when Supported or Reason changes, so alternating Unknown messages don't extend the grace
+// period. Leaving the wait for a running node does move it, since no node waited on the AMI before.
 func (u *InPlaceUpgrade) transitionTime(current, result *v1.InPlaceUpgrade) *metav1.Time {
 	if current != nil && current.LastTransitionTime != nil && current.Supported == result.Supported && current.Reason == result.Reason &&
 		current.Message != inPlaceUpgradeMessageNoInstance {

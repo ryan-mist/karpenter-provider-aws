@@ -45,7 +45,6 @@ const (
 	TaskStateFailingDetached = ec2types.ReplaceRootVolumeTaskState("failing-detached")
 )
 
-// Ours returns whether Karpenter created the task.
 func (t *Task) Ours() bool { return t != nil && t.Token != "" }
 
 // Terminal returns whether the task has finished. Unknown states are not terminal.
@@ -59,7 +58,6 @@ func (t *Task) Terminal() bool {
 	}
 }
 
-// Succeeded returns whether the task replaced the root volume.
 func (t *Task) Succeeded() bool { return t.State == ec2types.ReplaceRootVolumeTaskStateSucceeded }
 
 // Failed returns whether the task finished without replacing the root volume.
@@ -76,32 +74,25 @@ func (t *Task) Detached() bool {
 type Denial struct {
 	// Action is the action EC2 named as denied, such as ec2:CreateReplaceRootVolumeTask or ec2:CreateTags.
 	Action string
-	// At is when the denial was recorded.
-	At time.Time
+	At     time.Time
 }
 
 // Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches what it reads.
 type Provider interface {
-	// Create replaces the instance's root volume from imageID for the operation identified by token. If a task tagged
-	// with token already exists on the instance, in any state, it is returned instead of creating another. tags are the
-	// tags Karpenter puts on the instance; the task carries them plus the cluster tag and TokenTagKey. A create a retry
-	// can't fix returns a *RejectedError, and an UnauthorizedOperation is also remembered for Unauthorized. A
-	// terminated instance returns a NodeClaimNotFoundError.
+	// Create replaces the instance's root volume from imageID for the operation identified by token, or returns the
+	// instance's task tagged with token in any state. The task carries tags plus the cluster tag and TokenTagKey. A
+	// create a retry can't fix returns a *RejectedError, and a denial is remembered for Unauthorized. A terminated
+	// instance returns a NodeClaimNotFoundError.
 	Create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error)
-	// DryRun checks with a DryRun CreateReplaceRootVolumeTask, using the same parameters and tags as Create, whether
-	// the caller may replace the instance's root volume from imageID. It returns nil when the call would be allowed.
+	// DryRun dry runs Create's exact request; nil means allowed.
 	DryRun(ctx context.Context, instanceID, imageID string, tags map[string]string) error
-	// DryRunDescribe checks with a DryRun DescribeReplaceRootVolumeTasks whether the caller may read the instance's
-	// tasks. It returns nil when the call would be allowed.
+	// DryRunDescribe dry runs DescribeReplaceRootVolumeTasks for the instance; nil means allowed.
 	DryRunDescribe(ctx context.Context, instanceID string) error
-	// Latest returns the most recent task Karpenter created on the instance, or nil if there is none. A terminal task,
-	// or the absence of a task, is served from the cache only when it was read at or after since, so a task created
-	// after since, for example by another leader, is found. Unfinished tasks are always read again. When the caller
-	// isn't authorized to describe tasks, the instance is treated as having no tasks beyond those Karpenter created
-	// in this process.
+	// Latest returns the most recent task Karpenter created on the instance, or nil. The cache answers only when it
+	// read the instance at or after since, so a task another leader created since is found; an unfinished task is read
+	// again after a few seconds. Without describe permission, only tasks this process created are known.
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
-	// Cached returns the instance's latest cached Karpenter task without calling EC2, and whether the cache knows the
-	// instance: its tasks were described in this process, or this process created one. It is what LookupSince reads.
+	// Cached returns the instance's latest cached task, and whether this process described or created its tasks.
 	Cached(instanceID string) (task *Task, known bool)
 	// Unauthorized returns the denial Create got toward imageID within the last UnauthorizedTTL, if any.
 	Unauthorized(imageID string) (Denial, bool)

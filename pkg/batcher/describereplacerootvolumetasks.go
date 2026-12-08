@@ -52,9 +52,8 @@ func NewDescribeReplaceRootVolumeTasksBatcher(ctx context.Context, ec2api sdk.EC
 	return &DescribeReplaceRootVolumeTasksBatcher{batcher: NewBatcher(ctx, options)}
 }
 
-// DescribeReplaceRootVolumeTasks describes the tasks of a single instance. The input must carry exactly one instance-id
-// filter with exactly one value and nothing else. Concurrent calls are coalesced into one paginated describe whose
-// instance-id filter lists every instance; each caller gets back only its own instance's tasks.
+// DescribeReplaceRootVolumeTasks describes one instance's tasks; the input carries exactly one instance-id filter value.
+// Concurrent calls are coalesced into one paginated describe, and each caller gets back only its instance's tasks.
 func (b *DescribeReplaceRootVolumeTasksBatcher) DescribeReplaceRootVolumeTasks(ctx context.Context, input *ec2.DescribeReplaceRootVolumeTasksInput) (*ec2.DescribeReplaceRootVolumeTasksOutput, error) {
 	if _, err := replaceRootVolumeTasksInstanceID(input); err != nil {
 		return nil, err
@@ -102,8 +101,7 @@ func execDescribeReplaceRootVolumeTasksBatch(ec2api sdk.EC2API) BatchExecutor[ec
 	}
 }
 
-// describeReplaceRootVolumeTasks pages through the tasks of instanceIDs into tasksByInstance. On error it leaves
-// tasksByInstance untouched.
+// describeReplaceRootVolumeTasks pages the tasks of instanceIDs into tasksByInstance, leaving it untouched on error.
 func describeReplaceRootVolumeTasks(ctx context.Context, ec2api sdk.EC2API, instanceIDs []string, tasksByInstance map[string][]ec2types.ReplaceRootVolumeTask) error {
 	var tasks []ec2types.ReplaceRootVolumeTask
 	paginator := ec2.NewDescribeReplaceRootVolumeTasksPaginator(ec2api, &ec2.DescribeReplaceRootVolumeTasksInput{

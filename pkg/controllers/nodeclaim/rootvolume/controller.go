@@ -43,21 +43,14 @@ import (
 )
 
 const (
-	// Window is how long after the Rebooting condition goes terminal, or after the task finishes, the controller keeps
-	// looking for the task result. The reboot lifecycle can finish (new boot ID) before EC2 marks the task terminal.
-	Window = rootvolume.Window
-	// PollInterval is how often an unfinished task is re-read.
+	Window       = rootvolume.Window
 	PollInterval = 10 * time.Second
 )
 
-// Controller writes status.imageID from the result of Karpenter's replace root volume task on the NodeClaim's
-// instance. A swap changes the running image without a relaunch, and status.imageID feeds AMI drift and the
-// discovered capacity cache. It reads the task provider only, never the instance cache, which does not expire and
-// would serve the launch image.
-//
-// It also fails a reboot whose task detached the root volume, as soon as the task is failing-detached rather than
-// when EC2 marks it failed-detached about 30 minutes later. The instance is unreachable from failing-detached on, so
-// waiting for the reboot lifecycle's observation window would only hold a node that will never return.
+// Controller sets status.imageID from Karpenter's replace root volume task, since a swap changes the image without a
+// relaunch. It reads only the task provider; the instance cache never expires and would serve the launch image. It also
+// fails a reboot as soon as its task is failing-detached, about 30 minutes before EC2 fails it, because the instance is
+// unreachable from then on.
 type Controller struct {
 	kubeClient    client.Client
 	cloudProvider cloudprovider.CloudProvider
@@ -117,9 +110,7 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	return reconcile.Result{}, nil
 }
 
-// detachedThisReboot reports whether the reboot in progress created the task and it detached the root volume. A task
-// that started before this reboot belongs to an earlier one. EC2 and Karpenter clocks may disagree by a few seconds,
-// which only ever makes this reboot's task look older, so the reboot then waits out its window.
+// detachedThisReboot reports whether the reboot in progress created the task and it detached the root volume.
 func detachedThisReboot(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task, since time.Time) bool {
 	return task.Detached() &&
 		nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue() &&
@@ -171,10 +162,8 @@ func (c *Controller) cached(nodeClaim *karpv1.NodeClaim) rootvolume.CachedTask {
 	}
 }
 
-// InScope returns whether the NodeClaim may have a replace root volume task whose result is not yet reflected: it is
-// launched, not deleting, and in rootvolume.LookupSince's scope, which includes every NodeClaim whose latest
-// Karpenter task hasn't finished. Any reboot reason qualifies, since the reboot lifecycle does not record which kind
-// of reboot it ran.
+// InScope returns whether the NodeClaim is launched, not deleting, and in rootvolume.LookupSince's scope. Any reboot
+// reason qualifies, since the reboot lifecycle doesn't record which kind of reboot it ran.
 func InScope(nc *karpv1.NodeClaim, now time.Time, cached rootvolume.CachedTask) bool {
 	if !nc.DeletionTimestamp.IsZero() || nc.Status.ProviderID == "" || !nc.StatusConditions().Get(karpv1.ConditionTypeLaunched).IsTrue() {
 		return false

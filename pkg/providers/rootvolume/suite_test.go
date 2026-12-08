@@ -247,10 +247,8 @@ var _ = Describe("Create", func() {
 			"karpenter.k8s.aws/ec2nodeclass":                     "default",
 			"team":                                               "a",
 		}))
-		// in a stable order
 		keys := lo.Map(input.TagSpecifications[0].Tags, func(t ec2types.Tag, _ int) string { return aws.ToString(t.Key) })
 		Expect(slices.IsSorted(keys)).To(BeTrue())
-		// it looked for an existing task first
 		Expect(describeCalls()).To(Equal(1))
 	})
 	DescribeTable("should adopt a task tagged with the token in any state without creating another",

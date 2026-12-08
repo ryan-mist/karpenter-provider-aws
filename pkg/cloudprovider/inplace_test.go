@@ -456,6 +456,22 @@ var _ = Describe("In-place AMI drift", func() {
 			})
 		})
 
+		It("should keep node gate names distinct from status.amis reasons, which share the fallback event", func() {
+			gates := []string{
+				cloudprovider.InPlaceGateNotAMIOnly, cloudprovider.InPlaceGateNoTargetAMI, cloudprovider.InPlaceGatePreviousAttemptFailed,
+				cloudprovider.InPlaceGateInstanceNotRunning, cloudprovider.InPlaceGateBareMetal, cloudprovider.InPlaceGateInstanceProductCodes,
+				cloudprovider.InPlaceGateInstanceNitroTPM, cloudprovider.InPlaceGateBootMode, cloudprovider.InPlaceGateENA,
+				cloudprovider.InPlaceGateSriovNet, cloudprovider.InPlaceGateTargetIsCurrentImage, cloudprovider.InPlaceGateRootVolumeDetached,
+				cloudprovider.InPlaceGateReplaceInstancePolicy,
+			}
+			reasons := []v1.InPlaceUpgradeReason{
+				v1.InPlaceUpgradeReasonUnsupportedAMIFamily, v1.InPlaceUpgradeReasonProductCodes, v1.InPlaceUpgradeReasonSnapshotNotReadable,
+				v1.InPlaceUpgradeReasonUnauthorized, v1.InPlaceUpgradeReasonUnknown, v1.InPlaceUpgradeReasonChecksIncomplete,
+			}
+			for _, r := range reasons {
+				Expect(gates).ToNot(ContainElement(string(r)))
+			}
+		})
 		Context("AMI gates", func() {
 			DescribeTable("should replace and name the status.amis reason",
 				func(reason v1.InPlaceUpgradeReason) {
@@ -471,7 +487,6 @@ var _ = Describe("In-place AMI drift", func() {
 			It("should replace as soon as EC2 refused a real swap toward the target, before the EC2NodeClass reports it", func() {
 				refuseSwap(newStandardAMI)
 				expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
-				// Other targets are unaffected.
 				useInstanceType("g4dn.8xlarge", oldNvidiaAMI)
 				apply()
 				expectRebootNode()

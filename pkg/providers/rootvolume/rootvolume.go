@@ -50,12 +50,10 @@ const (
 	// metricsMaxAge skips metrics for tasks that completed longer than this before the provider first saw them, which
 	// is what cache hydration after a restart or leader change looks like.
 	metricsMaxAge = time.Hour
-	// noTaskTTL is how long the absence of a Karpenter task on an instance is served from the cache. Karpenter's own
-	// Create replaces the answer, and callers ask again once the NodeClaim's Rebooting condition changes, so the TTL
-	// only bounds how long a task created outside this process stays unseen while nothing else changes.
+	// noTaskTTL is how long the absence of a task is served from the cache. It only bounds how long a task created
+	// outside this process stays unseen, since Create and a Rebooting change both refresh the answer.
 	noTaskTTL = time.Hour
-	// describeDeniedBackoff is how long Latest treats every instance as having no tasks, without calling EC2, after
-	// DescribeReplaceRootVolumeTasks was denied.
+	// describeDeniedBackoff is how long Latest stops describing after DescribeReplaceRootVolumeTasks was denied.
 	describeDeniedBackoff = 5 * time.Minute
 	// UnauthorizedTTL is how long a denied CreateReplaceRootVolumeTask is remembered for its image. It matches how
 	// long the EC2NodeClass controller keeps a permission dry run result, so the next dry run decides after it.
@@ -74,10 +72,8 @@ func Token(operationID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// TaskConflictError is returned by Create when EC2 rejects the create with IncorrectInstanceState and the instance has
-// no task carrying the operation's token. ActiveTaskID is the unfinished task blocking the create, or empty when EC2
-// rejected the create for another instance state (for example a stopped instance). It is retryable: once the active
-// task finishes, Create can succeed.
+// TaskConflictError is returned by Create on IncorrectInstanceState when no task carries the token. ActiveTaskID is the
+// unfinished task blocking the create, or empty for another instance state. It is retryable.
 type TaskConflictError struct {
 	InstanceID   string
 	ActiveTaskID string
@@ -104,8 +100,7 @@ var (
 	deterministicCreateErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
 )
 
-// RejectedError is returned by Create when EC2 rejected the task with an error a retry can't fix. Code is EC2's error
-// code.
+// RejectedError is returned by Create for an EC2 error a retry can't fix. Code is EC2's error code.
 type RejectedError struct {
 	Code string
 	err  error
@@ -118,7 +113,7 @@ func (e *RejectedError) Unwrap() error { return e.err }
 // instanceTasks is an instance's cache entry. Expiry is decided on the injected clock from lastAccess; the cache's own
 // expiry only cleans up.
 type instanceTasks struct {
-	// tasks are Karpenter's tasks on the instance. Tasks Karpenter did not create are never stored.
+	// tasks are Karpenter's tasks on the instance; others are never stored
 	tasks []observedTask
 	// checkedAt is when the tasks were last described successfully, zero if only Create has written them
 	checkedAt  time.Time
@@ -211,9 +206,6 @@ func (p *DefaultProvider) Create(ctx context.Context, instanceID, imageID, token
 	return lo.ToPtr(task), nil
 }
 
-// DryRun asks EC2 whether the caller may replace the instance's root volume from imageID, with the same parameters
-// Create uses. It returns nil when EC2 answers DryRunOperation, and EC2's error otherwise, such as
-// UnauthorizedOperation when the role lacks a permission the real call needs.
 func (p *DefaultProvider) DryRun(ctx context.Context, instanceID, imageID string, tags map[string]string) error {
 	input := p.createInput(instanceID, imageID, dryRunToken, tags)
 	// A dry run never creates a task, so it carries no client token that a later create could collide with.
@@ -230,8 +222,6 @@ func (p *DefaultProvider) DryRun(ctx context.Context, instanceID, imageID string
 	}
 }
 
-// DryRunDescribe asks EC2 whether the caller may describe the instance's tasks. It returns nil when EC2 answers
-// DryRunOperation, and EC2's error otherwise.
 func (p *DefaultProvider) DryRunDescribe(ctx context.Context, instanceID string) error {
 	_, err := p.ec2api.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{
 		Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{instanceID}}},
@@ -247,9 +237,8 @@ func (p *DefaultProvider) DryRunDescribe(ctx context.Context, instanceID string)
 	}
 }
 
-// createInput is the CreateReplaceRootVolumeTask request for a replacement, shared by Create and DryRun so the dry
-// run asks for exactly the permissions the real call needs. The task carries the instance's Karpenter tags, so IAM
-// policies can scope the task by the same request tags as the resources Karpenter launches.
+// createInput is the request Create and DryRun share, so the dry run asks for exactly the real call's permissions. The
+// task carries the instance's tags, so IAM policies can scope it like the resources Karpenter launches.
 func (p *DefaultProvider) createInput(instanceID, imageID, token string, tags map[string]string) *ec2.CreateReplaceRootVolumeTaskInput {
 	tags = lo.Assign(tags, map[string]string{
 		fmt.Sprintf("kubernetes.io/cluster/%s", p.clusterName): "owned",
@@ -382,9 +371,8 @@ func (p *DefaultProvider) describe(ctx context.Context, instanceID string) ([]*T
 	return tasks, nil
 }
 
-// describeForCreate describes the instance's tasks for Create to adopt. When the caller may not describe tasks, only
-// the tasks this process created can be adopted, and the client token still keeps a retried create from starting a
-// second task.
+// describeForCreate describes the instance's tasks for Create to adopt. Without describe permission, only tasks this
+// process created are adopted, and the client token still keeps a retry from starting a second task.
 func (p *DefaultProvider) describeForCreate(ctx context.Context, instanceID string) ([]*Task, error) {
 	tasks, err := p.describe(ctx, instanceID)
 	if awserrors.IsUnauthorizedOperationError(err) {

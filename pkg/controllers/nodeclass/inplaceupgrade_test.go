@@ -646,7 +646,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(instanceByImage()).To(Equal(map[string]string{"ami-amd64": "i-0123456789abcdef0"}))
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "waiting for a running node to check permissions against"}))
-			// The checks that ran passed.
 			expectNoCondition()
 		})
 		It("should only pick initialized NodeClaims that aren't rebooting or deleting", func() {
@@ -788,7 +787,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(withoutTime(amd64())).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "describing the AMI failed"}))
 			Expect(amd64().LastTransitionTime.Time).To(BeTemporally("==", first))
-			// And back again.
 			awsEnv.Clock.Step(time.Minute)
 			snapshotAPI.Error = fmt.Errorf("throttled")
 			_, err = reconciler.Reconcile(ctx, nodeClass)

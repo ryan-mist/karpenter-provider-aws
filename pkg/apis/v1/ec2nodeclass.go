@@ -175,14 +175,11 @@ type EC2NodeClassSpec struct {
 	// CPUOptions defines the CPU options for the instance.
 	// +optional
 	CPUOptions *CPUOptions `json:"cpuOptions,omitempty"`
-	// AMIDriftPolicy controls how Karpenter resolves AMI drift. ReplaceInstance, also used when the field is unset,
-	// replaces the node. ReplaceRootVolume replaces the instance's root volume from the new AMI in place, keeping
-	// instance store and data volumes, when AMI drift is the only drift and every in-place safety check passes.
-	// Otherwise the node is replaced. The field is excluded from the drift hash so changing it never drifts nodes on
-	// its own.
-	// Replacing the root volume resets the instance's NitroTPM state and generates new keys, so anything sealed to the
-	// TPM is lost. For example, a Bottlerocket node that encrypts its data volume with TPM-backed storage encryption
-	// can't unlock that volume after the swap.
+	// AMIDriftPolicy controls how Karpenter resolves AMI drift. ReplaceInstance, the default, replaces the node.
+	// ReplaceRootVolume replaces the instance's root volume from the new AMI in place, keeping instance store and data
+	// volumes, when AMI drift is the only drift and every in-place check passes; otherwise the node is replaced. It
+	// requires the RebootForDrift feature gate. Changing this field doesn't drift nodes. Replacing the root volume
+	// resets NitroTPM state, so anything sealed to the TPM, such as Bottlerocket TPM-backed storage encryption, is lost.
 	// +kubebuilder:validation:Enum:={ReplaceInstance,ReplaceRootVolume}
 	// +optional
 	AMIDriftPolicy *AMIDriftPolicy `json:"amiDriftPolicy,omitempty" hash:"ignore"`
@@ -192,9 +189,7 @@ type EC2NodeClassSpec struct {
 type AMIDriftPolicy string
 
 const (
-	// AMIDriftPolicyReplaceInstance replaces drifted nodes.
-	AMIDriftPolicyReplaceInstance AMIDriftPolicy = "ReplaceInstance"
-	// AMIDriftPolicyReplaceRootVolume replaces the root volume of drifted nodes in place when it is safe to.
+	AMIDriftPolicyReplaceInstance   AMIDriftPolicy = "ReplaceInstance"
 	AMIDriftPolicyReplaceRootVolume AMIDriftPolicy = "ReplaceRootVolume"
 )
 
@@ -598,7 +593,6 @@ func (in *EC2NodeClass) Hash(caBundle *string) string {
 	})))
 }
 
-// ReplacesRootVolumeOnAMIDrift returns whether AMI drift should be resolved in place by replacing the root volume.
 func (in *EC2NodeClass) ReplacesRootVolumeOnAMIDrift() bool {
 	return lo.FromPtr(in.Spec.AMIDriftPolicy) == AMIDriftPolicyReplaceRootVolume
 }
