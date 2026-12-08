@@ -357,7 +357,7 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	case nodeClass == nil:
 		// The NodePool or EC2NodeClass is gone or terminating, so drift can't be evaluated. Finish the committed reboot.
 		return c.instanceProvider.Reboot(ctx, instanceID, operationID)
-	case nodeClass.ReplacesRootVolumeOnAMIDrift():
+	case replacesRootVolume(ctx, nodeClass):
 		return c.replaceRootVolume(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
 	}
 	return c.finishDriftRebootAfterPolicyChange(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
@@ -368,7 +368,7 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 }
 
 // GetDriftStatus answers ReplaceNode for drift, except AMI-only drift on a ReplaceRootVolume EC2NodeClass that passes
-// the in-place gates, which answers RebootNode. While a swap Karpenter started is unconfirmed it returns a
+// the in-place gates while RebootForDrift is enabled, which answers RebootNode. While a swap Karpenter started is unconfirmed it returns a
 // DriftOperationInProgressError, so core neither reboots again nor clears drift. A succeeded task counts as the node's
 // image before status.imageID catches up, under either policy.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
@@ -383,7 +383,7 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	if rv.task.Detached() {
 		return c.detachedDriftStatus(nodeClaim, rv.task), nil
 	}
-	if nodeClass.ReplacesRootVolumeOnAMIDrift() {
+	if replacesRootVolume(ctx, nodeClass) {
 		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, rv)
 	}
 	return c.replaceInstanceDriftStatus(ctx, nodeClaim, nodeClass, rv.task)

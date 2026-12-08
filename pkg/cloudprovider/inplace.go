@@ -26,6 +26,7 @@ import (
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	karpoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
@@ -72,6 +73,13 @@ type rootVolumeTask struct {
 // disagree by a few seconds, which can only make this reboot's task look older, so the answer waits instead.
 func (r rootVolumeTask) ofThisReboot() bool {
 	return r.rebooting && r.task != nil && !r.task.StartTime.Before(r.since)
+}
+
+// replacesRootVolume reports whether AMI drift on the EC2NodeClass is resolved in place. amiDriftPolicy
+// ReplaceRootVolume has no effect while core's RebootForDrift feature gate is disabled, so the EC2NodeClass is treated
+// as ReplaceInstance.
+func replacesRootVolume(ctx context.Context, nodeClass *v1.EC2NodeClass) bool {
+	return karpoptions.FromContext(ctx).FeatureGates.RebootForDrift && nodeClass.ReplacesRootVolumeOnAMIDrift()
 }
 
 // taskInProgressError keeps the NodeClaim's drift state while a Karpenter task is unfinished.
@@ -336,7 +344,8 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 }
 
 // finishDriftRebootAfterPolicyChange issues a drift reboot that core committed while the EC2NodeClass used
-// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceInstance during the drain. The drained node is replaced
+// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceInstance or RebootForDrift was disabled during the
+// drain. The drained node is replaced
 // if it is still drifted, and plainly rebooted to finish the committed operation if not.
 func (c *CloudProvider) finishDriftRebootAfterPolicyChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, instanceID, operationID string, rv rootVolumeTask) error {
 	// Waits on any unfinished task and credits a succeeded one's image, like GetDriftStatus.

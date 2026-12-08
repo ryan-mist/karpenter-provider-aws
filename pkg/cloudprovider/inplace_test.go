@@ -35,6 +35,7 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/events"
+	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
@@ -259,7 +260,13 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 	}
 
+	// withRebootForDrift sets core's RebootForDrift feature gate, which every in-place answer requires.
+	withRebootForDrift := func(enabled bool) {
+		ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{ReservedCapacity: lo.ToPtr(true), RebootForDrift: lo.ToPtr(enabled)}}))
+	}
+
 	BeforeEach(func() {
+		withRebootForDrift(true)
 		sg, subnet = fake.SecurityGroupID(), fake.SubnetID()
 		fakeRecorder = record.NewFakeRecorder(100)
 		rootVolumes = awsEnv.RootVolumeProvider
@@ -343,6 +350,25 @@ var _ = Describe("In-place AMI drift", func() {
 			nodeClass.Spec.AMIDriftPolicy = nil
 			apply()
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+		})
+		Context("with the RebootForDrift feature gate disabled", func() {
+			BeforeEach(func() {
+				withRebootForDrift(false)
+				// The EC2NodeClass controller clears the in-place results while the gate is disabled.
+				for i := range nodeClass.Status.AMIs {
+					nodeClass.Status.AMIs[i].InPlaceUpgrade = nil
+				}
+				apply()
+			})
+			It("should replace AMI drift on a ReplaceRootVolume EC2NodeClass", func() {
+				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+				Expect(fakeRecorder.Events).ToNot(Receive())
+			})
+			It("should wait while a swap's task is still running", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
+				expectInProgress("is in-progress")
+			})
 		})
 		Context("after the policy is switched to ReplaceInstance", func() {
 			BeforeEach(func() {
@@ -974,6 +1000,18 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
+		})
+		It("should fail the reboot without replacing the root volume when the RebootForDrift feature gate is disabled", func() {
+			withRebootForDrift(false)
+			expectRebootFailed(cloudprovider.InPlaceGateReplaceInstancePolicy)
+			Expect(creates()).To(BeEmpty())
+		})
+		It("should leave this operation's task to finish when the RebootForDrift feature gate is disabled", func() {
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
+			withRebootForDrift(false)
+			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
+			Expect(creates()).To(BeEmpty())
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		It("should fail the reboot when the EC2NodeClass switched to ReplaceInstance and the node is still drifted", func() {
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
