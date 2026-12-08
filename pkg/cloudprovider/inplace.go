@@ -302,13 +302,6 @@ func isBareMetal(instanceType ec2types.InstanceType) bool {
 	return strings.Contains(name, ".metal") && !strings.HasPrefix(name, "mac")
 }
 
-func disruptionReason(nodeClaim *karpv1.NodeClaim) karpv1.DisruptionReason {
-	if cond := nodeClaim.StatusConditions().Get(karpv1.ConditionTypeDisruptionReason); cond.IsTrue() {
-		return karpv1.DisruptionReason(cond.Reason)
-	}
-	return ""
-}
-
 // replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. No
 // drift left: plain reboot. Still drifted but a gate fails or EC2 rejects the task: NodeRebootFailedError, and core
 // replaces the drained node.

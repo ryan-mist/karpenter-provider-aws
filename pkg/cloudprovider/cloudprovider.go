@@ -329,7 +329,7 @@ func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim,
 		return fmt.Errorf("getting instance ID, %w", err)
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("id", id))
-	if disruptionReason(nodeClaim) == karpv1.DisruptionReasonDrifted {
+	if cond := nodeClaim.StatusConditions().Get(karpv1.ConditionTypeDisruptionReason); cond.IsTrue() && cond.Reason == string(karpv1.DisruptionReasonDrifted) {
 		return c.driftReboot(ctx, nodeClaim, id, operationID)
 	}
 	return c.instanceProvider.Reboot(ctx, id, operationID)
