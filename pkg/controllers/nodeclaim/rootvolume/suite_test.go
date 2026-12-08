@@ -23,6 +23,7 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
 	"github.com/awslabs/operatorpkg/status"
+	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
 
 	"github.com/aws/karpenter-provider-aws/pkg/apis"
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	"github.com/aws/karpenter-provider-aws/pkg/controllers/nodeclaim/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
 	rootvolumeprovider "github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
@@ -75,7 +77,7 @@ var _ = BeforeEach(func() {
 	fakeEC2API.Reset()
 	fakeClock = clock.NewFakeClock(time.Now().Truncate(time.Second))
 	// A fresh provider per spec so the task cache doesn't leak between specs
-	provider = rootvolumeprovider.NewDefaultProvider(ctx, fakeEC2API, fakeClock, "test-cluster")
+	provider = rootvolumeprovider.NewDefaultProvider(ctx, fakeEC2API, fakeClock, "test-cluster", cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval), cache.New(awscache.ValidationTTL, awscache.DefaultCleanupInterval))
 	fakeRecorder = record.NewFakeRecorder(10)
 	controller = rootvolume.NewController(env.Client, corecloudproviderfake.NewCloudProvider(), fakeClock, events.NewRecorder(fakeRecorder), provider)
 })

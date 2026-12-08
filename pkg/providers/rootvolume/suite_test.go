@@ -26,11 +26,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
+	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
 	clock "k8s.io/utils/clock/testing"
 
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 
@@ -66,7 +68,7 @@ var _ = AfterSuite(func() {
 var _ = BeforeEach(func() {
 	fakeEC2API.Reset()
 	fakeClock = clock.NewFakeClock(time.Now())
-	provider = rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName)
+	provider = rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval), cache.New(awscache.ValidationTTL, awscache.DefaultCleanupInterval))
 	rootvolume.TasksTotal.Reset()
 	rootvolume.TaskDurationSeconds.Reset()
 })
@@ -167,7 +169,7 @@ var _ = Describe("DryRunDescribe", func() {
 })
 
 var _ = Describe("Unauthorized", func() {
-	It("should remember a denied create per image for UnauthorizedTTL", func() {
+	It("should remember a denied create per image for ValidationTTL", func() {
 		_, ok := provider.Unauthorized("ami-1")
 		Expect(ok).To(BeFalse())
 		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
@@ -179,7 +181,7 @@ var _ = Describe("Unauthorized", func() {
 		Expect(denial).To(Equal(rootvolume.Denial{Action: "ec2:CreateTags", At: fakeClock.Now()}))
 		_, ok = provider.Unauthorized("ami-2")
 		Expect(ok).To(BeFalse())
-		fakeClock.Step(rootvolume.UnauthorizedTTL - time.Second)
+		fakeClock.Step(awscache.ValidationTTL - time.Second)
 		_, ok = provider.Unauthorized("ami-1")
 		Expect(ok).To(BeTrue())
 		fakeClock.Step(time.Second)
@@ -537,7 +539,7 @@ var _ = Describe("Latest", func() {
 		})
 		It("should describe again once the cached absence of a task expires", func() {
 			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(BeNil())
-			fakeClock.Step(time.Hour)
+			fakeClock.Step(awscache.RootVolumeTasksTTL)
 			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(BeNil())
 			Expect(describeCalls()).To(Equal(2))
 		})
@@ -632,16 +634,20 @@ var _ = Describe("Latest", func() {
 		wg.Wait()
 		Expect(describeCalls()).To(Equal(1))
 	})
-	It("should drop instances from the cache after they go unread for a day", func() {
+	It("should drop instances from the cache after they go unread for RootVolumeTasksTTL", func() {
 		putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
 		_, err := provider.Latest(ctx, instanceID, time.Time{})
 		Expect(err).ToNot(HaveOccurred())
-		fakeClock.Step(23 * time.Hour)
+		fakeClock.Step(awscache.RootVolumeTasksTTL - time.Minute)
 		_, err = provider.Latest(ctx, instanceID, time.Time{})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(describeCalls()).To(Equal(1))
-		// the read above refreshed the entry, so it lives another day from there
-		fakeClock.Step(25 * time.Hour)
+		// the read above refreshed the entry, so it lives another RootVolumeTasksTTL from there
+		fakeClock.Step(awscache.RootVolumeTasksTTL - time.Minute)
+		_, err = provider.Latest(ctx, instanceID, time.Time{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(describeCalls()).To(Equal(1))
+		fakeClock.Step(awscache.RootVolumeTasksTTL)
 		task, err := provider.Latest(ctx, instanceID, time.Time{})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task).ToNot(BeNil())

@@ -252,7 +252,14 @@ func NewOperator(ctx context.Context, operator *operator.Operator) (context.Cont
 	)
 
 	instanceStatusProvider := instancestatus.NewDefaultProvider(ec2api, operator.Clock)
-	rootVolumeProvider := rootvolume.NewDefaultProvider(ctx, ec2api, operator.Clock, options.FromContext(ctx).ClusterName)
+	rootVolumeProvider := rootvolume.NewDefaultProvider(
+		ctx,
+		ec2api,
+		operator.Clock,
+		options.FromContext(ctx).ClusterName,
+		cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval),
+		cache.New(awscache.ValidationTTL, awscache.DefaultCleanupInterval),
+	)
 
 	// Setup field indexers on instanceID -- used by the interruption and instance status controllers
 	SetupIndexers(ctx, operator.Manager)

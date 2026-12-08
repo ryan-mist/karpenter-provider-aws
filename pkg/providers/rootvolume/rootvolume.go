@@ -39,28 +39,11 @@ import (
 
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
 	"github.com/aws/karpenter-provider-aws/pkg/batcher"
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 )
 
-const (
-	// cacheRetention is how long an instance's tasks stay cached after the instance was last read or written.
-	cacheRetention = 24 * time.Hour
-	// unfinishedTaskRefresh is how long an unfinished task is served from the cache before it is described again.
-	unfinishedTaskRefresh = 5 * time.Second
-	// metricsMaxAge skips metrics for tasks that completed longer than this before the provider first saw them, which
-	// is what cache hydration after a restart or leader change looks like.
-	metricsMaxAge = time.Hour
-	// noTaskTTL is how long the absence of a task is served from the cache. It only bounds how long a task created
-	// outside this process stays unseen, since Replace and a Rebooting change both refresh the answer.
-	noTaskTTL = time.Hour
-	// describeDeniedBackoff is how long Latest stops describing after DescribeReplaceRootVolumeTasks was denied.
-	describeDeniedBackoff = 5 * time.Minute
-	// UnauthorizedTTL is how long a denied CreateReplaceRootVolumeTask is remembered for its image. It matches how
-	// long the EC2NodeClass controller keeps a permission dry run result, so the next dry run decides after it.
-	UnauthorizedTTL = 5 * time.Minute
-
-	incorrectInstanceStateErrorCode = "IncorrectInstanceState"
-)
+const incorrectInstanceStateErrorCode = "IncorrectInstanceState"
 
 // dryRunToken is the TokenTagKey value a dry run requests, so its tags have the same shape as a real create's.
 var dryRunToken = Token("dry-run")
@@ -141,14 +124,16 @@ type DefaultProvider struct {
 	describeDeniedAt time.Time
 }
 
-func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string) *DefaultProvider {
+// NewDefaultProvider returns a provider caching tasks in instanceCache and denials in unauthorizedCache. Entries
+// expire on clk after awscache.RootVolumeTasksTTL and awscache.ValidationTTL; the caches' own expiry only cleans up.
+func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string, instanceCache, unauthorizedCache *cache.Cache) *DefaultProvider {
 	return &DefaultProvider{
 		ec2api:       ec2api,
 		batcher:      batcher.NewDescribeReplaceRootVolumeTasksBatcher(ctx, ec2api),
 		clk:          clk,
 		clusterName:  clusterName,
-		instances:    cache.New(cacheRetention, time.Hour),
-		unauthorized: cache.New(UnauthorizedTTL, time.Minute),
+		instances:    instanceCache,
+		unauthorized: unauthorizedCache,
 	}
 }
 
@@ -296,8 +281,8 @@ func (p *DefaultProvider) Latest(ctx context.Context, instanceID string, since t
 }
 
 // cachedAnswer returns the instance's latest task without calling EC2 when the cache can answer: the instance was
-// described at or after since, and its latest task is terminal, unfinished within unfinishedTaskRefresh, or absent
-// within noTaskTTL.
+// described at or after since, and its latest task is terminal, unfinished within awscache.RootVolumeUnfinishedTaskTTL,
+// or absent within awscache.RootVolumeTasksTTL.
 func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Task, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -307,8 +292,8 @@ func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Tas
 	}
 	switch task := e.latest(); {
 	case task == nil:
-		return nil, p.clk.Since(e.checkedAt) < noTaskTTL
-	case task.Terminal() || p.clk.Since(e.checkedAt) < unfinishedTaskRefresh:
+		return nil, p.clk.Since(e.checkedAt) < awscache.RootVolumeTasksTTL
+	case task.Terminal() || p.clk.Since(e.checkedAt) < awscache.RootVolumeUnfinishedTaskTTL:
 		return task, true
 	}
 	return nil, false
@@ -327,7 +312,7 @@ func (p *DefaultProvider) Cached(instanceID string) (*Task, bool) {
 func (p *DefaultProvider) describeDenied() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < describeDeniedBackoff
+	return !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < awscache.RootVolumeDescribeDeniedTTL
 }
 
 // createError classifies a failed create. A denial is remembered for imageID, and a terminated instance is reported as
@@ -356,7 +341,7 @@ func (p *DefaultProvider) recordUnauthorized(imageID, action string) {
 
 func (p *DefaultProvider) Unauthorized(imageID string) (Denial, bool) {
 	v, ok := p.unauthorized.Get(imageID)
-	if !ok || p.clk.Since(v.(Denial).At) >= UnauthorizedTTL {
+	if !ok || p.clk.Since(v.(Denial).At) >= awscache.ValidationTTL {
 		return Denial{}, false
 	}
 	return v.(Denial), true
@@ -401,7 +386,7 @@ func (p *DefaultProvider) describeForCreate(ctx context.Context, instanceID stri
 func (p *DefaultProvider) entry(instanceID string, create bool) *instanceTasks {
 	v, ok := p.instances.Get(instanceID)
 	e, _ := v.(*instanceTasks)
-	if !ok || p.clk.Since(e.lastAccess) >= cacheRetention {
+	if !ok || p.clk.Since(e.lastAccess) >= awscache.RootVolumeTasksTTL {
 		if !create {
 			return nil
 		}
@@ -456,7 +441,7 @@ func (p *DefaultProvider) observeOnce(o *observedTask, seenRunning bool) {
 		return
 	}
 	o.observed = true
-	if seenRunning || p.clk.Since(completed(o.Task)) <= metricsMaxAge {
+	if seenRunning || p.clk.Since(completed(o.Task)) <= awscache.RootVolumeTaskMetricsMaxAge {
 		observe(o.Task)
 	}
 }

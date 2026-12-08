@@ -41,6 +41,7 @@ import (
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
@@ -51,9 +52,9 @@ import (
 const (
 	// snapshotReadableTTL keeps snapshot results for about one AMI reconcile period, so sharing changes are picked up.
 	snapshotReadableTTL = 5 * time.Minute
-	// dryRunTTL keeps dry run results, measured on the reconciler's clock, as long as a denied real swap is remembered,
-	// so the dry run decides again once that memory lapses.
-	dryRunTTL = rootvolume.UnauthorizedTTL
+	// dryRunTTL keeps dry run results, measured on the reconciler's clock, as long as the root volume provider remembers
+	// a denied real swap, so the dry run decides again once that memory lapses.
+	dryRunTTL = awscache.ValidationTTL
 	// inPlaceUpgradeRequeue is how soon checks that could not complete are retried.
 	inPlaceUpgradeRequeue = time.Minute
 )
