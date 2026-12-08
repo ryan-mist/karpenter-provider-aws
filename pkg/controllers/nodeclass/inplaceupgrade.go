@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -97,12 +98,9 @@ type dryRunResult struct {
 	at           time.Time
 }
 
-// InPlaceUpgrade fills status.amis[].inPlaceUpgrade for EC2NodeClasses with amiDriftPolicy ReplaceRootVolume,
-// including whether the controller is authorized to make the calls a swap to each AMI needs. It only writes
-// status.amis, never an EC2NodeClass condition, so it never blocks validation or launches. It runs right after the AMI
-// reconciler and never fails the EC2NodeClass reconcile: a check that can't complete marks the AMI with reason
-// Unknown, which holds AMI drift on that AMI for a grace period instead of replacing nodes. With the RebootForDrift
-// feature gate disabled, core never asks the cloud provider to resolve drift in place, so the checks don't run.
+// InPlaceUpgrade fills status.amis[].inPlaceUpgrade for ReplaceRootVolume EC2NodeClasses. It never sets a condition or
+// fails the reconcile, so it can't block launches; a check that can't complete reports Unknown. It doesn't run while
+// RebootForDrift is disabled.
 type InPlaceUpgrade struct {
 	clk                clock.Clock
 	kubeClient         client.Client
@@ -128,8 +126,60 @@ func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, reco
 	}
 }
 
-//nolint:gocyclo
+// inPlaceCheck is one AMI check. A non-nil result is final for the AMI and ends its checks. retry requeues the
+// EC2NodeClass even when the check passed, for a transient failure that a later check covers.
+type inPlaceCheck func(ctx context.Context, s *inPlaceScope, image amifamily.AMI) (result *v1.InPlaceUpgrade, retry bool)
+
+// inPlaceScope is built once per reconcile and runs each call the AMIs share at most once.
+type inPlaceScope struct {
+	nodeClass       *v1.EC2NodeClass
+	readable        func() (map[string]bool, error)
+	candidates      func() ([]karpv1.NodeClaim, error)
+	snapshotsDryRun func() (dryRunResult, bool)
+	describeDryRun  func() (dryRunResult, bool)
+}
+
 func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeClass) (reconcile.Result, error) {
+	if !u.enabled(ctx, nodeClass) || len(nodeClass.Status.AMIs) == 0 {
+		return reconcile.Result{}, nil
+	}
+	ids := lo.Uniq(lo.Map(nodeClass.Status.AMIs, func(ami v1.AMI, _ int) string { return ami.ID }))
+	results := map[string]*v1.InPlaceUpgrade{}
+	// Before List, so a List error can't turn these Unknown.
+	switch nodeClass.AMIFamily() {
+	case v1.AMIFamilyCustom, v1.AMIFamilyWindows2019, v1.AMIFamilyWindows2022, v1.AMIFamilyWindows2025:
+		for _, id := range ids {
+			results[id] = unsupported(v1.InPlaceUpgradeReasonUnsupportedAMIFamily)
+		}
+		u.apply(nodeClass, results)
+		return reconcile.Result{}, nil
+	}
+	// The AMI reconciler just listed the EC2NodeClass's AMIs, so this is a cache hit with the same AMIs.
+	amis, err := u.amiProvider.List(ctx, nodeClass)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "failed checking amis for in-place upgrade")
+	}
+	images := lo.SliceToMap(amis, func(ami amifamily.AMI) (string, amifamily.AMI) { return ami.AmiID, ami })
+	s := u.newScope(ctx, nodeClass, lo.FilterMap(ids, func(id string, _ int) (string, bool) {
+		return images[id].RootSnapshotID, images[id].RootSnapshotID != ""
+	}))
+	requeue := false
+	for _, id := range ids {
+		var retry bool
+		if image, ok := images[id]; ok {
+			results[id], retry = u.evaluate(ctx, s, image)
+		} else {
+			results[id], retry = unknown(lo.Ternary(err != nil, inPlaceUpgradeMessageImage, inPlaceUpgradeMessageImageAbsent)), true
+		}
+		requeue = requeue || retry
+	}
+	u.apply(nodeClass, results)
+	return lo.Ternary(requeue, reconcile.Result{RequeueAfter: inPlaceUpgradeRequeue}, reconcile.Result{}), nil
+}
+
+// enabled reports whether the checks run for the EC2NodeClass. When they don't, it clears every result, and warns when
+// the policy is set but the RebootForDrift feature gate is disabled.
+func (u *InPlaceUpgrade) enabled(ctx context.Context, nodeClass *v1.EC2NodeClass) bool {
 	gated := !karpoptions.FromContext(ctx).FeatureGates.RebootForDrift
 	if gated && nodeClass.ReplacesRootVolumeOnAMIDrift() {
 		u.recorder.Publish(InPlaceUpgradeInactiveEvent(nodeClass))
@@ -138,229 +188,192 @@ func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeCla
 		for i := range nodeClass.Status.AMIs {
 			nodeClass.Status.AMIs[i].InPlaceUpgrade = nil
 		}
-		return reconcile.Result{}, nil
+		return false
 	}
-	if len(nodeClass.Status.AMIs) == 0 {
-		return reconcile.Result{}, nil
-	}
-	results := map[string]*v1.InPlaceUpgrade{}
-	unsupported := func(id string, reason v1.InPlaceUpgradeReason) {
-		results[id] = &v1.InPlaceUpgrade{Supported: false, Reason: reason}
-	}
-	unknown := func(id, message string) {
-		results[id] = &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnknown, Message: message}
-	}
-	ids := lo.Uniq(lo.Map(nodeClass.Status.AMIs, func(ami v1.AMI, _ int) string { return ami.ID }))
+	return true
+}
 
-	switch family := nodeClass.AMIFamily(); family {
-	case v1.AMIFamilyCustom, v1.AMIFamilyWindows2019, v1.AMIFamilyWindows2022, v1.AMIFamilyWindows2025:
-		for _, id := range ids {
-			unsupported(id, v1.InPlaceUpgradeReasonUnsupportedAMIFamily)
-		}
-		u.apply(nodeClass, results)
-		return reconcile.Result{}, nil
-	}
-
+// evaluate runs the checks on the AMI until one fails.
+func (u *InPlaceUpgrade) evaluate(ctx context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
 	var requeue bool
-	imageMessage := inPlaceUpgradeMessageImageAbsent
-	// The AMI reconciler just listed the EC2NodeClass's AMIs, so this is a cache hit with the same AMIs.
-	amis, err := u.amiProvider.List(ctx, nodeClass)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "failed checking amis for in-place upgrade")
-		requeue, imageMessage = true, inPlaceUpgradeMessageImage
-	}
-	images := lo.SliceToMap(amis, func(ami amifamily.AMI) (string, amifamily.AMI) { return ami.AmiID, ami })
-	needSnapshot := map[string]string{}
-	for _, id := range ids {
-		image, ok := images[id]
-		switch {
-		case !ok:
-			unknown(id, imageMessage)
-			requeue = true
-		case image.Platform == ec2types.PlatformValuesWindows:
-			unsupported(id, v1.InPlaceUpgradeReasonUnsupportedAMIFamily)
-		case image.HasProductCodes:
-			unsupported(id, v1.InPlaceUpgradeReasonProductCodes)
-		case image.RootSnapshotID == "":
-			unsupported(id, v1.InPlaceUpgradeReasonSnapshotNotReadable)
-		default:
-			needSnapshot[id] = image.RootSnapshotID
-		}
-	}
-	if len(needSnapshot) > 0 {
-		snapshotIDs := lo.Uniq(lo.Values(needSnapshot))
-		sort.Strings(snapshotIDs)
-		denied, retry := u.checkSnapshotPermission(ctx, nodeClass, snapshotIDs[0])
+	for _, check := range u.checks(ctx) {
+		result, retry := check(ctx, s, image)
 		requeue = requeue || retry
-		var readable map[string]bool
-		if denied == "" {
-			if readable, err = u.readableSnapshots(ctx, snapshotIDs); err != nil {
-				log.FromContext(ctx).Error(err, "failed checking ami snapshots for in-place upgrade")
-				requeue = true
-				if awserrors.IsUnauthorizedOperationError(err) {
-					denied = actionDescribeSnapshots
-				}
-			}
-		}
-		for id, snapshotID := range needSnapshot {
-			switch r, ok := readable[snapshotID]; {
-			case denied != "":
-				deny(results, id, denied)
-			case !ok:
-				unknown(id, inPlaceUpgradeMessageSnapshot)
-			case !r:
-				unsupported(id, v1.InPlaceUpgradeReasonSnapshotNotReadable)
-			default:
-				results[id] = &v1.InPlaceUpgrade{Supported: true}
-			}
+		if result != nil {
+			return result, requeue
 		}
 	}
-	if u.checkPermissions(ctx, nodeClass, results) {
-		requeue = true
-	}
-	u.apply(nodeClass, results)
-	if requeue {
-		return reconcile.Result{RequeueAfter: inPlaceUpgradeRequeue}, nil
-	}
-	return reconcile.Result{}, nil
+	return &v1.InPlaceUpgrade{Supported: true}, requeue
 }
 
-// permissionChecksEnabled reports whether the dry runs run. --disable-dry-run skips them, like the other EC2NodeClass
-// validation.
-func (u *InPlaceUpgrade) permissionChecksEnabled(ctx context.Context) bool {
-	return !options.FromContext(ctx).DisableDryRun
+// checks returns the AMI checks in order. --disable-dry-run skips the dry runs, like the other EC2NodeClass validation.
+func (u *InPlaceUpgrade) checks(ctx context.Context) []inPlaceCheck {
+	if options.FromContext(ctx).DisableDryRun {
+		return []inPlaceCheck{checkPlatform, checkProductCodes, checkRootSnapshot, checkSnapshotReadable}
+	}
+	return []inPlaceCheck{
+		checkPlatform,
+		checkProductCodes,
+		checkRootSnapshot,
+		checkSnapshotsPermission,
+		checkSnapshotReadable,
+		u.checkKnownCreatePermission,
+		checkDescribePermission,
+		u.checkCreatePermission,
+	}
 }
 
-// checkSnapshotPermission runs a DryRun DescribeSnapshots for one of the AMIs' root snapshots. It returns the denied
-// action, or "" when the call is allowed or couldn't be checked, and whether to requeue.
-func (u *InPlaceUpgrade) checkSnapshotPermission(ctx context.Context, nodeClass *v1.EC2NodeClass, snapshotID string) (string, bool) {
-	if !u.permissionChecksEnabled(ctx) {
-		return "", false
-	}
-	result, ok := u.cachedDryRun(nodeClass, dryRunKeyDescribeSnapshots)
-	if !ok {
-		_, err := u.ec2api.DescribeSnapshots(ctx, &ec2.DescribeSnapshotsInput{
-			Filters: []ec2types.Filter{{Name: aws.String("snapshot-id"), Values: []string{snapshotID}}},
-			DryRun:  aws.Bool(true),
+func (u *InPlaceUpgrade) newScope(ctx context.Context, nodeClass *v1.EC2NodeClass, snapshotIDs []string) *inPlaceScope {
+	snapshotIDs = lo.Uniq(snapshotIDs)
+	sort.Strings(snapshotIDs)
+	s := &inPlaceScope{nodeClass: nodeClass}
+	s.readable = sync.OnceValues(func() (map[string]bool, error) {
+		readable, err := u.readableSnapshots(ctx, snapshotIDs)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "failed checking ami snapshots for in-place upgrade")
+		}
+		return readable, err
+	})
+	s.candidates = sync.OnceValues(func() ([]karpv1.NodeClaim, error) {
+		candidates, err := u.dryRunCandidates(ctx, nodeClass)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "failed finding an instance for the in-place upgrade dry run")
+		}
+		return candidates, err
+	})
+	s.snapshotsDryRun = sync.OnceValues(func() (dryRunResult, bool) {
+		return u.dryRun(ctx, nodeClass, dryRunKeyDescribeSnapshots, actionDescribeSnapshots, func() error {
+			_, err := u.ec2api.DescribeSnapshots(ctx, &ec2.DescribeSnapshotsInput{
+				Filters: []ec2types.Filter{{Name: aws.String("snapshot-id"), Values: snapshotIDs[:1]}},
+				DryRun:  aws.Bool(true),
+			})
+			if awserrors.IsDryRunError(err) {
+				return nil
+			}
+			return lo.Ternary(err != nil, err, fmt.Errorf("DescribeSnapshots didn't answer DryRunOperation"))
 		})
-		switch {
-		case awserrors.IsDryRunError(err):
-			result = dryRunResult{allowed: true, at: u.clk.Now()}
-		case awserrors.IsUnauthorizedOperationError(err):
-			result = dryRunResult{deniedAction: actionDescribeSnapshots, at: u.clk.Now()}
-		default:
-			// The snapshot check that follows reports the same failure as Unknown.
-			log.FromContext(ctx).Error(err, "failed DescribeSnapshots dry run")
-			return "", true
-		}
-		u.dryRunCache.SetDefault(dryRunCacheKey(nodeClass, dryRunKeyDescribeSnapshots), result)
-	}
-	return result.deniedAction, false
+	})
+	s.describeDryRun = sync.OnceValues(func() (dryRunResult, bool) {
+		candidates, _ := s.candidates()
+		instanceID := lo.Must(utils.ParseInstanceID(candidates[0].Status.ProviderID))
+		return u.dryRun(ctx, nodeClass, dryRunKeyDescribeTasks, actionDescribeReplaceRootVolumeTasks, func() error {
+			return u.rootVolumeProvider.DryRunDescribe(ctx, instanceID)
+		})
+	})
+	return s
 }
 
-// checkPermissions dry runs the calls a swap makes toward each AMI that passed every other check, against a running
-// instance of the EC2NodeClass whose architecture matches the AMI, so a role without the permissions the swap needs
-// replaces nodes instead of draining them for a swap EC2 will reject. It also applies a denial EC2 returned for a real
-// swap since the last dry run. It updates results in place and reports whether to requeue.
-//
-//nolint:gocyclo
-func (u *InPlaceUpgrade) checkPermissions(ctx context.Context, nodeClass *v1.EC2NodeClass, results map[string]*v1.InPlaceUpgrade) bool {
-	if !u.permissionChecksEnabled(ctx) {
-		return false
-	}
-	var pending []string
-	for id, result := range results {
-		if !result.Supported {
-			continue
-		}
-		cached, ok := u.cachedDryRun(nodeClass, id)
-		// EC2 refused a real swap toward the AMI after the cached result, which a dry run against another instance or
-		// NodePool can miss. The denial stands until it expires and the dry run runs again.
-		if d, denied := u.rootVolumeProvider.Unauthorized(id); denied && (!ok || cached.at.Before(d.At)) {
-			cached, ok = dryRunResult{deniedAction: d.Action, at: d.At}, true
-			u.dryRunCache.SetDefault(dryRunCacheKey(nodeClass, id), cached)
-		}
-		if ok {
-			applyDryRun(results, id, cached)
-			continue
-		}
-		pending = append(pending, id)
-	}
-	if len(pending) == 0 {
-		return false
-	}
-	sort.Strings(pending)
-	candidates, err := u.dryRunCandidates(ctx, nodeClass)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "failed finding an instance for the in-place upgrade dry run")
-		for _, id := range pending {
-			results[id] = &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnknown, Message: inPlaceUpgradeMessageDryRun}
-		}
-		return true
-	}
-	if len(candidates) > 0 {
-		describe, ok, retry := u.checkDescribePermission(ctx, nodeClass, candidates[0])
-		// A transient failure (retry) doesn't hold the per-AMI dry runs, which make the same kind of call; it is
-		// retried on the next reconcile.
-		if ok && !describe.allowed {
-			for _, id := range pending {
-				applyDryRun(results, id, describe)
-			}
-			return retry
-		}
-	}
-	var requeue bool
-	for _, id := range pending {
-		nodeClaim, found := lo.Find(candidates, func(nc karpv1.NodeClaim) bool { return architectureMatches(nodeClass, id, nc) })
-		if !found {
-			// No node of this architecture runs, so none can drift to the AMI. The check waits for the next reconcile.
-			results[id] = &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnknown, Message: inPlaceUpgradeMessageNoInstance}
-			continue
-		}
-		instanceID := lo.Must(utils.ParseInstanceID(nodeClaim.Status.ProviderID))
-		tags, err := utils.GetTags(nodeClass, &nodeClaim, options.FromContext(ctx).ClusterName)
-		if err == nil {
-			err = u.rootVolumeProvider.DryRun(ctx, instanceID, id, tags)
-		}
-		var result dryRunResult
-		switch {
-		case err == nil:
-			result = dryRunResult{allowed: true, at: u.clk.Now()}
-		case awserrors.IsUnauthorizedOperationError(err):
-			result = dryRunResult{deniedAction: rootvolume.DeniedAction(err, actionCreateReplaceRootVolumeTask), at: u.clk.Now()}
-		default:
-			// Throttling, a task already running on the instance, server errors and the like. The AMI waits out the
-			// Unknown grace period while this retries.
-			log.FromContext(ctx).WithValues("instance-id", instanceID, "image-id", id).Error(err, "failed in-place upgrade dry run")
-			results[id] = &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnknown, Message: inPlaceUpgradeMessageDryRun}
-			requeue = true
-			continue
-		}
-		u.dryRunCache.SetDefault(dryRunCacheKey(nodeClass, id), result)
-		applyDryRun(results, id, result)
-	}
-	return requeue
+func checkPlatform(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	return lo.Ternary(image.Platform == ec2types.PlatformValuesWindows, unsupported(v1.InPlaceUpgradeReasonUnsupportedAMIFamily), nil), false
 }
 
-// checkDescribePermission runs a DryRun DescribeReplaceRootVolumeTasks against the NodeClaim's instance, or reads its
-// cached result. ok is false when the result isn't known, and retry is set when the dry run failed transiently.
-func (u *InPlaceUpgrade) checkDescribePermission(ctx context.Context, nodeClass *v1.EC2NodeClass, nodeClaim karpv1.NodeClaim) (result dryRunResult, ok, retry bool) {
-	if result, ok = u.cachedDryRun(nodeClass, dryRunKeyDescribeTasks); ok {
-		return result, true, false
+func checkProductCodes(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	return lo.Ternary(image.HasProductCodes, unsupported(v1.InPlaceUpgradeReasonProductCodes), nil), false
+}
+
+func checkRootSnapshot(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	return lo.Ternary(image.RootSnapshotID == "", unsupported(v1.InPlaceUpgradeReasonSnapshotNotReadable), nil), false
+}
+
+// checkSnapshotsPermission dry runs DescribeSnapshots. A transient failure passes, since checkSnapshotReadable reports
+// the same failure.
+func checkSnapshotsPermission(_ context.Context, s *inPlaceScope, _ amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	result, ok := s.snapshotsDryRun()
+	if !ok {
+		return nil, true
+	}
+	return denied(result), false
+}
+
+func checkSnapshotReadable(_ context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	readable, err := s.readable()
+	r, ok := readable[image.RootSnapshotID]
+	switch {
+	case awserrors.IsUnauthorizedOperationError(err):
+		return unauthorized(actionDescribeSnapshots), true
+	case !ok:
+		return unknown(inPlaceUpgradeMessageSnapshot), true
+	case !r:
+		return unsupported(v1.InPlaceUpgradeReasonSnapshotNotReadable), false
+	}
+	return nil, false
+}
+
+// checkKnownCreatePermission applies the cached create dry run, or a denial EC2 returned for a real swap since, which a
+// dry run against another instance or NodePool can miss. The denial stands until it expires and the dry run runs again.
+func (u *InPlaceUpgrade) checkKnownCreatePermission(_ context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	cached, ok := u.cachedDryRun(s.nodeClass, image.AmiID)
+	if d, refused := u.rootVolumeProvider.Unauthorized(image.AmiID); refused && (!ok || cached.at.Before(d.At)) {
+		cached, ok = dryRunResult{deniedAction: d.Action, at: d.At}, true
+		u.dryRunCache.SetDefault(dryRunCacheKey(s.nodeClass, image.AmiID), cached)
+	}
+	if !ok {
+		return nil, false
+	}
+	return lo.CoalesceOrEmpty(denied(cached), &v1.InPlaceUpgrade{Supported: true}), false
+}
+
+// checkDescribePermission dry runs DescribeReplaceRootVolumeTasks against the oldest running instance, whatever the
+// AMI's architecture. A transient failure passes, since the create dry run makes the same kind of call.
+func checkDescribePermission(_ context.Context, s *inPlaceScope, _ amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	candidates, err := s.candidates()
+	switch {
+	case err != nil:
+		return unknown(inPlaceUpgradeMessageDryRun), true
+	case len(candidates) == 0:
+		return nil, false
+	}
+	result, ok := s.describeDryRun()
+	if !ok {
+		return nil, true
+	}
+	return denied(result), false
+}
+
+// checkCreatePermission dry runs the swap's CreateReplaceRootVolumeTask against a running instance of the AMI's
+// architecture, so a role without the permissions the swap needs replaces nodes instead of draining them for a swap
+// EC2 will reject.
+func (u *InPlaceUpgrade) checkCreatePermission(ctx context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	candidates, _ := s.candidates()
+	nodeClaim, ok := lo.Find(candidates, func(nc karpv1.NodeClaim) bool { return architectureMatches(s.nodeClass, image.AmiID, nc) })
+	if !ok {
+		// No node of this architecture runs, so none can drift to the AMI.
+		return unknown(inPlaceUpgradeMessageNoInstance), false
 	}
 	instanceID := lo.Must(utils.ParseInstanceID(nodeClaim.Status.ProviderID))
-	err := u.rootVolumeProvider.DryRunDescribe(ctx, instanceID)
-	switch {
+	result, ok := u.dryRun(ctx, s.nodeClass, image.AmiID, actionCreateReplaceRootVolumeTask, func() error {
+		tags, err := utils.GetTags(s.nodeClass, &nodeClaim, options.FromContext(ctx).ClusterName)
+		if err != nil {
+			return err
+		}
+		return u.rootVolumeProvider.DryRun(ctx, instanceID, image.AmiID, tags)
+	})
+	if !ok {
+		// Throttling, a task already running on the instance, server errors and the like.
+		return unknown(inPlaceUpgradeMessageDryRun), true
+	}
+	return denied(result), false
+}
+
+// dryRun returns the EC2NodeClass's cached result for key, or makes the call, which returns nil when it would be
+// allowed. A denial names the action EC2 reported, defaulting to action. ok is false on a transient failure, which
+// isn't cached.
+func (u *InPlaceUpgrade) dryRun(ctx context.Context, nodeClass *v1.EC2NodeClass, key, action string, call func() error) (dryRunResult, bool) {
+	if result, ok := u.cachedDryRun(nodeClass, key); ok {
+		return result, true
+	}
+	var result dryRunResult
+	switch err := call(); {
 	case err == nil:
 		result = dryRunResult{allowed: true, at: u.clk.Now()}
 	case awserrors.IsUnauthorizedOperationError(err):
-		result = dryRunResult{deniedAction: actionDescribeReplaceRootVolumeTasks, at: u.clk.Now()}
+		result = dryRunResult{deniedAction: rootvolume.DeniedAction(err, action), at: u.clk.Now()}
 	default:
-		log.FromContext(ctx).WithValues("instance-id", instanceID).Error(err, "failed DescribeReplaceRootVolumeTasks dry run")
-		return dryRunResult{}, false, true
+		log.FromContext(ctx).WithValues("check", key).Error(err, "failed in-place upgrade dry run")
+		return dryRunResult{}, false
 	}
-	u.dryRunCache.SetDefault(dryRunCacheKey(nodeClass, dryRunKeyDescribeTasks), result)
-	return result, true, false
+	u.dryRunCache.SetDefault(dryRunCacheKey(nodeClass, key), result)
+	return result, true
 }
 
 // cachedDryRun returns the EC2NodeClass's dry run result for key when it is younger than dryRunTTL.
@@ -372,23 +385,26 @@ func (u *InPlaceUpgrade) cachedDryRun(nodeClass *v1.EC2NodeClass, key string) (d
 	return v.(dryRunResult), true
 }
 
-func applyDryRun(results map[string]*v1.InPlaceUpgrade, id string, result dryRunResult) {
-	if !result.allowed {
-		deny(results, id, result.deniedAction)
-	}
+func unsupported(reason v1.InPlaceUpgradeReason) *v1.InPlaceUpgrade {
+	return &v1.InPlaceUpgrade{Supported: false, Reason: reason}
 }
 
-func deny(results map[string]*v1.InPlaceUpgrade, id, action string) {
-	results[id] = &v1.InPlaceUpgrade{
-		Supported: false,
-		Reason:    v1.InPlaceUpgradeReasonUnauthorized,
-		Message:   unauthorizedMessage(action),
-	}
+func unknown(message string) *v1.InPlaceUpgrade {
+	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnknown, Message: message}
+}
+
+func unauthorized(action string) *v1.InPlaceUpgrade {
+	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: unauthorizedMessage(action)}
+}
+
+// denied returns the Unauthorized result for a denied dry run, or nil when it was allowed.
+func denied(result dryRunResult) *v1.InPlaceUpgrade {
+	return lo.Ternary(result.allowed, nil, unauthorized(result.deniedAction))
 }
 
 // unauthorizedMessage names the call the controller isn't authorized to make. A denied ec2:CreateTags is the
-// tag-on-create permission for the task, which CreateReplaceRootVolumeTask needs because it tags the task it creates.
-// The message is fixed for each action, so a repeated denial doesn't rewrite the status.
+// tag-on-create permission CreateReplaceRootVolumeTask needs to tag the task. The message is fixed for each action,
+// so a repeated denial doesn't rewrite the status.
 func unauthorizedMessage(action string) string {
 	if action == actionCreateTags {
 		return fmt.Sprintf("Controller isn't authorized to call %s to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)", actionCreateTags)

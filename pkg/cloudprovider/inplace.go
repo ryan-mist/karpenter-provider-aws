@@ -124,6 +124,29 @@ func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *kar
 	}, nil
 }
 
+// image returns the image the node runs and whether Karpenter's latest swap on it failed. It is checked before any
+// drift, so no drift, static or not, replaces the node while a swap Karpenter started may still be running:
+// terminating the instance mid-swap would leave the original root behind. A succeeded task means the node runs the
+// task's image even before status.imageID catches up.
+func (r rootVolumeTask) image(nodeClaim *karpv1.NodeClaim, reboot bool) (string, bool, error) {
+	task := r.task
+	switch {
+	case !r.inScope:
+	case task != nil && !task.Terminal():
+		return "", false, taskInProgressError(task)
+	case !reboot && r.rebooting && !r.ofThisReboot():
+		// The reboot may be swapping the root volume and not have created its task yet. Its outcome is only known
+		// once this reboot's task finishes, or the reboot ends.
+		return "", false, cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("node is rebooting, waiting for its root volume replacement outcome"))
+	case task == nil:
+	case task.Succeeded() && task.ImageID != "":
+		return task.ImageID, false, nil
+	case task.Failed():
+		return nodeClaim.Status.ImageID, true, nil
+	}
+	return nodeClaim.Status.ImageID, false, nil
+}
+
 // inPlaceEvaluation is the outcome of evaluating a NodeClaim on a ReplaceRootVolume EC2NodeClass.
 type inPlaceEvaluation struct {
 	// reasons holds every drift reason, with AMIDrift last. It is empty when the NodeClaim has not drifted.
@@ -170,30 +193,10 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 //
 // Detached tasks and this operation's own task are answered by the callers before evaluating. reboot is set from
 // Reboot, where the NodeClaim is rebooting by definition.
-//
-//nolint:gocyclo
 func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask, reboot bool) (inPlaceEvaluation, error) {
-	// The task is checked before any drift, so no drift, static or not, replaces the node while a swap Karpenter
-	// started may still be running. Terminating the instance mid-swap would leave the original root behind.
-	//
-	// The image the node runs. A succeeded task means the node already runs the task's image, even if
-	// status.imageID hasn't caught up yet.
-	imageID := nodeClaim.Status.ImageID
-	var failed bool
-	if task := rv.task; rv.inScope {
-		switch {
-		case task != nil && !task.Terminal():
-			return inPlaceEvaluation{}, taskInProgressError(task)
-		case !reboot && rv.rebooting && !rv.ofThisReboot():
-			// The reboot may be swapping the root volume and not have created its task yet. Its outcome is only known
-			// once this reboot's task finishes, or the reboot ends.
-			return inPlaceEvaluation{}, cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("node is rebooting, waiting for its root volume replacement outcome"))
-		case task == nil:
-		case task.Succeeded() && task.ImageID != "":
-			imageID = task.ImageID
-		case task.Failed():
-			failed = true
-		}
+	imageID, failed, err := rv.image(nodeClaim, reboot)
+	if err != nil {
+		return inPlaceEvaluation{}, err
 	}
 	reasons, target, err := c.driftReasons(ctx, nodeClaim, nodeClass, imageID, true)
 	if err != nil {
@@ -236,8 +239,6 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 
 // inPlaceNodeGate checks the target AMI's status.amis result and the node-level requirements EC2 places on replacing
 // a root volume from an AMI. It returns the first failed gate, or "" when every gate passes.
-//
-//nolint:gocyclo
 func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2NodeClass, inst *instance.Instance, target *v1.AMI, currentImageID string) (string, error) {
 	if _, ok := c.rootVolumeProvider.Unauthorized(target.ID); ok {
 		// EC2 just refused a real swap toward the AMI. The EC2NodeClass reports it on its next reconcile; until then,
@@ -260,16 +261,14 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 	case len(inst.ProductCodes) > 0:
 		return InPlaceGateInstanceProductCodes, nil
 	}
-	// The target's boot mode, ENA, sriov-net and NitroTPM attributes aren't in status.amis. They come from the AMI
-	// provider's list of the EC2NodeClass's AMIs, which the EC2NodeClass controller keeps cached. A target missing from
-	// it means status.amis is stale, and the node waits for the next AMI reconcile.
-	amis, err := c.amiProvider.List(ctx, nodeClass)
+	return c.imageAttributeGate(ctx, nodeClass, inst, target)
+}
+
+// imageAttributeGate checks the rules EC2 places on the target image's attributes for the instance.
+func (c *CloudProvider) imageAttributeGate(ctx context.Context, nodeClass *v1.EC2NodeClass, inst *instance.Instance, target *v1.AMI) (string, error) {
+	targetImage, err := c.imageAttributes(ctx, nodeClass, target.ID)
 	if err != nil {
-		return "", fmt.Errorf("getting image attributes, %w", err)
-	}
-	targetImage, ok := lo.Find(amis, func(ami amifamily.AMI) bool { return ami.AmiID == target.ID })
-	if !ok {
-		return "", fmt.Errorf("getting image attributes, ami %s not found", target.ID)
+		return "", err
 	}
 	switch {
 	// EC2 keeps the instance's boot mode. An AMI that requires uefi or legacy-bios must match it; uefi-preferred or
@@ -287,6 +286,21 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 		return InPlaceGateSriovNet, nil
 	}
 	return "", nil
+}
+
+// imageAttributes returns the image's boot mode, ENA, sriov-net and NitroTPM attributes, which status.amis doesn't
+// carry, from the AMI provider's list of the EC2NodeClass's AMIs that the EC2NodeClass controller keeps cached. A
+// target missing from it means status.amis is stale, and the node waits for the next AMI reconcile.
+func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2NodeClass, imageID string) (amifamily.AMI, error) {
+	amis, err := c.amiProvider.List(ctx, nodeClass)
+	if err != nil {
+		return amifamily.AMI{}, fmt.Errorf("getting image attributes, %w", err)
+	}
+	image, ok := lo.Find(amis, func(ami amifamily.AMI) bool { return ami.AmiID == imageID })
+	if !ok {
+		return amifamily.AMI{}, fmt.Errorf("getting image attributes, ami %s not found", imageID)
+	}
+	return image, nil
 }
 
 // isBareMetal reports whether EC2 refuses root volume replacement for the instance type. Mac bare metal is the

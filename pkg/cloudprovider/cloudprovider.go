@@ -332,35 +332,37 @@ func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim,
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("id", id))
 	if disruptionReason(nodeClaim) == karpv1.DisruptionReasonDrifted {
-		rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
-		if err != nil {
-			return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
-		}
-		// The task is checked before the EC2NodeClass, so nothing that changed since the commit reboots or replaces
-		// the instance over this operation's swap.
-		switch t := rv.task; {
-		case t.Detached():
-			return c.failReboot(nodeClaim, InPlaceGateRootVolumeDetached, nil)
-		case t != nil && t.Token == rootvolume.Token(operationID) && t.Failed():
-			return c.failReboot(nodeClaim, InPlaceGatePreviousAttemptFailed, nil)
-		case t != nil && t.Token == rootvolume.Token(operationID):
-			return nil
-		}
-		nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
-		if err != nil {
-			return err
-		}
-		switch {
-		case nodeClass == nil:
-			// The NodePool or EC2NodeClass is gone or terminating, so drift can't be evaluated. Finish the committed
-			// reboot.
-		case nodeClass.ReplacesRootVolumeOnAMIDrift():
-			return c.replaceRootVolume(ctx, nodeClaim, nodeClass, id, operationID, rv)
-		default:
-			return c.finishDriftRebootAfterPolicyChange(ctx, nodeClaim, nodeClass, id, operationID, rv)
-		}
+		return c.driftReboot(ctx, nodeClaim, id, operationID)
 	}
 	return c.instanceProvider.Reboot(ctx, id, operationID)
+}
+
+// driftReboot issues a reboot core committed to resolve drift. The task is checked before the EC2NodeClass, so nothing
+// that changed since the commit reboots or replaces the instance over this operation's swap.
+func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, instanceID, operationID string) error {
+	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
+	if err != nil {
+		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
+	}
+	switch t := rv.task; {
+	case t.Detached():
+		return c.failReboot(nodeClaim, InPlaceGateRootVolumeDetached, nil)
+	case t != nil && t.Token == rootvolume.Token(operationID) && t.Failed():
+		return c.failReboot(nodeClaim, InPlaceGatePreviousAttemptFailed, nil)
+	case t != nil && t.Token == rootvolume.Token(operationID):
+		return nil
+	}
+	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
+	switch {
+	case err != nil:
+		return err
+	case nodeClass == nil:
+		// The NodePool or EC2NodeClass is gone or terminating, so drift can't be evaluated. Finish the committed reboot.
+		return c.instanceProvider.Reboot(ctx, instanceID, operationID)
+	case nodeClass.ReplacesRootVolumeOnAMIDrift():
+		return c.replaceRootVolume(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
+	}
+	return c.finishDriftRebootAfterPolicyChange(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
 }
 
 func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
