@@ -32,15 +32,17 @@ import (
 )
 
 // ReplaceRootVolumeTaskBehavior fakes EC2 replace root volume tasks. Created tasks stay pending until
-// SetReplaceRootVolumeTaskState. Like EC2, a create fails with IncorrectInstanceState while another task on the
-// instance is unfinished, and a reused client token returns the original task.
+// SetReplaceRootVolumeTaskState. Like EC2, a client token is scoped to the instance: reusing it with the same image and
+// tags returns the original task in its current state, finished or not, and reusing it with another image or other tags,
+// in any order, fails with IdempotentParameterMismatch. A create with a new token fails with IncorrectInstanceState
+// while another task on the instance is unfinished.
 type ReplaceRootVolumeTaskBehavior struct {
 	CreateReplaceRootVolumeTaskBehavior    MockedFunction[ec2.CreateReplaceRootVolumeTaskInput, ec2.CreateReplaceRootVolumeTaskOutput]
 	DescribeReplaceRootVolumeTasksBehavior MockedFunction[ec2.DescribeReplaceRootVolumeTasksInput, ec2.DescribeReplaceRootVolumeTasksOutput]
 
 	mu                                   sync.Mutex
 	replaceRootVolumeTasks               map[string]ec2types.ReplaceRootVolumeTask
-	replaceRootVolumeTaskTokens          map[string]string
+	replaceRootVolumeTaskTokens          map[replaceRootVolumeTaskToken]replaceRootVolumeTaskRequest
 	replaceRootVolumeTaskDeniedAction    string
 	describeReplaceRootVolumeTasksDenied bool
 }
@@ -71,6 +73,15 @@ func (b *ReplaceRootVolumeTaskBehavior) resetReplaceRootVolumeTasks() {
 	b.replaceRootVolumeTaskTokens = nil
 	b.replaceRootVolumeTaskDeniedAction = ""
 	b.describeReplaceRootVolumeTasksDenied = false
+}
+
+type replaceRootVolumeTaskToken struct{ instanceID, token string }
+
+// replaceRootVolumeTaskRequest is what EC2 compares when a client token is reused.
+type replaceRootVolumeTaskRequest struct {
+	taskID  string
+	imageID string
+	tags    []ec2types.Tag
 }
 
 func ReplaceRootVolumeTaskID() string {
@@ -126,7 +137,7 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 			b.replaceRootVolumeTasks = map[string]ec2types.ReplaceRootVolumeTask{}
 		}
 		if b.replaceRootVolumeTaskTokens == nil {
-			b.replaceRootVolumeTaskTokens = map[string]string{}
+			b.replaceRootVolumeTaskTokens = map[replaceRootVolumeTaskToken]replaceRootVolumeTaskRequest{}
 		}
 		if action := b.replaceRootVolumeTaskDeniedAction; action != "" {
 			return nil, unauthorizedOperation(action, fmt.Sprintf("arn:aws:ec2:%s:123456789012:instance/%s", DefaultRegion, aws.ToString(input.InstanceId)))
@@ -137,11 +148,24 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 				Message: "Request would have succeeded, but DryRun flag is set.",
 			}
 		}
-		if token := aws.ToString(input.ClientToken); token != "" {
-			if id, ok := b.replaceRootVolumeTaskTokens[token]; ok {
-				task := b.replaceRootVolumeTasks[id]
-				return &ec2.CreateReplaceRootVolumeTaskOutput{ReplaceRootVolumeTask: &task}, nil
+		var tags []ec2types.Tag
+		for _, spec := range input.TagSpecifications {
+			if spec.ResourceType == ec2types.ResourceTypeReplaceRootVolumeTask {
+				tags = append(tags, spec.Tags...)
 			}
+		}
+		key := replaceRootVolumeTaskToken{instanceID: aws.ToString(input.InstanceId), token: aws.ToString(input.ClientToken)}
+		if req, ok := b.replaceRootVolumeTaskTokens[key]; ok && key.token != "" {
+			if req.imageID != aws.ToString(input.ImageId) || !slices.EqualFunc(req.tags, tags, func(a, b ec2types.Tag) bool {
+				return aws.ToString(a.Key) == aws.ToString(b.Key) && aws.ToString(a.Value) == aws.ToString(b.Value)
+			}) {
+				return nil, &smithy.GenericAPIError{
+					Code:    "IdempotentParameterMismatch",
+					Message: "Not all arguments for this idempotent request match with similar requests",
+				}
+			}
+			task := b.replaceRootVolumeTasks[req.taskID]
+			return &ec2.CreateReplaceRootVolumeTaskOutput{ReplaceRootVolumeTask: &task}, nil
 		}
 		for _, task := range b.replaceRootVolumeTasks {
 			if aws.ToString(task.InstanceId) == aws.ToString(input.InstanceId) && !fakeReplaceRootVolumeTaskTerminal(task.TaskState) {
@@ -149,12 +173,6 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 					Code:    "IncorrectInstanceState",
 					Message: fmt.Sprintf("There is already a replace root volume task for instance %s", aws.ToString(input.InstanceId)),
 				}
-			}
-		}
-		var tags []ec2types.Tag
-		for _, spec := range input.TagSpecifications {
-			if spec.ResourceType == ec2types.ResourceTypeReplaceRootVolumeTask {
-				tags = append(tags, spec.Tags...)
 			}
 		}
 		task := ec2types.ReplaceRootVolumeTask{
@@ -168,8 +186,8 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 			Tags:                     tags,
 		}
 		b.replaceRootVolumeTasks[*task.ReplaceRootVolumeTaskId] = task
-		if token := aws.ToString(input.ClientToken); token != "" {
-			b.replaceRootVolumeTaskTokens[token] = *task.ReplaceRootVolumeTaskId
+		if key.token != "" {
+			b.replaceRootVolumeTaskTokens[key] = replaceRootVolumeTaskRequest{taskID: *task.ReplaceRootVolumeTaskId, imageID: aws.ToString(input.ImageId), tags: tags}
 		}
 		return &ec2.CreateReplaceRootVolumeTaskOutput{ReplaceRootVolumeTask: &task}, nil
 	})

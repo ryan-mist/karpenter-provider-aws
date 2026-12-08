@@ -1120,7 +1120,6 @@ var _ = Describe("In-place AMI drift", func() {
 			Entry("InvalidAMIID.NotFound", "InvalidAMIID.NotFound"),
 			Entry("InvalidAMIID.Malformed", "InvalidAMIID.Malformed"),
 			Entry("OperationNotPermitted", "OperationNotPermitted"),
-			Entry("IdempotentParameterMismatch", "IdempotentParameterMismatch"),
 		)
 		It("should record the action EC2 denied so other nodes aren't drained toward the AMI", func() {
 			awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "User is not authorized to perform: ec2:CreateTags on resource: arn"})
@@ -1151,6 +1150,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Entry("an overloaded server", &smithy.GenericAPIError{Code: "Unavailable", Message: "The server is overloaded and can't handle the request."}),
 			Entry("an unavailable service", &smithy.GenericAPIError{Code: "ServiceUnavailable", Message: "The request has failed due to a temporary failure of the server."}),
 			Entry("a task already running", &smithy.GenericAPIError{Code: "IncorrectInstanceState"}),
+			Entry("the operation's task with other parameters", &smithy.GenericAPIError{Code: "IdempotentParameterMismatch"}),
 			Entry("state change in progress", &smithy.GenericAPIError{Code: "IncorrectState"}),
 			Entry("a non-API error", fmt.Errorf("connection reset")),
 		)

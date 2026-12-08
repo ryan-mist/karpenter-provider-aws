@@ -251,69 +251,70 @@ var _ = Describe("Replace", func() {
 		}))
 		keys := lo.Map(input.TagSpecifications[0].Tags, func(t ec2types.Tag, _ int) string { return aws.ToString(t.Key) })
 		Expect(slices.IsSorted(keys)).To(BeTrue())
-		Expect(describeCalls()).To(Equal(1))
+		Expect(describeCalls()).To(Equal(0))
 	})
-	DescribeTable("should adopt a task tagged with the token in any state without creating another",
-		func(state ec2types.ReplaceRootVolumeTaskState) {
-			id := putTask(instanceID, imageID, token, state, fakeClock.Now().Add(-time.Minute))
-			task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+	DescribeTable("should return the operation's task in its current state on a retry without starting another",
+		func(state ec2types.ReplaceRootVolumeTaskState, failed bool) {
+			created, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(task.ID).To(Equal(id))
+			fakeEC2API.SetReplaceRootVolumeTaskState(created.ID, state)
+			task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(Equal(failed), "got %v", err)
+			Expect(task.ID).To(Equal(created.ID))
 			Expect(task.State).To(Equal(state))
-			Expect(createCalls()).To(Equal(0))
+			out, err := fakeEC2API.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(out.ReplaceRootVolumeTasks).To(HaveLen(1))
+			Expect(describeCalls()).To(Equal(1))
 		},
-		Entry("pending", ec2types.ReplaceRootVolumeTaskStatePending),
-		Entry("in-progress", ec2types.ReplaceRootVolumeTaskStateInProgress),
-		Entry("failing", ec2types.ReplaceRootVolumeTaskStateFailing),
-		Entry("failing-detached", ec2types.ReplaceRootVolumeTaskState("failing-detached")),
-		Entry("succeeded", ec2types.ReplaceRootVolumeTaskStateSucceeded),
-		Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed),
-		Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached),
+		Entry("pending", ec2types.ReplaceRootVolumeTaskStatePending, false),
+		Entry("in-progress", ec2types.ReplaceRootVolumeTaskStateInProgress, false),
+		Entry("failing", ec2types.ReplaceRootVolumeTaskStateFailing, false),
+		Entry("failing-detached", ec2types.ReplaceRootVolumeTaskState("failing-detached"), true),
+		Entry("succeeded", ec2types.ReplaceRootVolumeTaskStateSucceeded, false),
+		Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed, true),
+		Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached, true),
 	)
-	It("should not adopt a task with another token or no token", func() {
+	It("should create when the instance's other tasks are finished", func() {
 		putTask(instanceID, imageID, rootvolume.Token("another-operation"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
 		putTask(instanceID, imageID, "", ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now().Add(-time.Hour))
 		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.Token).To(Equal(token))
+		Expect(task.State).To(Equal(ec2types.ReplaceRootVolumeTaskStatePending))
 		Expect(createCalls()).To(Equal(1))
 	})
-	It("should create only once when called twice for the same operation", func() {
-		first, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
-		Expect(err).ToNot(HaveOccurred())
-		second, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(second.ID).To(Equal(first.ID))
-		Expect(createCalls()).To(Equal(1))
-	})
-	It("should adopt its own task when EC2 reports an active task that the first describe missed", func() {
-		id := putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
-		// The first describe returns nothing, as if the task were not listed yet; the second reads the fake's state
-		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.MultiOut.Add(&ec2.DescribeReplaceRootVolumeTasksOutput{})
-		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(task.ID).To(Equal(id))
-		Expect(createCalls()).To(Equal(1))
-		Expect(describeCalls()).To(Equal(2))
-	})
-	It("should return a TaskConflictError naming the active task when another task is running", func() {
-		other := putTask(instanceID, fake.ImageID(), "", ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
+	It("should return a retryable error when another token's task is active", func() {
+		putTask(instanceID, fake.ImageID(), "", ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
 		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).To(HaveOccurred())
-		Expect(rootvolume.IsTaskConflictError(err)).To(BeTrue())
-		conflict, ok := lo.ErrorsAs[*rootvolume.TaskConflictError](err)
-		Expect(ok).To(BeTrue())
-		Expect(conflict.InstanceID).To(Equal(instanceID))
-		Expect(conflict.ActiveTaskID).To(Equal(other))
-		Expect(describeCalls()).To(Equal(2))
+		Expect(err.Error()).To(ContainSubstring("IncorrectInstanceState"))
+		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeFalse())
+		Expect(corecloudprovider.IsNodeClaimNotFoundError(err)).To(BeFalse())
+		Expect(describeCalls()).To(Equal(0))
 	})
-	It("should return a TaskConflictError without an active task for other incorrect instance states", func() {
-		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "IncorrectInstanceState", Message: "The instance is stopped"})
-		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
-		Expect(rootvolume.IsTaskConflictError(err)).To(BeTrue())
-		conflict, _ := lo.ErrorsAs[*rootvolume.TaskConflictError](err)
-		Expect(conflict.ActiveTaskID).To(BeEmpty())
-	})
+	DescribeTable("should return a retryable error and describe on the next Latest when the operation's task has other parameters",
+		func(otherImage bool, otherTags map[string]string) {
+			// Another leader read the instance before the task existed, so its cache says there is no task.
+			other := rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval), cache.New(awscache.ValidationTTL, awscache.DefaultCleanupInterval))
+			Expect(other.Latest(ctx, instanceID, time.Time{})).To(BeNil())
+			created, err := provider.Replace(ctx, instanceID, imageID, operationID, map[string]string{"team": "a"})
+			Expect(err).ToNot(HaveOccurred())
+
+			_, err = other.Replace(ctx, instanceID, lo.Ternary(otherImage, fake.ImageID(), imageID), operationID, otherTags)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("IdempotentParameterMismatch"))
+			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeFalse())
+			calls := describeCalls()
+			latest, err := other.Latest(ctx, instanceID, time.Time{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(describeCalls()).To(Equal(calls + 1))
+			Expect(latest.ID).To(Equal(created.ID))
+			Expect(latest.Of(operationID)).To(BeTrue())
+		},
+		Entry("another image", true, map[string]string{"team": "a"}),
+		Entry("other tags", false, map[string]string{"team": "b"}),
+	)
 	DescribeTable("should fail the reboot on errors a retry can't fix, naming EC2's code",
 		func(code string) {
 			fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: code, Message: "nope"})
@@ -322,7 +323,7 @@ var _ = Describe("Replace", func() {
 			Expect(err.Error()).To(HavePrefix("replacing root volume, " + code + ", "))
 			_, denied := provider.Unauthorized(imageID)
 			Expect(denied).To(Equal(code == "UnauthorizedOperation"))
-			Expect(describeCalls()).To(Equal(1))
+			Expect(describeCalls()).To(Equal(0))
 		},
 		Entry("UnauthorizedOperation", "UnauthorizedOperation"),
 		Entry("InvalidParameterValue", "InvalidParameterValue"),
@@ -331,7 +332,6 @@ var _ = Describe("Replace", func() {
 		Entry("InvalidAMIID.NotFound", "InvalidAMIID.NotFound"),
 		Entry("InvalidAMIID.Malformed", "InvalidAMIID.Malformed"),
 		Entry("OperationNotPermitted", "OperationNotPermitted"),
-		Entry("IdempotentParameterMismatch", "IdempotentParameterMismatch"),
 	)
 	It("should report a terminated instance as not found", func() {
 		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"})
@@ -351,24 +351,19 @@ var _ = Describe("Replace", func() {
 		Entry("an internal error", &smithy.GenericAPIError{Code: "InternalError", Message: "An internal error has occurred."}),
 		Entry("an unavailable service", &smithy.GenericAPIError{Code: "ServiceUnavailable"}),
 		Entry("state change in progress", &smithy.GenericAPIError{Code: "IncorrectState"}),
+		Entry("an instance that isn't running", &smithy.GenericAPIError{Code: "IncorrectInstanceState", Message: "Instance is not in the running state."}),
+		Entry("the operation's task with other parameters", &smithy.GenericAPIError{Code: "IdempotentParameterMismatch"}),
 		Entry("a non-API error", fmt.Errorf("connection reset")),
 	)
-	It("should still create, with its client token, when the role can't describe tasks", func() {
+	It("should create, with its client token, when the role can't describe tasks", func() {
 		fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
 		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
-		Expect(createCalls()).To(Equal(1))
-		// A retry adopts the task this process created without describing.
+		// EC2 answers a retry with the same task.
 		again, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(again.ID).To(Equal(task.ID))
-		Expect(createCalls()).To(Equal(1))
-	})
-	It("should not create when the adoption describe fails", func() {
-		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
-		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
-		Expect(err).To(HaveOccurred())
-		Expect(createCalls()).To(Equal(0))
+		Expect(describeCalls()).To(Equal(0))
 	})
 	It("should reject an empty operation ID", func() {
 		_, err := provider.Replace(ctx, instanceID, imageID, "", nil)
@@ -677,7 +672,7 @@ var _ = Describe("Metrics", func() {
 			_, err = provider.Latest(ctx, instanceID, time.Time{})
 			Expect(err).ToNot(HaveOccurred())
 		}
-		// a retried Replace adopts the finished task and must not observe it again
+		// a retried Replace gets the finished task back and must not observe it again
 		_, err = provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "succeeded"})

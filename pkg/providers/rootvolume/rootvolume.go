@@ -18,7 +18,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -43,8 +42,6 @@ import (
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 )
 
-const incorrectInstanceStateErrorCode = "IncorrectInstanceState"
-
 // dryRunToken is the TokenTagKey value a dry run requests, so its tags have the same shape as a real create's.
 var dryRunToken = Token("dry-run")
 
@@ -55,31 +52,9 @@ func Token(operationID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// TaskConflictError is returned by Replace on IncorrectInstanceState when no task carries the token. ActiveTaskID is the
-// unfinished task blocking the create, or empty for another instance state. It is retryable.
-type TaskConflictError struct {
-	InstanceID   string
-	ActiveTaskID string
-	err          error
-}
-
-func (e *TaskConflictError) Error() string {
-	if e.ActiveTaskID != "" {
-		return fmt.Sprintf("instance %s has an active replace root volume task %s, %s", e.InstanceID, e.ActiveTaskID, e.err)
-	}
-	return fmt.Sprintf("instance %s is not in a state that allows replacing its root volume, %s", e.InstanceID, e.err)
-}
-
-func (e *TaskConflictError) Unwrap() error { return e.err }
-
-func IsTaskConflictError(err error) bool {
-	_, ok := lo.ErrorsAs[*TaskConflictError](err)
-	return ok
-}
-
 // deterministicCreateErrorCodes are create errors a retry can't fix. Prefix matches cover the families EC2 returns.
 var (
-	deterministicCreateErrorCodes        = []string{awserrors.UnauthorizedOperationErrorCode, "InvalidSnapshot.NotFound", "OperationNotPermitted", "IdempotentParameterMismatch"}
+	deterministicCreateErrorCodes        = []string{awserrors.UnauthorizedOperationErrorCode, "InvalidSnapshot.NotFound", "OperationNotPermitted"}
 	deterministicCreateErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
 )
 
@@ -98,7 +73,8 @@ func (e *rejectedError) Unwrap() error { return e.err }
 type instanceTasks struct {
 	// tasks are Karpenter's tasks on the instance; others are never stored
 	tasks []observedTask
-	// checkedAt is when the tasks were last described successfully, zero if only Replace has written them
+	// checkedAt is when the tasks were last described successfully, zero if only Replace has written them or a failed
+	// create marked them stale
 	checkedAt  time.Time
 	lastAccess time.Time
 }
@@ -146,64 +122,51 @@ func (p *DefaultProvider) Reset() {
 	p.describeDeniedAt = time.Time{}
 }
 
+// Replace makes one create with the operation's client token. EC2 answers a retry with the operation's task in its
+// current state, finished or not, so nothing is described first; CloudProvider reads the task before calling.
 func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error) {
 	if operationID == "" {
 		return nil, fmt.Errorf("replacing root volume, operation ID is empty")
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("image-id", imageID, "operation-id", operationID))
-	task, err := p.create(ctx, instanceID, imageID, Token(operationID), tags)
-	if rejected, ok := lo.ErrorsAs[*rejectedError](err); ok {
-		log.FromContext(ctx).Error(err, "failed replacing root volume")
-		return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %s, %w", rejected.Code, err))
-	}
-	if err != nil {
-		return nil, fmt.Errorf("replacing root volume, %w", err)
-	}
-	log.FromContext(ctx).V(1).WithValues("task-id", task.ID, "state", task.State).Info("replacing root volume")
-	return task, nil
-}
-
-// create replaces the instance's root volume for the operation whose Token is token, or adopts the task tagged with it.
-func (p *DefaultProvider) create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error) {
-	// Adopt first. The task may have been created by an earlier attempt whose result was never persisted, and it may
-	// already have finished, which a client token alone would not reveal.
-	tasks, err := p.describeForCreate(ctx, instanceID)
-	if err != nil {
-		return nil, fmt.Errorf("creating replace root volume task, %w", err)
-	}
-	if task, ok := p.adopt(instanceID, tasks, token); ok {
-		return task, nil
-	}
+	token := Token(operationID)
 	out, err := p.ec2api.CreateReplaceRootVolumeTask(ctx, p.createInput(instanceID, imageID, token, tags))
 	if err != nil {
-		if !isIncorrectInstanceState(err) {
-			return nil, p.createError(imageID, err)
+		// The outcome may be a task the cache doesn't hold, so the next Latest describes instead of trusting it.
+		p.markStale(instanceID)
+		switch errorCode(err) {
+		case "IdempotentParameterMismatch":
+			// The operation's task exists, created toward another image or with other tags. The next Latest finds it.
+			return nil, fmt.Errorf("replacing root volume, the operation's task exists with other parameters, %w", err)
+		case "IncorrectInstanceState":
+			// Another token's task is active or the instance isn't running. EC2 returns our own task before this check.
+			return nil, fmt.Errorf("replacing root volume, %w", err)
 		}
-		// A task is already active on the instance. If it is ours (a concurrent or retried create), adopt it.
-		tasks, derr := p.describeForCreate(ctx, instanceID)
-		if derr != nil {
-			return nil, fmt.Errorf("creating replace root volume task, %w", errors.Join(err, derr))
+		err = p.createError(imageID, err)
+		if rejected, ok := lo.ErrorsAs[*rejectedError](err); ok {
+			log.FromContext(ctx).Error(err, "failed replacing root volume")
+			return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %s, %w", rejected.Code, err))
 		}
-		if task, ok := p.adopt(instanceID, tasks, token); ok {
-			return task, nil
-		}
-		active, _ := lo.Find(tasks, func(t *Task) bool { return !t.Terminal() })
-		return nil, &TaskConflictError{InstanceID: instanceID, ActiveTaskID: lo.TernaryF(active != nil, func() string { return active.ID }, func() string { return "" }), err: err}
+		return nil, fmt.Errorf("replacing root volume, %w", err)
 	}
 	if out.ReplaceRootVolumeTask == nil {
-		return nil, fmt.Errorf("creating replace root volume task, empty response")
+		return nil, fmt.Errorf("replacing root volume, empty response")
 	}
 	task := newTask(*out.ReplaceRootVolumeTask)
-	// The create response is ours by construction even if EC2 omits the tags or IDs from it
+	if task.ID == "" {
+		return nil, fmt.Errorf("replacing root volume, response has no task ID")
+	}
+	// The response is ours by construction even if EC2 omits the tags or IDs from it
 	task.Token = token
 	task.InstanceID = lo.CoalesceOrEmpty(task.InstanceID, instanceID)
 	task.ImageID = lo.CoalesceOrEmpty(task.ImageID, imageID)
-	if task.ID == "" {
-		return nil, fmt.Errorf("creating replace root volume task, response has no task ID")
-	}
-	log.FromContext(ctx).WithValues("instance-id", instanceID, "image-id", imageID, "task-id", task.ID).V(1).Info("created replace root volume task")
 	p.merge(instanceID, []Task{task}, time.Time{})
-	return lo.ToPtr(task), nil
+	if task.Failed() || task.Detached() {
+		// A retry got back the operation's task, which has failed.
+		return &task, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, task %s %s", task.ID, task.State))
+	}
+	log.FromContext(ctx).V(1).WithValues("task-id", task.ID, "state", task.State).Info("replacing root volume")
+	return &task, nil
 }
 
 func (p *DefaultProvider) DryRun(ctx context.Context, instanceID, imageID string, tags map[string]string) error {
@@ -319,10 +282,7 @@ func (p *DefaultProvider) describeDenied() bool {
 // not found. Everything else, such as throttling and server errors, is left to the caller's retry with the same token.
 func (p *DefaultProvider) createError(imageID string, err error) error {
 	wrapped := fmt.Errorf("creating replace root volume task, %w", err)
-	var code string
-	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
-		code = apiErr.ErrorCode()
-	}
+	code := errorCode(err)
 	switch {
 	case code == awserrors.UnauthorizedOperationErrorCode:
 		p.recordUnauthorized(imageID, DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
@@ -371,14 +331,14 @@ func (p *DefaultProvider) describe(ctx context.Context, instanceID string) ([]*T
 	return tasks, nil
 }
 
-// describeForCreate describes the instance's tasks for Create to adopt. Without describe permission, only tasks this
-// process created are adopted, and the client token still keeps a retry from starting a second task.
-func (p *DefaultProvider) describeForCreate(ctx context.Context, instanceID string) ([]*Task, error) {
-	tasks, err := p.describe(ctx, instanceID)
-	if awserrors.IsUnauthorizedOperationError(err) {
-		return nil, nil
+// markStale makes the next Latest for the instance describe it. The entry keeps its tasks, so their metrics aren't
+// recorded again.
+func (p *DefaultProvider) markStale(instanceID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.entry(instanceID, false); e != nil {
+		e.checkedAt = time.Time{}
 	}
-	return tasks, err
 }
 
 // entry returns the instance's cache entry, creating it when create is set, and marks it read. It must be called with
@@ -483,21 +443,6 @@ func completed(task Task) time.Time {
 	return lo.Ternary(task.CompleteTime.IsZero(), task.StartTime, task.CompleteTime)
 }
 
-// adopt returns the task carrying token from a describe result, or from the cache if EC2 no longer lists it.
-func (p *DefaultProvider) adopt(instanceID string, described []*Task, token string) (*Task, bool) {
-	if task, ok := lo.Find(described, func(t *Task) bool { return t.Token == token }); ok {
-		return task, true
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	e := p.entry(instanceID, false)
-	if e == nil {
-		return nil, false
-	}
-	o, ok := lo.Find(e.tasks, func(o observedTask) bool { return o.Token == token })
-	return lo.ToPtr(o.Task), ok
-}
-
 func newTask(t ec2types.ReplaceRootVolumeTask) Task {
 	return Task{
 		ID:           aws.ToString(t.ReplaceRootVolumeTaskId),
@@ -529,7 +474,9 @@ func parseTime(s *string) time.Time {
 	return time.Time{}
 }
 
-func isIncorrectInstanceState(err error) bool {
-	apiErr, ok := lo.ErrorsAs[smithy.APIError](err)
-	return ok && apiErr.ErrorCode() == incorrectInstanceStateErrorCode
+func errorCode(err error) string {
+	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
+		return apiErr.ErrorCode()
+	}
+	return ""
 }
