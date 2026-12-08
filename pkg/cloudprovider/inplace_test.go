@@ -632,6 +632,8 @@ var _ = Describe("In-place AMI drift", func() {
 				expectInProgress("is failing")
 				// Once it fails, the node is replaced rather than swapped again.
 				awsEnv.EC2API.SetReplaceRootVolumeTaskState(t.ID, ec2types.ReplaceRootVolumeTaskStateFailed)
+				// An unfinished task is read again after a few seconds.
+				clk.Step(time.Minute)
 				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
 				// The failure isn't forgotten after the window, for example while disruption budgets hold the node.
 				clk.Step(2 * rootvolume.Window)
@@ -693,6 +695,8 @@ var _ = Describe("In-place AMI drift", func() {
 				expectInProgress("is in-progress")
 				// Once the task ends, the static drift replaces the node.
 				awsEnv.EC2API.SetReplaceRootVolumeTaskState(t.ID, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+				// An unfinished task is read again after a few seconds.
+				clk.Step(time.Minute)
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.NodeClassDrift}))
 			})
 			It("should report the swap in progress instead of replacing on static drift while rebooting before the task exists", func() {

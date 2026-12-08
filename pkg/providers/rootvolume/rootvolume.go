@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,8 +30,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
+	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -42,10 +43,10 @@ import (
 )
 
 const (
-	// cacheRetention is how long the tasks of an instance stay cached after the instance was last read or written.
-	// Live NodeClaims keep their instance's entry warm; entries for instances that are gone age out.
+	// cacheRetention is how long an instance's tasks stay cached after the instance was last read or written.
 	cacheRetention = 24 * time.Hour
-	gcInterval     = time.Minute
+	// unfinishedTaskRefresh is how long an unfinished task is served from the cache before it is described again.
+	unfinishedTaskRefresh = 5 * time.Second
 	// metricsMaxAge skips metrics for tasks that completed longer than this before the provider first saw them, which
 	// is what cache hydration after a restart or leader change looks like.
 	metricsMaxAge = time.Hour
@@ -114,18 +115,20 @@ func (e *RejectedError) Error() string { return e.err.Error() }
 
 func (e *RejectedError) Unwrap() error { return e.err }
 
-type entry struct {
-	task Task
-	// observed is set once the task's terminal metrics have been recorded, or deliberately skipped
-	observed bool
+// instanceTasks is an instance's cache entry. Expiry is decided on the injected clock from lastAccess; the cache's own
+// expiry only cleans up.
+type instanceTasks struct {
+	// tasks are Karpenter's tasks on the instance. Tasks Karpenter did not create are never stored.
+	tasks []observedTask
+	// checkedAt is when the tasks were last described successfully, zero if only Create has written them
+	checkedAt  time.Time
+	lastAccess time.Time
 }
 
-type instanceEntry struct {
-	taskIDs    sets.Set[string]
-	lastAccess time.Time
-	// checkedAt is when the instance's tasks were last described successfully. The zero time means they never were,
-	// for example when the only task known is one this process created.
-	checkedAt time.Time
+type observedTask struct {
+	Task
+	// observed is set once the task's terminal metrics have been recorded, or deliberately skipped
+	observed bool
 }
 
 var _ Provider = (*DefaultProvider)(nil)
@@ -136,17 +139,11 @@ type DefaultProvider struct {
 	clk         clock.Clock
 	clusterName string
 
-	mu sync.Mutex
-	// tasks holds Karpenter's tasks by task ID. Terminal tasks are served from here; non-terminal ones are always
-	// re-read. Tasks Karpenter did not create are never stored.
-	tasks map[string]*entry
-	// instances indexes tasks by instance ID and records when each instance was last described
-	instances map[string]*instanceEntry
-	// unauthorized holds the real creates EC2 refused with UnauthorizedOperation, by image ID
-	unauthorized map[string]Denial
-	// describeDeniedAt is when DescribeReplaceRootVolumeTasks was last denied, or the zero time once it succeeds
+	// mu guards every read-modify-write of an instance's entry, which the cache's own lock doesn't make atomic
+	mu               sync.Mutex
+	instances        *cache.Cache
+	unauthorized     *cache.Cache
 	describeDeniedAt time.Time
-	lastGC           time.Time
 }
 
 func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string) *DefaultProvider {
@@ -155,10 +152,8 @@ func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock,
 		batcher:      batcher.NewDescribeReplaceRootVolumeTasksBatcher(ctx, ec2api),
 		clk:          clk,
 		clusterName:  clusterName,
-		tasks:        map[string]*entry{},
-		instances:    map[string]*instanceEntry{},
-		unauthorized: map[string]Denial{},
-		lastGC:       clk.Now(),
+		instances:    cache.New(cacheRetention, time.Hour),
+		unauthorized: cache.New(UnauthorizedTTL, time.Minute),
 	}
 }
 
@@ -166,11 +161,9 @@ func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock,
 func (p *DefaultProvider) Reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.tasks = map[string]*entry{}
-	p.instances = map[string]*instanceEntry{}
-	p.unauthorized = map[string]Denial{}
+	p.instances.Flush()
+	p.unauthorized.Flush()
 	p.describeDeniedAt = time.Time{}
-	p.lastGC = p.clk.Now()
 }
 
 func (p *DefaultProvider) Create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error) {
@@ -214,7 +207,7 @@ func (p *DefaultProvider) Create(ctx context.Context, instanceID, imageID, token
 		return nil, fmt.Errorf("creating replace root volume task, response has no task ID")
 	}
 	log.FromContext(ctx).WithValues("instance-id", instanceID, "image-id", imageID, "task-id", task.ID).V(1).Info("created replace root volume task")
-	p.store(task)
+	p.merge(instanceID, []Task{task}, time.Time{})
 	return lo.ToPtr(task), nil
 }
 
@@ -299,40 +292,34 @@ func (p *DefaultProvider) Latest(ctx context.Context, instanceID string, since t
 }
 
 // cachedAnswer returns the instance's latest task without calling EC2 when the cache can answer: the instance was
-// described at or after since, and its latest task is terminal or it had no task within noTaskTTL.
+// described at or after since, and its latest task is terminal, unfinished within unfinishedTaskRefresh, or absent
+// within noTaskTTL.
 func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Task, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.gc()
-	inst, ok := p.instances[instanceID]
-	if !ok || inst.checkedAt.IsZero() || inst.checkedAt.Before(since) {
+	e := p.entry(instanceID, false)
+	if e == nil || e.checkedAt.IsZero() || e.checkedAt.Before(since) {
 		return nil, false
 	}
-	inst.lastAccess = p.clk.Now()
-	task := p.latestLocked(inst)
-	switch {
+	switch task := e.latest(); {
 	case task == nil:
-		return nil, p.clk.Since(inst.checkedAt) < noTaskTTL
-	case task.Terminal():
+		return nil, p.clk.Since(e.checkedAt) < noTaskTTL
+	case task.Terminal() || p.clk.Since(e.checkedAt) < unfinishedTaskRefresh:
 		return task, true
-	default:
-		return nil, false
 	}
+	return nil, false
 }
 
 func (p *DefaultProvider) Cached(instanceID string) (*Task, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.gc()
-	inst, ok := p.instances[instanceID]
-	if !ok {
+	e := p.entry(instanceID, false)
+	if e == nil {
 		return nil, false
 	}
-	inst.lastAccess = p.clk.Now()
-	return p.latestLocked(inst), !inst.checkedAt.IsZero() || inst.taskIDs.Len() > 0
+	return e.latest(), !e.checkedAt.IsZero() || len(e.tasks) > 0
 }
 
-// describeDenied reports whether DescribeReplaceRootVolumeTasks was denied within describeDeniedBackoff.
 func (p *DefaultProvider) describeDenied() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -360,31 +347,15 @@ func (p *DefaultProvider) createError(imageID string, err error) error {
 }
 
 func (p *DefaultProvider) recordUnauthorized(imageID, action string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.unauthorized[imageID] = Denial{Action: action, At: p.clk.Now()}
+	p.unauthorized.SetDefault(imageID, Denial{Action: action, At: p.clk.Now()})
 }
 
 func (p *DefaultProvider) Unauthorized(imageID string) (Denial, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	d, ok := p.unauthorized[imageID]
-	if !ok {
+	v, ok := p.unauthorized.Get(imageID)
+	if !ok || p.clk.Since(v.(Denial).At) >= UnauthorizedTTL {
 		return Denial{}, false
 	}
-	if p.clk.Since(d.At) >= UnauthorizedTTL {
-		delete(p.unauthorized, imageID)
-		return Denial{}, false
-	}
-	return d, true
-}
-
-func (p *DefaultProvider) Failures(imageID string, since time.Time) int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return lo.CountBy(lo.Values(p.tasks), func(e *entry) bool {
-		return e.task.Ours() && e.task.Failed() && e.task.ImageID == imageID && completed(e.task).After(since)
-	})
+	return v.(Denial), true
 }
 
 // describe returns every task on the instance, ours or not, stores ours and records when the instance was checked.
@@ -407,17 +378,7 @@ func (p *DefaultProvider) describe(ctx context.Context, instanceID string) ([]*T
 		return nil, err
 	}
 	tasks := lo.Map(out.ReplaceRootVolumeTasks, func(t ec2types.ReplaceRootVolumeTask, _ int) *Task { return lo.ToPtr(newTask(t)) })
-	for _, task := range tasks {
-		if task.Ours() && task.ID != "" {
-			p.store(*task)
-		}
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.describeDeniedAt = time.Time{}
-	inst := p.instanceLocked(instanceID)
-	inst.checkedAt = checkedAt
-	inst.lastAccess = p.clk.Now()
+	p.merge(instanceID, lo.FilterMap(tasks, func(t *Task, _ int) (Task, bool) { return *t, t.Ours() && t.ID != "" }), checkedAt)
 	return tasks, nil
 }
 
@@ -432,90 +393,86 @@ func (p *DefaultProvider) describeForCreate(ctx context.Context, instanceID stri
 	return tasks, err
 }
 
-// instanceLocked returns the instance's cache entry, creating it if needed. It must be called with p.mu held.
-func (p *DefaultProvider) instanceLocked(instanceID string) *instanceEntry {
-	inst, ok := p.instances[instanceID]
-	if !ok {
-		inst = &instanceEntry{taskIDs: sets.New[string]()}
-		p.instances[instanceID] = inst
+// entry returns the instance's cache entry, creating it when create is set, and marks it read. It must be called with
+// p.mu held.
+func (p *DefaultProvider) entry(instanceID string, create bool) *instanceTasks {
+	v, ok := p.instances.Get(instanceID)
+	e, _ := v.(*instanceTasks)
+	if !ok || p.clk.Since(e.lastAccess) >= cacheRetention {
+		if !create {
+			return nil
+		}
+		e = &instanceTasks{}
 	}
-	return inst
+	e.lastAccess = p.clk.Now()
+	p.instances.SetDefault(instanceID, e)
+	return e
 }
 
-func (p *DefaultProvider) store(task Task) {
+// merge folds tasks into the instance's entry. It never drops a task, so a describe that started before a create can't
+// hide the created task. checkedAt only moves forward, so describes that finish out of order keep the newest; the zero
+// time, from Create, leaves it.
+func (p *DefaultProvider) merge(instanceID string, tasks []Task, checkedAt time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.gc()
-	e, ok := p.tasks[task.ID]
-	if !ok {
-		e = &entry{}
-		p.tasks[task.ID] = e
-	} else if e.task.Terminal() && !task.Terminal() {
-		// Terminal tasks never change, so a non-terminal read is stale
-		return
+	e := p.entry(instanceID, true)
+	if checkedAt.After(e.checkedAt) {
+		e.checkedAt = checkedAt
 	}
-	seenRunning := ok && !e.task.Terminal() && !e.task.Detached()
-	e.task = task
-	// A detached task is counted as soon as it is seen failing-detached, since Karpenter acts on it then and the
-	// NodeClaim, with the provider's interest in the task, is usually gone before EC2 fails it.
-	if (task.Terminal() || task.Detached()) && !e.observed {
-		e.observed = true
-		if seenRunning || p.clk.Since(completed(task)) <= metricsMaxAge {
-			observe(task)
-		}
+	if !checkedAt.IsZero() {
+		p.describeDeniedAt = time.Time{}
 	}
-	inst := p.instanceLocked(task.InstanceID)
-	inst.taskIDs.Insert(task.ID)
-	inst.lastAccess = p.clk.Now()
+	for _, task := range tasks {
+		p.put(e, task)
+	}
 }
 
-// cachedLatest returns a copy of the instance's cached task with the latest start time.
+// put stores the task in the entry, unless the entry already holds it terminal and the task isn't, and records its
+// metrics once. It must be called with p.mu held.
+func (p *DefaultProvider) put(e *instanceTasks, task Task) {
+	i := slices.IndexFunc(e.tasks, func(o observedTask) bool { return o.ID == task.ID })
+	if i < 0 {
+		e.tasks = append(e.tasks, observedTask{Task: task})
+		p.observeOnce(&e.tasks[len(e.tasks)-1], false)
+		return
+	}
+	o := &e.tasks[i]
+	if o.Terminal() && !task.Terminal() {
+		return
+	}
+	seenRunning := !o.Terminal() && !o.Detached()
+	o.Task = task
+	p.observeOnce(o, seenRunning)
+}
+
+// observeOnce records a finished task's metrics the first time it is seen finished, skipping tasks that finished long
+// before the provider first saw them. A detached task counts as soon as it is seen failing-detached, since Karpenter
+// acts on it then and the NodeClaim, with the provider's interest in the task, is usually gone before EC2 fails it.
+func (p *DefaultProvider) observeOnce(o *observedTask, seenRunning bool) {
+	if o.observed || (!o.Terminal() && !o.Detached()) {
+		return
+	}
+	o.observed = true
+	if seenRunning || p.clk.Since(completed(o.Task)) <= metricsMaxAge {
+		observe(o.Task)
+	}
+}
+
 func (p *DefaultProvider) cachedLatest(instanceID string) *Task {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.gc()
-	inst, ok := p.instances[instanceID]
-	if !ok {
-		return nil
-	}
-	inst.lastAccess = p.clk.Now()
-	return p.latestLocked(inst)
+	return p.entry(instanceID, false).latest()
 }
 
-// latestLocked returns a copy of the instance's cached task with the latest start time. It must be called with p.mu
-// held.
-func (p *DefaultProvider) latestLocked(inst *instanceEntry) *Task {
-	tasks := lo.FilterMap(inst.taskIDs.UnsortedList(), func(id string, _ int) (Task, bool) {
-		e, ok := p.tasks[id]
-		return lo.FromPtr(e).task, ok
-	})
-	if len(tasks) == 0 {
+// latest returns a copy of the task with the latest start time, or nil.
+func (e *instanceTasks) latest() *Task {
+	if e == nil || len(e.tasks) == 0 {
 		return nil
 	}
-	sort.Slice(tasks, func(i, j int) bool {
-		if !tasks[i].StartTime.Equal(tasks[j].StartTime) {
-			return tasks[i].StartTime.After(tasks[j].StartTime)
-		}
-		return tasks[i].ID > tasks[j].ID
+	latest := lo.MaxBy(e.tasks, func(a, b observedTask) bool {
+		return a.StartTime.After(b.StartTime) || (a.StartTime.Equal(b.StartTime) && a.ID > b.ID)
 	})
-	return lo.ToPtr(tasks[0])
-}
-
-// gc drops instances that have not been read or written within cacheRetention. It must be called with p.mu held.
-func (p *DefaultProvider) gc() {
-	if p.clk.Since(p.lastGC) < gcInterval {
-		return
-	}
-	p.lastGC = p.clk.Now()
-	for id, inst := range p.instances {
-		if p.clk.Since(inst.lastAccess) < cacheRetention {
-			continue
-		}
-		for taskID := range inst.taskIDs {
-			delete(p.tasks, taskID)
-		}
-		delete(p.instances, id)
-	}
+	return lo.ToPtr(latest.Task)
 }
 
 func observe(task Task) {
@@ -545,16 +502,12 @@ func (p *DefaultProvider) adopt(instanceID string, described []*Task, token stri
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	inst, ok := p.instances[instanceID]
-	if !ok {
+	e := p.entry(instanceID, false)
+	if e == nil {
 		return nil, false
 	}
-	for id := range inst.taskIDs {
-		if e, ok := p.tasks[id]; ok && e.task.Token == token {
-			return lo.ToPtr(e.task), true
-		}
-	}
-	return nil, false
+	o, ok := lo.Find(e.tasks, func(o observedTask) bool { return o.Token == token })
+	return lo.ToPtr(o.Task), ok
 }
 
 func newTask(t ec2types.ReplaceRootVolumeTask) Task {

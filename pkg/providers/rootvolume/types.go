@@ -105,7 +105,4 @@ type Provider interface {
 	Cached(instanceID string) (task *Task, known bool)
 	// Unauthorized returns the denial Create got toward imageID within the last UnauthorizedTTL, if any.
 	Unauthorized(imageID string) (Denial, bool)
-	// Failures returns Karpenter's failed tasks toward imageID that completed after since, across all instances. It
-	// only reads the cache.
-	Failures(imageID string, since time.Time) int
 }

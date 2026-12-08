@@ -244,6 +244,7 @@ var _ = Describe("Controller", func() {
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(launchImageID))
 
 		fakeEC2API.SetReplaceRootVolumeTaskState(id, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+		fakeClock.Step(rootvolume.PollInterval)
 		result = ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(result.RequeueAfter).To(BeZero())
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
@@ -259,6 +260,7 @@ var _ = Describe("Controller", func() {
 		Expect(result.RequeueAfter).To(Equal(rootvolume.PollInterval))
 
 		fakeEC2API.SetReplaceRootVolumeTaskState(id, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+		fakeClock.Step(rootvolume.PollInterval)
 		result = ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(result.RequeueAfter).To(BeZero())
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))

@@ -484,13 +484,17 @@ var _ = Describe("Latest", func() {
 		Expect(second).To(Equal(first))
 		Expect(describeCalls()).To(Equal(1))
 	})
-	It("should re-read a non-terminal task until it finishes", func() {
+	It("should re-read a non-terminal task until it finishes, at most every five seconds", func() {
 		id := putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
 		for i := 1; i <= 3; i++ {
 			task, err := provider.Latest(ctx, instanceID, time.Time{})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(task.State).To(Equal(ec2types.ReplaceRootVolumeTaskStateInProgress))
 			Expect(describeCalls()).To(Equal(i))
+			fakeClock.Step(4 * time.Second)
+			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(HaveField("State", ec2types.ReplaceRootVolumeTaskStateInProgress))
+			Expect(describeCalls()).To(Equal(i))
+			fakeClock.Step(time.Second)
 		}
 		fakeEC2API.SetReplaceRootVolumeTaskState(id, ec2types.ReplaceRootVolumeTaskStateSucceeded)
 		task, err := provider.Latest(ctx, instanceID, time.Time{})
@@ -507,6 +511,7 @@ var _ = Describe("Latest", func() {
 		task, err := provider.Latest(ctx, instanceID, time.Time{})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.Terminal()).To(BeFalse())
+		fakeClock.Step(5 * time.Second)
 		_, err = provider.Latest(ctx, instanceID, time.Time{})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(describeCalls()).To(Equal(2))
@@ -645,50 +650,6 @@ var _ = Describe("Latest", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task).ToNot(BeNil())
 		Expect(describeCalls()).To(Equal(2))
-	})
-})
-
-var _ = Describe("Failures", func() {
-	var imageID string
-	BeforeEach(func() {
-		imageID = fake.ImageID()
-	})
-	hydrate := func(instanceID string) {
-		GinkgoHelper()
-		_, err := provider.Latest(ctx, instanceID, time.Time{})
-		Expect(err).ToNot(HaveOccurred())
-	}
-
-	It("should count Karpenter's failed tasks toward the image that completed after since", func() {
-		since := fakeClock.Now().Add(-time.Hour)
-		cases := []struct {
-			image string
-			token string
-			state ec2types.ReplaceRootVolumeTaskState
-			start time.Time
-		}{
-			{imageID, "a", ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now().Add(-30 * time.Minute)},         // counted
-			{imageID, "b", ec2types.ReplaceRootVolumeTaskStateFailedDetached, fakeClock.Now().Add(-20 * time.Minute)}, // counted
-			{imageID, "c", ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-20 * time.Minute)},      // succeeded
-			{imageID, "d", ec2types.ReplaceRootVolumeTaskStateFailing, fakeClock.Now().Add(-20 * time.Minute)},        // not terminal
-			{imageID, "e", ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now().Add(-3 * time.Hour)},            // too old
-			{fake.ImageID(), "f", ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now().Add(-20 * time.Minute)},  // other image
-			{imageID, "", ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now().Add(-20 * time.Minute)},          // not ours
-		}
-		for _, c := range cases {
-			instanceID := fake.InstanceID()
-			putTask(instanceID, c.image, lo.Ternary(c.token == "", "", rootvolume.Token(c.token)), c.state, c.start)
-			hydrate(instanceID)
-		}
-		calls := describeCalls()
-		Expect(provider.Failures(imageID, since)).To(Equal(2))
-		Expect(provider.Failures(imageID, fakeClock.Now())).To(Equal(0))
-		Expect(describeCalls()).To(Equal(calls))
-	})
-	It("should only read the cache", func() {
-		putTask(fake.InstanceID(), imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now())
-		Expect(provider.Failures(imageID, fakeClock.Now().Add(-time.Hour))).To(Equal(0))
-		Expect(describeCalls()).To(Equal(0))
 	})
 })
 
