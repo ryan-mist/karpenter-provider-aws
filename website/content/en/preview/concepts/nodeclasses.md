@@ -1087,6 +1087,7 @@ The node checks compare the AMI with the running instance. When any check fails,
 - The AMI supports NitroTPM when the instance has it enabled (`InstanceNitroTPM`).
 - The AMI supports ENA when the instance has it enabled (`ENA`), and enhanced networking with the Intel 82599 VF interface when the instance has it enabled (`SriovNet`).
 - The AMI's boot mode matches the instance's current boot mode when the AMI sets it to `uefi` or `legacy-bios` (`BootMode`).
+- The AMI has the instance's billing information, such as `RunInstances` for Linux/UNIX on both (`UsageOperation`).
 - Karpenter's last replacement of the node's root volume, toward any AMI, didn't fail (`PreviousAttemptFailed`).
 
 {{% alert title="Note" color="primary" %}}

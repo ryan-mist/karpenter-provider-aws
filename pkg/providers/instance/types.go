@@ -58,6 +58,8 @@ type Instance struct {
 	// TpmSupport is set when NitroTPM is enabled on the instance.
 	TpmSupport   string
 	ProductCodes []string
+	// UsageOperation is the instance's billing code, such as RunInstances for Linux/UNIX.
+	UsageOperation string
 }
 
 type CapacityReservationDetails struct {
@@ -107,6 +109,7 @@ func NewInstance(ctx context.Context, instance ec2types.Instance) *Instance {
 		SriovNetSupport:            lo.FromPtr(instance.SriovNetSupport),
 		TpmSupport:                 lo.FromPtr(instance.TpmSupport),
 		ProductCodes:               productCodesFromInstance(instance),
+		UsageOperation:             lo.FromPtr(instance.UsageOperation),
 	}
 }
 

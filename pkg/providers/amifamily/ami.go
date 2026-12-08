@@ -220,6 +220,7 @@ func (p *DefaultProvider) amis(ctx context.Context, nodeClass *v1.EC2NodeClass) 
 						SriovNetSupport: lo.FromPtr(image.SriovNetSupport),
 						TpmSupport:      image.TpmSupport,
 						HasProductCodes: len(image.ProductCodes) > 0,
+						UsageOperation:  lo.FromPtr(image.UsageOperation),
 						RootSnapshotID:  rootSnapshotID(image),
 					}
 					if v, ok := images[reqsHash]; ok {

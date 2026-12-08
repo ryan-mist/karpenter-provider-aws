@@ -483,7 +483,7 @@ var _ = Describe("In-place AMI drift", func() {
 				cloudprovider.InPlaceGateNotAMIOnly, cloudprovider.InPlaceGateNoTargetAMI, cloudprovider.InPlaceGatePreviousAttemptFailed,
 				cloudprovider.InPlaceGateInstanceNotRunning, cloudprovider.InPlaceGateBareMetal, cloudprovider.InPlaceGateInstanceProductCodes,
 				cloudprovider.InPlaceGateInstanceNitroTPM, cloudprovider.InPlaceGateBootMode, cloudprovider.InPlaceGateENA,
-				cloudprovider.InPlaceGateSriovNet, cloudprovider.InPlaceGateTargetIsCurrentImage, cloudprovider.InPlaceGateRootVolumeDetached,
+				cloudprovider.InPlaceGateSriovNet, cloudprovider.InPlaceGateUsageOperation, cloudprovider.InPlaceGateTargetIsCurrentImage, cloudprovider.InPlaceGateRootVolumeDetached,
 				cloudprovider.InPlaceGateReplaceInstancePolicy,
 			}
 			reasons := []v1.InPlaceUpgradeReason{
@@ -616,6 +616,23 @@ var _ = Describe("In-place AMI drift", func() {
 				apply()
 				expectFallback(cloudprovider.InPlaceGateSriovNet)
 			})
+			It("should replace when the target AMI's billing information differs from the instance's", func() {
+				instance.UsageOperation = aws.String("RunInstances")
+				images[newStandardAMI].UsageOperation = aws.String("RunInstances:0010")
+				apply()
+				expectFallback(cloudprovider.InPlaceGateUsageOperation)
+			})
+			DescribeTable("should allow billing information EC2 accepts or that is unknown",
+				func(instanceCode, amiCode string) {
+					instance.UsageOperation = lo.EmptyableToPtr(instanceCode)
+					images[newStandardAMI].UsageOperation = lo.EmptyableToPtr(amiCode)
+					apply()
+					expectRebootNode()
+				},
+				Entry("matching", "RunInstances", "RunInstances"),
+				Entry("unknown on the instance", "", "RunInstances:0010"),
+				Entry("unknown on the AMI", "RunInstances", ""),
+			)
 			It("should swap in place when the kubelet's Kubernetes minor differs from the target AMI's", func() {
 				// The Kubernetes version isn't checked: the target AMI's version can't be known reliably before boot.
 				node.Status.NodeInfo.KubeletVersion = "v1.32.9"

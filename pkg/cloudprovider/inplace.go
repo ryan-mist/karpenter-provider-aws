@@ -49,6 +49,7 @@ const (
 	InPlaceGateBootMode              = "BootMode"
 	InPlaceGateENA                   = "ENA"
 	InPlaceGateSriovNet              = "SriovNet"
+	InPlaceGateUsageOperation        = "UsageOperation"
 	InPlaceGateTargetIsCurrentImage  = "TargetIsCurrentImage"
 	InPlaceGateRootVolumeDetached    = "RootVolumeDetached"
 	InPlaceGateReplaceInstancePolicy = "ReplaceInstancePolicy"
@@ -252,10 +253,7 @@ func (c *CloudProvider) imageAttributeGate(ctx context.Context, nodeClass *v1.EC
 		return "", err
 	}
 	switch {
-	// EC2 keeps the instance's boot mode. An AMI that requires uefi or legacy-bios must match it; uefi-preferred or
-	// an unset boot mode boots in the instance's current mode.
-	case (targetImage.BootMode == ec2types.BootModeValuesUefi || targetImage.BootMode == ec2types.BootModeValuesLegacyBios) &&
-		string(targetImage.BootMode) != string(inst.BootMode):
+	case bootModeConflicts(targetImage.BootMode, inst.BootMode):
 		return InPlaceGateBootMode, nil
 	// EC2 refuses to replace the root volume of a NitroTPM instance from an AMI without NitroTPM. Every other
 	// combination is allowed.
@@ -265,8 +263,23 @@ func (c *CloudProvider) imageAttributeGate(ctx context.Context, nodeClass *v1.EC
 		return InPlaceGateENA, nil
 	case inst.SriovNetSupport == sriovNetSupportSimple && targetImage.SriovNetSupport != sriovNetSupportSimple:
 		return InPlaceGateSriovNet, nil
+	case billingDiffers(targetImage.UsageOperation, inst.UsageOperation):
+		return InPlaceGateUsageOperation, nil
 	}
 	return "", nil
+}
+
+// bootModeConflicts reports whether EC2 refuses the image's boot mode for the instance. EC2 keeps the instance's boot
+// mode. An AMI that requires uefi or legacy-bios must match it; uefi-preferred or an unset boot mode boots in the
+// instance's current mode.
+func bootModeConflicts(image ec2types.BootModeValues, current ec2types.InstanceBootModeValues) bool {
+	return (image == ec2types.BootModeValuesUefi || image == ec2types.BootModeValuesLegacyBios) && string(image) != string(current)
+}
+
+// billingDiffers reports whether the image's billing code differs from the instance's, which EC2 refuses. A code
+// missing on either side is left to EC2, which refuses the create if they differ, and the drained node is replaced.
+func billingDiffers(image, inst string) bool {
+	return image != "" && inst != "" && image != inst
 }
 
 // imageAttributes reads the attributes status.amis doesn't carry from the AMI provider's cached list. A target missing
