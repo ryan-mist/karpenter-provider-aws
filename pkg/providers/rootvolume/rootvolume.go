@@ -51,7 +51,7 @@ const (
 	// is what cache hydration after a restart or leader change looks like.
 	metricsMaxAge = time.Hour
 	// noTaskTTL is how long the absence of a task is served from the cache. It only bounds how long a task created
-	// outside this process stays unseen, since Create and a Rebooting change both refresh the answer.
+	// outside this process stays unseen, since Replace and a Rebooting change both refresh the answer.
 	noTaskTTL = time.Hour
 	// describeDeniedBackoff is how long Latest stops describing after DescribeReplaceRootVolumeTasks was denied.
 	describeDeniedBackoff = 5 * time.Minute
@@ -72,7 +72,7 @@ func Token(operationID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// TaskConflictError is returned by Create on IncorrectInstanceState when no task carries the token. ActiveTaskID is the
+// TaskConflictError is returned by Replace on IncorrectInstanceState when no task carries the token. ActiveTaskID is the
 // unfinished task blocking the create, or empty for another instance state. It is retryable.
 type TaskConflictError struct {
 	InstanceID   string
@@ -100,22 +100,22 @@ var (
 	deterministicCreateErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
 )
 
-// RejectedError is returned by Create for an EC2 error a retry can't fix. Code is EC2's error code.
-type RejectedError struct {
+// rejectedError is an EC2 error a retry can't fix. Code is EC2's error code.
+type rejectedError struct {
 	Code string
 	err  error
 }
 
-func (e *RejectedError) Error() string { return e.err.Error() }
+func (e *rejectedError) Error() string { return e.err.Error() }
 
-func (e *RejectedError) Unwrap() error { return e.err }
+func (e *rejectedError) Unwrap() error { return e.err }
 
 // instanceTasks is an instance's cache entry. Expiry is decided on the injected clock from lastAccess; the cache's own
 // expiry only cleans up.
 type instanceTasks struct {
 	// tasks are Karpenter's tasks on the instance; others are never stored
 	tasks []observedTask
-	// checkedAt is when the tasks were last described successfully, zero if only Create has written them
+	// checkedAt is when the tasks were last described successfully, zero if only Replace has written them
 	checkedAt  time.Time
 	lastAccess time.Time
 }
@@ -161,10 +161,25 @@ func (p *DefaultProvider) Reset() {
 	p.describeDeniedAt = time.Time{}
 }
 
-func (p *DefaultProvider) Create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error) {
-	if token == "" {
-		return nil, fmt.Errorf("creating replace root volume task, token is empty")
+func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error) {
+	if operationID == "" {
+		return nil, fmt.Errorf("replacing root volume, operation ID is empty")
 	}
+	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("image-id", imageID, "operation-id", operationID))
+	task, err := p.create(ctx, instanceID, imageID, Token(operationID), tags)
+	if rejected, ok := lo.ErrorsAs[*rejectedError](err); ok {
+		log.FromContext(ctx).Error(err, "failed replacing root volume")
+		return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %s, %w", rejected.Code, err))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("replacing root volume, %w", err)
+	}
+	log.FromContext(ctx).V(1).WithValues("task-id", task.ID, "state", task.State).Info("replacing root volume")
+	return task, nil
+}
+
+// create replaces the instance's root volume for the operation whose Token is token, or adopts the task tagged with it.
+func (p *DefaultProvider) create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error) {
 	// Adopt first. The task may have been created by an earlier attempt whose result was never persisted, and it may
 	// already have finished, which a client token alone would not reveal.
 	tasks, err := p.describeForCreate(ctx, instanceID)
@@ -326,9 +341,9 @@ func (p *DefaultProvider) createError(imageID string, err error) error {
 	switch {
 	case code == awserrors.UnauthorizedOperationErrorCode:
 		p.recordUnauthorized(imageID, DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
-		return &RejectedError{Code: code, err: wrapped}
+		return &rejectedError{Code: code, err: wrapped}
 	case lo.Contains(deterministicCreateErrorCodes, code) || lo.SomeBy(deterministicCreateErrorCodePrefixes, func(p string) bool { return strings.HasPrefix(code, p) }):
-		return &RejectedError{Code: code, err: wrapped}
+		return &rejectedError{Code: code, err: wrapped}
 	case awserrors.IsNotFound(err):
 		return cloudprovider.NewNodeClaimNotFoundError(wrapped)
 	}
@@ -399,7 +414,7 @@ func (p *DefaultProvider) entry(instanceID string, create bool) *instanceTasks {
 
 // merge folds tasks into the instance's entry. It never drops a task, so a describe that started before a create can't
 // hide the created task. checkedAt only moves forward, so describes that finish out of order keep the newest; the zero
-// time, from Create, leaves it.
+// time, from Replace, leaves it.
 func (p *DefaultProvider) merge(instanceID string, tasks []Task, checkedAt time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

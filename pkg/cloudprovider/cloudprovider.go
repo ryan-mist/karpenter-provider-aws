@@ -345,9 +345,9 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	switch t := rv.task; {
 	case t.Detached():
 		return rebootFailed(InPlaceGateRootVolumeDetached, nil)
-	case t != nil && t.Token == rootvolume.Token(operationID) && t.Failed():
+	case t.Of(operationID) && t.Failed():
 		return rebootFailed(InPlaceGatePreviousAttemptFailed, nil)
-	case t != nil && t.Token == rootvolume.Token(operationID):
+	case t.Of(operationID):
 		return nil
 	}
 	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)

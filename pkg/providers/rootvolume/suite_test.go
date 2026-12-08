@@ -109,10 +109,10 @@ var _ = Describe("Token", func() {
 })
 
 var _ = Describe("DryRun", func() {
-	It("should ask with the same parameters as Create and return nil on DryRunOperation", func() {
+	It("should ask with the same parameters as Replace and return nil on DryRunOperation", func() {
 		tags := map[string]string{"karpenter.sh/nodepool": "default", "team": "a"}
 		Expect(provider.DryRun(ctx, "i-dryrun", "ami-target", tags)).To(Succeed())
-		Expect(provider.Create(ctx, "i-real", "ami-target", rootvolume.Token("op"), tags)).ToNot(BeNil())
+		Expect(provider.Replace(ctx, "i-real", "ami-target", "op", tags)).ToNot(BeNil())
 		inputs := []*ec2.CreateReplaceRootVolumeTaskInput{}
 		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.CalledWithInput.ForEach(func(i *ec2.CreateReplaceRootVolumeTaskInput) { inputs = append(inputs, i) })
 		Expect(inputs).To(HaveLen(2))
@@ -171,10 +171,9 @@ var _ = Describe("Unauthorized", func() {
 		_, ok := provider.Unauthorized("ami-1")
 		Expect(ok).To(BeFalse())
 		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
-		_, err := provider.Create(ctx, fake.InstanceID(), "ami-1", "token", nil)
-		rejected, ok := lo.ErrorsAs[*rootvolume.RejectedError](err)
-		Expect(ok).To(BeTrue())
-		Expect(rejected.Code).To(Equal("UnauthorizedOperation"))
+		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
+		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
+		Expect(err.Error()).To(ContainSubstring("replacing root volume, UnauthorizedOperation"))
 		denial, ok := provider.Unauthorized("ami-1")
 		Expect(ok).To(BeTrue())
 		Expect(denial).To(Equal(rootvolume.Denial{Action: "ec2:CreateTags", At: fakeClock.Now()}))
@@ -199,16 +198,17 @@ var _ = Describe("DeniedAction", func() {
 	})
 })
 
-var _ = Describe("Create", func() {
-	var instanceID, imageID, token string
+var _ = Describe("Replace", func() {
+	var instanceID, imageID, operationID, token string
 	BeforeEach(func() {
 		instanceID = fake.InstanceID()
 		imageID = fake.ImageID()
-		token = rootvolume.Token("operation-" + instanceID)
+		operationID = "operation-" + instanceID
+		token = rootvolume.Token(operationID)
 	})
 
-	It("should create a task that deletes the old root volume, with the token as client token and tag", func() {
-		task, err := provider.Create(ctx, instanceID, imageID, token, map[string]string{
+	It("should create a task that deletes the old root volume, with the operation's token as client token and tag", func() {
+		task, err := provider.Replace(ctx, instanceID, imageID, operationID, map[string]string{
 			"kubernetes.io/cluster/" + clusterName: "owned",
 			"eks:eks-cluster-name":                 clusterName,
 			"karpenter.sh/nodepool":                "default",
@@ -254,7 +254,7 @@ var _ = Describe("Create", func() {
 	DescribeTable("should adopt a task tagged with the token in any state without creating another",
 		func(state ec2types.ReplaceRootVolumeTaskState) {
 			id := putTask(instanceID, imageID, token, state, fakeClock.Now().Add(-time.Minute))
-			task, err := provider.Create(ctx, instanceID, imageID, token, nil)
+			task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(task.ID).To(Equal(id))
 			Expect(task.State).To(Equal(state))
@@ -271,15 +271,15 @@ var _ = Describe("Create", func() {
 	It("should not adopt a task with another token or no token", func() {
 		putTask(instanceID, imageID, rootvolume.Token("another-operation"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
 		putTask(instanceID, imageID, "", ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now().Add(-time.Hour))
-		task, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.Token).To(Equal(token))
 		Expect(createCalls()).To(Equal(1))
 	})
-	It("should create only once when called twice with the same token", func() {
-		first, err := provider.Create(ctx, instanceID, imageID, token, nil)
+	It("should create only once when called twice for the same operation", func() {
+		first, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
-		second, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		second, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(second.ID).To(Equal(first.ID))
 		Expect(createCalls()).To(Equal(1))
@@ -288,7 +288,7 @@ var _ = Describe("Create", func() {
 		id := putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
 		// The first describe returns nothing, as if the task were not listed yet; the second reads the fake's state
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.MultiOut.Add(&ec2.DescribeReplaceRootVolumeTasksOutput{})
-		task, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.ID).To(Equal(id))
 		Expect(createCalls()).To(Equal(1))
@@ -296,7 +296,7 @@ var _ = Describe("Create", func() {
 	})
 	It("should return a TaskConflictError naming the active task when another task is running", func() {
 		other := putTask(instanceID, fake.ImageID(), "", ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
-		_, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).To(HaveOccurred())
 		Expect(rootvolume.IsTaskConflictError(err)).To(BeTrue())
 		conflict, ok := lo.ErrorsAs[*rootvolume.TaskConflictError](err)
@@ -307,18 +307,17 @@ var _ = Describe("Create", func() {
 	})
 	It("should return a TaskConflictError without an active task for other incorrect instance states", func() {
 		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "IncorrectInstanceState", Message: "The instance is stopped"})
-		_, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(rootvolume.IsTaskConflictError(err)).To(BeTrue())
 		conflict, _ := lo.ErrorsAs[*rootvolume.TaskConflictError](err)
 		Expect(conflict.ActiveTaskID).To(BeEmpty())
 	})
-	DescribeTable("should reject errors a retry can't fix, naming EC2's code",
+	DescribeTable("should fail the reboot on errors a retry can't fix, naming EC2's code",
 		func(code string) {
 			fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: code, Message: "nope"})
-			_, err := provider.Create(ctx, instanceID, imageID, token, nil)
-			rejected, ok := lo.ErrorsAs[*rootvolume.RejectedError](err)
-			Expect(ok).To(BeTrue(), "expected a RejectedError, got %v", err)
-			Expect(rejected.Code).To(Equal(code))
+			_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "expected a NodeRebootFailedError, got %v", err)
+			Expect(err.Error()).To(HavePrefix("replacing root volume, " + code + ", "))
 			_, denied := provider.Unauthorized(imageID)
 			Expect(denied).To(Equal(code == "UnauthorizedOperation"))
 			Expect(describeCalls()).To(Equal(1))
@@ -334,16 +333,15 @@ var _ = Describe("Create", func() {
 	)
 	It("should report a terminated instance as not found", func() {
 		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"})
-		_, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(corecloudprovider.IsNodeClaimNotFoundError(err)).To(BeTrue())
 	})
 	DescribeTable("should leave errors a retry can fix to the caller",
 		func(err error) {
 			fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(err)
-			_, out := provider.Create(ctx, instanceID, imageID, token, nil)
+			_, out := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 			Expect(out).To(HaveOccurred())
-			_, rejected := lo.ErrorsAs[*rootvolume.RejectedError](out)
-			Expect(rejected).To(BeFalse())
+			Expect(corecloudprovider.IsNodeRebootFailedError(out)).To(BeFalse())
 			Expect(corecloudprovider.IsNodeClaimNotFoundError(out)).To(BeFalse())
 		},
 		Entry("throttling", &smithy.GenericAPIError{Code: "RequestLimitExceeded"}),
@@ -355,29 +353,29 @@ var _ = Describe("Create", func() {
 	)
 	It("should still create, with its client token, when the role can't describe tasks", func() {
 		fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
-		task, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(createCalls()).To(Equal(1))
 		// A retry adopts the task this process created without describing.
-		again, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		again, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(again.ID).To(Equal(task.ID))
 		Expect(createCalls()).To(Equal(1))
 	})
 	It("should not create when the adoption describe fails", func() {
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
-		_, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).To(HaveOccurred())
 		Expect(createCalls()).To(Equal(0))
 	})
-	It("should reject an empty token", func() {
-		_, err := provider.Create(ctx, instanceID, imageID, "", nil)
+	It("should reject an empty operation ID", func() {
+		_, err := provider.Replace(ctx, instanceID, imageID, "", nil)
 		Expect(err).To(HaveOccurred())
 		Expect(describeCalls()).To(Equal(0))
 		Expect(createCalls()).To(Equal(0))
 	})
 	It("should cache the created task so Latest returns it before EC2 lists it", func() {
-		created, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		created, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{})
 		latest, err := provider.Latest(ctx, instanceID, time.Time{})
@@ -400,7 +398,7 @@ var _ = Describe("Cached", func() {
 		Expect(known).To(BeTrue())
 		Expect(describeCalls()).To(Equal(calls))
 
-		created, err := provider.Create(ctx, "i-created", "ami-target", rootvolume.Token("op"), nil)
+		created, err := provider.Replace(ctx, "i-created", "ami-target", "op", nil)
 		Expect(err).ToNot(HaveOccurred())
 		task, known = provider.Cached("i-created")
 		Expect(known).To(BeTrue())
@@ -545,7 +543,7 @@ var _ = Describe("Latest", func() {
 		})
 		It("should replace the cached absence of a task with the task Karpenter creates", func() {
 			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(BeNil())
-			created, err := provider.Create(ctx, instanceID, imageID, rootvolume.Token("op"), nil)
+			created, err := provider.Replace(ctx, instanceID, imageID, "op", nil)
 			Expect(err).ToNot(HaveOccurred())
 			task, err := provider.Latest(ctx, instanceID, time.Time{})
 			Expect(err).ToNot(HaveOccurred())
@@ -601,7 +599,7 @@ var _ = Describe("Latest", func() {
 			Expect(describeCalls()).To(Equal(2))
 		})
 		It("should still return the task Karpenter created in this process", func() {
-			created, err := provider.Create(ctx, instanceID, imageID, rootvolume.Token("op"), nil)
+			created, err := provider.Replace(ctx, instanceID, imageID, "op", nil)
 			Expect(err).ToNot(HaveOccurred())
 			task, err := provider.Latest(ctx, instanceID, time.Time{})
 			Expect(err).ToNot(HaveOccurred())
@@ -652,15 +650,16 @@ var _ = Describe("Latest", func() {
 })
 
 var _ = Describe("Metrics", func() {
-	var instanceID, imageID, token string
+	var instanceID, imageID, operationID, token string
 	BeforeEach(func() {
 		instanceID = fake.InstanceID()
 		imageID = fake.ImageID()
-		token = rootvolume.Token("operation-" + instanceID)
+		operationID = "operation-" + instanceID
+		token = rootvolume.Token(operationID)
 	})
 
 	It("should observe a task once when it finishes", func() {
-		task, err := provider.Create(ctx, instanceID, imageID, token, nil)
+		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		_, err = provider.Latest(ctx, instanceID, time.Time{})
 		Expect(err).ToNot(HaveOccurred())
@@ -672,8 +671,8 @@ var _ = Describe("Metrics", func() {
 			_, err = provider.Latest(ctx, instanceID, time.Time{})
 			Expect(err).ToNot(HaveOccurred())
 		}
-		// a retried Create adopts the finished task and must not observe it again
-		_, err = provider.Create(ctx, instanceID, imageID, token, nil)
+		// a retried Replace adopts the finished task and must not observe it again
+		_, err = provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "succeeded"})
 		ExpectMetricHistogramSampleCountValue("karpenter_cloudprovider_root_volume_replacement_task_duration_seconds", 1, map[string]string{"outcome": "succeeded"})

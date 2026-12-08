@@ -47,6 +47,9 @@ const (
 
 func (t *Task) Ours() bool { return t != nil && t.Token != "" }
 
+// Of reports whether Karpenter created the task for the operation.
+func (t *Task) Of(operationID string) bool { return t != nil && t.Token == Token(operationID) }
+
 // Terminal returns whether the task has finished. Unknown states are not terminal.
 func (t *Task) Terminal() bool {
 	switch t.State {
@@ -79,12 +82,12 @@ type Denial struct {
 
 // Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches what it reads.
 type Provider interface {
-	// Create replaces the instance's root volume from imageID for the operation identified by token, or returns the
-	// instance's task tagged with token in any state. The task carries tags plus the cluster tag and TokenTagKey. A
-	// create a retry can't fix returns a *RejectedError, and a denial is remembered for Unauthorized. A terminated
-	// instance returns a NodeClaimNotFoundError.
-	Create(ctx context.Context, instanceID, imageID, token string, tags map[string]string) (*Task, error)
-	// DryRun dry runs Create's exact request; nil means allowed.
+	// Replace replaces the instance's root volume from imageID for the operation, or returns the instance's task of
+	// the operation in any state. The task carries tags plus the cluster tag and TokenTagKey, and EC2's client token
+	// is the operation's Token. An EC2 rejection a retry can't fix returns a NodeRebootFailedError naming EC2's error
+	// code, and a denial is remembered for Unauthorized. A terminated instance returns a NodeClaimNotFoundError.
+	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)
+	// DryRun dry runs Replace's exact request; nil means allowed.
 	DryRun(ctx context.Context, instanceID, imageID string, tags map[string]string) error
 	// DryRunDescribe dry runs DescribeReplaceRootVolumeTasks for the instance; nil means allowed.
 	DryRunDescribe(ctx context.Context, instanceID string) error
@@ -94,6 +97,6 @@ type Provider interface {
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
 	// Cached returns the instance's latest cached task, and whether this process described or created its tasks.
 	Cached(instanceID string) (task *Task, known bool)
-	// Unauthorized returns the denial Create got toward imageID within the last UnauthorizedTTL, if any.
+	// Unauthorized returns the denial Replace got toward imageID within the last UnauthorizedTTL, if any.
 	Unauthorized(imageID string) (Denial, bool)
 }

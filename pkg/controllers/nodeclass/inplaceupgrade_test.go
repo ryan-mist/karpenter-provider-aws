@@ -393,7 +393,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		refuseSwap := func(imageID, action string) {
 			GinkgoHelper()
 			awsEnv.EC2API.DenyReplaceRootVolumeTask(action)
-			_, err := rootVolumes.Create(ctx, "i-0123456789abcdef0", imageID, "refused", nil)
+			_, err := rootVolumes.Replace(ctx, "i-0123456789abcdef0", imageID, "refused", nil)
 			Expect(err).To(HaveOccurred())
 			awsEnv.EC2API.DenyReplaceRootVolumeTask("")
 		}

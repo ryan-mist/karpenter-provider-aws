@@ -248,7 +248,7 @@ var _ = Describe("In-place AMI drift", func() {
 	refuseSwap := func(imageID string) {
 		GinkgoHelper()
 		awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
-		_, err := rootVolumes.Create(ctx, fake.InstanceID(), imageID, "refused", nil)
+		_, err := rootVolumes.Replace(ctx, fake.InstanceID(), imageID, "refused", nil)
 		Expect(err).To(HaveOccurred())
 		awsEnv.EC2API.DenyReplaceRootVolumeTask("")
 		awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Reset()

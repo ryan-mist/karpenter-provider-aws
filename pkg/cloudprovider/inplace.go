@@ -22,7 +22,6 @@ import (
 
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/samber/lo"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -316,23 +315,12 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 	case e.gate != "":
 		return rebootFailed(e.gate, nil)
 	}
-	imageID := e.target.ID
-	token := rootvolume.Token(operationID)
-	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("image-id", imageID, "operation-id", operationID))
 	tags, err := utils.GetTags(nodeClass, nodeClaim, options.FromContext(ctx).ClusterName)
 	if err != nil {
 		return rebootFailed("InvalidTags", err)
 	}
-	task, err := c.rootVolumeProvider.Create(ctx, instanceID, imageID, token, tags)
-	if rejected, ok := lo.ErrorsAs[*rootvolume.RejectedError](err); ok {
-		log.FromContext(ctx).Error(err, "failed replacing root volume")
-		return rebootFailed(rejected.Code, err)
-	}
-	if err != nil {
-		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
-	}
-	log.FromContext(ctx).V(1).WithValues("task-id", task.ID, "state", task.State).Info("replacing root volume")
-	return nil
+	_, err = c.rootVolumeProvider.Replace(ctx, instanceID, e.target.ID, operationID, tags)
+	return err
 }
 
 // finishDriftRebootAfterPolicyChange issues a drift reboot that core committed while the EC2NodeClass used
