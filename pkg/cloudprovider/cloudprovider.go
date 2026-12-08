@@ -419,14 +419,6 @@ func (c *CloudProvider) replaceDriftStatus(ctx context.Context, nodeClaim *karpv
 	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: reason}, nil
 }
 
-func (c *CloudProvider) IsDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftReason, error) {
-	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
-	if err != nil || nodeClass == nil {
-		return "", err
-	}
-	return c.isNodeClassDrifted(ctx, nodeClaim, nodeClass)
-}
-
 // resolveDriftNodeClass returns the EC2NodeClass drift is evaluated against, or nil, which drift treats as not drifted,
 // when the NodeClaim has no NodePool label, the NodePool is gone or has no nodeClassRef, or the EC2NodeClass is gone or
 // terminating.

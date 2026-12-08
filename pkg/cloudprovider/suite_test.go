@@ -120,6 +120,12 @@ var _ = AfterSuite(func() {
 	Expect(env.Stop()).To(Succeed(), "Failed to stop environment")
 })
 
+// driftReason returns the reason GetDriftStatus reports, which is empty when the NodeClaim hasn't drifted.
+func driftReason(ctx context.Context, nodeClaim *karpv1.NodeClaim) (corecloudprovider.DriftReason, error) {
+	s, err := cloudProvider.GetDriftStatus(ctx, nodeClaim)
+	return s.Reason, err
+}
+
 var _ = BeforeEach(func() {
 	ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{ReservedCapacity: lo.ToPtr(true)}}))
 	ctx = options.ToContext(ctx, test.Options())
@@ -1374,19 +1380,19 @@ var _ = Describe("CloudProvider", func() {
 		})
 		It("should not fail if NodeClass does not exist", func() {
 			ExpectDeleted(ctx, env.Client, nodeClass)
-			drifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			drifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(drifted).To(BeEmpty())
 		})
 		It("should not fail if NodePool does not exist", func() {
 			ExpectDeleted(ctx, env.Client, nodePool)
-			drifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			drifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(drifted).To(BeEmpty())
 		})
 		It("should return drifted if the AMI is not valid", func() {
 			nodeClaim.Status.ImageID = fake.ImageID()
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.AMIDrift))
 		})
@@ -1403,7 +1409,7 @@ var _ = Describe("CloudProvider", func() {
 				v1.AnnotationEC2NodeClassHash: "abcdefghijkl",
 			})
 			ExpectApplied(ctx, env.Client, nodeClass)
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.NodeClassDrift))
 		})
@@ -1412,7 +1418,7 @@ var _ = Describe("CloudProvider", func() {
 			awsEnv.EC2API.DescribeInstancesBehavior.Output.Set(&ec2.DescribeInstancesOutput{
 				Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{instance}}},
 			})
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.SubnetDrift))
 		})
@@ -1420,11 +1426,11 @@ var _ = Describe("CloudProvider", func() {
 			awsEnv.SubnetCache.Flush()
 			nodeClass.Status.Subnets = []v1.Subnet{}
 			ExpectApplied(ctx, env.Client, nodeClass)
-			_, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			_, err := driftReason(ctx, nodeClaim)
 			Expect(err).To(HaveOccurred())
 		})
 		It("should not return drifted if the NodeClaim is valid", func() {
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(BeEmpty())
 		})
@@ -1433,7 +1439,7 @@ var _ = Describe("CloudProvider", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			// Instance is a reference to what we return in the GetInstances call
 			instance.SecurityGroups = []ec2types.GroupIdentifier{{GroupId: aws.String(fake.SecurityGroupID())}}
-			_, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			_, err := driftReason(ctx, nodeClaim)
 			Expect(err).To(HaveOccurred())
 		})
 		It("should return drifted if the instance security groups doesn't match the discovered values", func() {
@@ -1442,7 +1448,7 @@ var _ = Describe("CloudProvider", func() {
 			awsEnv.EC2API.DescribeInstancesBehavior.Output.Set(&ec2.DescribeInstancesOutput{
 				Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{instance}}},
 			})
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.SecurityGroupDrift))
 		})
@@ -1452,7 +1458,7 @@ var _ = Describe("CloudProvider", func() {
 			awsEnv.EC2API.DescribeInstancesBehavior.Output.Set(&ec2.DescribeInstancesOutput{
 				Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{instance}}},
 			})
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.SecurityGroupDrift))
 		})
@@ -1468,7 +1474,7 @@ var _ = Describe("CloudProvider", func() {
 				},
 			}
 			ExpectApplied(ctx, env.Client, nodeClass)
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.SecurityGroupDrift))
 		})
@@ -1495,12 +1501,12 @@ var _ = Describe("CloudProvider", func() {
 			}
 			setReservationID("cr-foo")
 			ExpectApplied(ctx, env.Client, nodeClass)
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(corecloudprovider.DriftReason("")))
 			setReservationID("cr-bar")
 			awsEnv.InstanceCache.Flush()
-			isDrifted, err = cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err = driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.CapacityReservationDrift))
 		})
@@ -1527,7 +1533,7 @@ var _ = Describe("CloudProvider", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 
 			// Populate instance cache
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(corecloudprovider.DriftReason("")))
 
@@ -1540,23 +1546,23 @@ var _ = Describe("CloudProvider", func() {
 			out.Reservations[0].Instances[0].CapacityReservationSpecification = nil
 			awsEnv.EC2API.DescribeInstancesBehavior.Output.Set(out)
 
-			isDrifted, err = cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err = driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(corecloudprovider.DriftReason("")))
 		})
 		It("should not return drifted if the security groups match", func() {
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(BeEmpty())
 		})
 		It("should error if the NodeClaim doesn't have the instance-type label", func() {
 			delete(nodeClaim.Labels, corev1.LabelInstanceTypeStable)
-			_, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			_, err := driftReason(ctx, nodeClaim)
 			Expect(err).To(HaveOccurred())
 		})
 		It("should error if the NodeClaim's instance type is unknown", func() {
 			nodeClaim.Labels[corev1.LabelInstanceTypeStable] = "unknown.large"
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).To(HaveOccurred())
 			Expect(isDrifted).To(BeEmpty())
 		})
@@ -1573,24 +1579,24 @@ var _ = Describe("CloudProvider", func() {
 
 			// An arm64 instance type running the arm64 AMI is not drifted
 			nodeClaim.Status.ImageID = armAMIID
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(BeEmpty())
 
 			// An arm64 instance type running the amd64 AMI is drifted
 			nodeClaim.Status.ImageID = amdAMIID
-			isDrifted, err = cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err = driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.AMIDrift))
 		})
 		It("should error if the NodeClaim doesn't have ImageID", func() {
 			nodeClaim.Status.ImageID = ""
-			_, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			_, err := driftReason(ctx, nodeClaim)
 			Expect(err).To(HaveOccurred())
 		})
 		It("should error drift if NodeClaim doesn't have provider id", func() {
 			nodeClaim.Status = karpv1.NodeClaimStatus{}
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).To(HaveOccurred())
 			Expect(isDrifted).To(BeEmpty())
 		})
@@ -1598,7 +1604,7 @@ var _ = Describe("CloudProvider", func() {
 			awsEnv.EC2API.DescribeInstancesBehavior.Output.Set(&ec2.DescribeInstancesOutput{
 				Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{}}},
 			})
-			_, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			_, err := driftReason(ctx, nodeClaim)
 			Expect(err).To(HaveOccurred())
 		})
 		It("should return drifted if the AMI no longer matches the existing NodeClaims instance type", func() {
@@ -1614,7 +1620,7 @@ var _ = Describe("CloudProvider", func() {
 			}
 			nodeClaim.Status.ImageID = armAMIID
 			ExpectApplied(ctx, env.Client, nodeClass)
-			isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+			isDrifted, err := driftReason(ctx, nodeClaim)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(isDrifted).To(Equal(cloudprovider.AMIDrift))
 		})
@@ -1700,7 +1706,7 @@ var _ = Describe("CloudProvider", func() {
 			DescribeTable("should return drifted if a statically drifted EC2NodeClass.Spec field is updated",
 				func(changes v1.EC2NodeClass) {
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-					isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+					isDrifted, err := driftReason(ctx, nodeClaim)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(isDrifted).To(BeEmpty())
 
@@ -1708,7 +1714,7 @@ var _ = Describe("CloudProvider", func() {
 					nodeClass.Annotations = lo.Assign(nodeClass.Annotations, map[string]string{v1.AnnotationEC2NodeClassHash: nodeClass.Hash(testCABundle)})
 
 					ExpectApplied(ctx, env.Client, nodeClass)
-					isDrifted, err = cloudProvider.IsDrifted(ctx, nodeClaim)
+					isDrifted, err = driftReason(ctx, nodeClaim)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(isDrifted).To(Equal(cloudprovider.NodeClassDrift))
 				},
@@ -1739,14 +1745,14 @@ var _ = Describe("CloudProvider", func() {
 				nodeClass.Annotations = lo.Assign(nodeClass.Annotations, map[string]string{v1.AnnotationEC2NodeClassHash: nodeClass.Hash(testCABundle)})
 
 				ExpectApplied(ctx, env.Client, nodeClass)
-				isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+				isDrifted, err := driftReason(ctx, nodeClaim)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(isDrifted).To(Equal(cloudprovider.NodeClassDrift))
 			})
 			DescribeTable("should not return drifted if dynamic fields are updated",
 				func(changes v1.EC2NodeClass) {
 					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-					isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+					isDrifted, err := driftReason(ctx, nodeClaim)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(isDrifted).To(BeEmpty())
 
@@ -1754,7 +1760,7 @@ var _ = Describe("CloudProvider", func() {
 					nodeClass.Annotations = lo.Assign(nodeClass.Annotations, map[string]string{v1.AnnotationEC2NodeClassHash: nodeClass.Hash(testCABundle)})
 
 					ExpectApplied(ctx, env.Client, nodeClass)
-					isDrifted, err = cloudProvider.IsDrifted(ctx, nodeClaim)
+					isDrifted, err = driftReason(ctx, nodeClaim)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(isDrifted).To(BeEmpty())
 				},
@@ -1773,7 +1779,7 @@ var _ = Describe("CloudProvider", func() {
 					"Test Key": "Test Value",
 				}
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-				isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+				isDrifted, err := driftReason(ctx, nodeClaim)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(isDrifted).To(BeEmpty())
 			})
@@ -1787,7 +1793,7 @@ var _ = Describe("CloudProvider", func() {
 					v1.AnnotationEC2NodeClassHashVersion: "test-hash-version-2",
 				}
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-				isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+				isDrifted, err := driftReason(ctx, nodeClaim)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(isDrifted).To(BeEmpty())
 			})
@@ -1804,7 +1810,7 @@ var _ = Describe("CloudProvider", func() {
 					"Test Key": "Test Value",
 				}
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-				isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+				isDrifted, err := driftReason(ctx, nodeClaim)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(isDrifted).To(BeEmpty())
 			})
@@ -1821,7 +1827,7 @@ var _ = Describe("CloudProvider", func() {
 					"Test Key": "Test Value",
 				}
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
-				isDrifted, err := cloudProvider.IsDrifted(ctx, nodeClaim)
+				isDrifted, err := driftReason(ctx, nodeClaim)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(isDrifted).To(BeEmpty())
 			})

@@ -401,14 +401,10 @@ var _ = Describe("In-place AMI drift", func() {
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			})
 		})
-		It("should return the same first reason as IsDrifted for other drift on a ReplaceInstance EC2NodeClass", func() {
+		It("should report AMI drift first for other drift on a ReplaceInstance EC2NodeClass", func() {
 			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
 			instance.SubnetId = aws.String(fake.SubnetID())
 			apply()
-			reason, err := provider.IsDrifted(ctx, nodeClaim)
-			Expect(err).ToNot(HaveOccurred())
-			// IsDrifted reports AMI drift first.
-			Expect(reason).To(Equal(cloudprovider.AMIDrift))
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 		})
 		It("should reboot to resolve AMI-only drift when every gate passes", func() {

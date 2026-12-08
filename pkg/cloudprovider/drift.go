@@ -48,7 +48,7 @@ func (c *CloudProvider) isNodeClassDrifted(ctx context.Context, nodeClaim *karpv
 	return lo.FirstOrEmpty(reasons), err
 }
 
-// driftReasons returns the NodeClaim's drift reasons in the order IsDrifted reports them, judged against imageID, and
+// driftReasons returns the NodeClaim's drift reasons in the order isNodeClassDrifted reports them, judged against imageID, and
 // the AMI a node of its instance type would launch with today. Static drift is returned alone. Unless all is set, AMI
 // drift is returned without checking the instance.
 func (c *CloudProvider) driftReasons(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, imageID string, all bool) ([]cloudprovider.DriftReason, *v1.AMI, error) {
