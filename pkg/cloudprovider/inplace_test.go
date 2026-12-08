@@ -493,7 +493,10 @@ var _ = Describe("In-place AMI drift", func() {
 					target(newStandardAMI).InPlaceUpgrade = checksIncomplete()
 					apply()
 					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
-					Expect(drainEvents()).To(ConsistOf(And(ContainSubstring("Normal InPlaceUpgradeFallback"), ContainSubstring(string(v1.InPlaceUpgradeReasonChecksIncomplete)))))
+					Expect(drainEvents()).To(ConsistOf(And(
+						ContainSubstring("Normal InPlaceUpgradeFallback"),
+						ContainSubstring("with %s: ChecksIncomplete (checking the root snapshot's permissions failed)", newStandardAMI),
+					)))
 					driftStatus()
 					Expect(drainEvents()).To(BeEmpty())
 				})
@@ -869,7 +872,8 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "expected NodeRebootFailedError, got %v", err)
 			Expect(err.Error()).To(ContainSubstring(cause))
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
-			Expect(drainEvents()).To(ContainElement(And(ContainSubstring("Warning InPlaceUpgradeRebootFailed"), ContainSubstring(cause))))
+			// Core's RebootFailed event carries the cause.
+			Expect(drainEvents()).To(BeEmpty())
 		}
 		BeforeEach(func() {
 			nodeClaim = drifted(nodeClaim)

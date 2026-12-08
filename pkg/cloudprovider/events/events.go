@@ -16,10 +16,10 @@ package events
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/events"
 )
@@ -74,33 +74,20 @@ func NodePoolZonalShiftCleared(nodePool *karpv1.NodePool, zoneName, zoneID strin
 	}
 }
 
-// NodeClaimInPlaceUpgradeFallback is emitted when a NodeClaim with AMI drift on a ReplaceRootVolume EC2NodeClass is
-// replaced instead of having its root volume replaced in place. gate names the check that failed.
-func NodeClaimInPlaceUpgradeFallback(nodeClaim *karpv1.NodeClaim, gate string) events.Event {
+// NodeClaimInPlaceUpgradeFallback is emitted when a NodeClaim with AMI drift on a ReplaceRootVolume EC2NodeClass will
+// be replaced instead of having its root volume replaced. cause names the check that failed. It repeats at most hourly
+// while disruption budgets hold the node.
+func NodeClaimInPlaceUpgradeFallback(nodeClaim *karpv1.NodeClaim, amiID, cause string) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClaim,
 		Type:           corev1.EventTypeNormal,
 		Reason:         "InPlaceUpgradeFallback",
-		Message:        fmt.Sprintf("Replacing the node instead of its root volume, in-place check %s failed", gate),
-		DedupeValues:   []string{string(nodeClaim.UID), gate},
+		Message:        fmt.Sprintf("Node will be replaced instead of replacing its root volume with %s: %s", lo.Ternary(amiID != "", amiID, "no target AMI"), cause),
+		DedupeValues:   []string{string(nodeClaim.UID), amiID, cause},
+		DedupeTimeout:  time.Hour,
 	}
 }
 
-// NodeClaimInPlaceUpgradeRebootFailed is emitted when a drift reboot on a ReplaceRootVolume EC2NodeClass is failed,
-// so the drained node is replaced, because its root volume can't be replaced. cause names the failed gate or EC2's
-// error code.
-func NodeClaimInPlaceUpgradeRebootFailed(nodeClaim *karpv1.NodeClaim, cause string) events.Event {
-	return events.Event{
-		InvolvedObject: nodeClaim,
-		Type:           corev1.EventTypeWarning,
-		Reason:         "InPlaceUpgradeRebootFailed",
-		Message:        fmt.Sprintf("Replacing the node instead of its root volume, %s when the reboot was issued", cause),
-		DedupeValues:   []string{string(nodeClaim.UID), cause},
-	}
-}
-
-// NodeClaimRootVolumeReplacementDetached is emitted when Karpenter replaces or deletes a NodeClaim whose replace root
-// volume task detached the root volume, failing-detached or failed-detached, leaving the instance unreachable.
 func NodeClaimRootVolumeReplacementDetached(nodeClaim *karpv1.NodeClaim, taskID string) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClaim,
@@ -108,17 +95,5 @@ func NodeClaimRootVolumeReplacementDetached(nodeClaim *karpv1.NodeClaim, taskID 
 		Reason:         "RootVolumeReplacementDetached",
 		Message:        fmt.Sprintf("Replace root volume task %s left the instance without a root volume, replacing the node", taskID),
 		DedupeValues:   []string{string(nodeClaim.UID), taskID},
-	}
-}
-
-// EC2NodeClassInPlaceUpgradeIncomplete is emitted when nodes on an EC2NodeClass are replaced because the in-place
-// checks for an AMI couldn't complete within the grace period. message names the check.
-func EC2NodeClassInPlaceUpgradeIncomplete(nodeClass client.Object, amiID, message string) events.Event {
-	return events.Event{
-		InvolvedObject: nodeClass,
-		Type:           corev1.EventTypeWarning,
-		Reason:         "InPlaceUpgradeIncomplete",
-		Message:        fmt.Sprintf("In-place upgrade checks for AMI %s couldn't complete (%s), replacing drifted nodes instead", amiID, lo.Ternary(message != "", message, "unknown check")),
-		DedupeValues:   []string{string(nodeClass.GetUID()), amiID, message},
 	}
 }

@@ -1080,7 +1080,7 @@ The AMI checks are reported per AMI in [`status.amis`]({{< ref "#statusamis" >}}
 - The account can create a volume from the AMI's root snapshot (`SnapshotNotReadable`). AMIs shared from another account need their snapshots shared too: launch permission on the AMI is not enough.
 - The controller is authorized to make the calls the replacement needs (`Unauthorized`). See [Permissions](#permissions).
 
-The node checks compare the AMI with the running instance. When one fails, Karpenter replaces the node and records an `InPlaceUpgradeFallback` event on the NodeClaim naming the check:
+The node checks compare the AMI with the running instance. When any check fails, Karpenter replaces the node and records an `InPlaceUpgradeFallback` event on the NodeClaim naming the target AMI and the check, at most hourly per check:
 
 - The instance is running (`InstanceNotRunning`) and isn't bare metal (`BareMetal`).
 - The instance has no AWS Marketplace product codes (`InstanceProductCodes`).
@@ -1095,8 +1095,8 @@ Aliases resolve to AMIs for your cluster's Kubernetes version, so they never mov
 With `amiSelectorTerms`, don't select an AMI with an older Kubernetes minor version than your nodes run; use `ReplaceInstance` for that change.
 {{% /alert %}}
 
-While an AMI's checks haven't run yet or couldn't complete, for example because EC2 throttled a call, drifted nodes wait.
-If the checks are still incomplete after 15 minutes, Karpenter replaces the nodes and records an `InPlaceUpgradeIncomplete` event on the EC2NodeClass naming the check.
+While an AMI's checks haven't run yet or couldn't complete (`Unknown`), for example because EC2 throttled a call, drifted nodes wait.
+If they still can't complete after 15 minutes, the AMI reports `ChecksIncomplete` in [`status.amis`]({{< ref "#statusamis" >}}) with a `message` naming the check, and drifted nodes are replaced.
 Nodes in an availability zone with an active zonal shift also wait.
 
 ### What happens during the replacement
@@ -1104,7 +1104,7 @@ Nodes in an availability zone with an active zonal shift also wait.
 Karpenter drains the node, then checks again before starting the replacement, since the EC2NodeClass or the instance may have changed during the drain:
 
 - When the node is no longer drifted, for example because the EC2NodeClass was reverted, Karpenter reboots it without replacing the root volume.
-- When the node is still drifted but its root volume can't be replaced, because a check now fails, the policy was switched to `ReplaceInstance`, or EC2 rejects the replacement, the reboot fails and Karpenter replaces the drained node. The NodeClaim gets an `InPlaceUpgradeRebootFailed` event naming the cause.
+- When the node is still drifted but its root volume can't be replaced, because a check now fails, the policy was switched to `ReplaceInstance`, or EC2 rejects the replacement, the reboot fails and Karpenter replaces the drained node. The NodeClaim's `RebootFailed` event names the cause after `replacing root volume`.
 
 Once the replacement starts, the node counts against the `Drifted` [disruption budget]({{<ref "./disruption#nodepool-disruption-budgets" >}}) until it is initialized again, and Karpenter doesn't consider it for drift until the replacement's outcome is known: the NodeClaim keeps its `Drifted` condition and no other disruption is started for it while EC2 reports the replace root volume task as unfinished, however long that takes.
 When the replacement succeeds, Karpenter updates the NodeClaim's `status.imageID` to the new AMI and deletes the replaced root volume.
@@ -2014,7 +2014,7 @@ status:
 
 [`status.amis`]({{< ref "#statusamis" >}}) contains the resolved `id`, `name`, `requirements`, and the `deprecated` status of either the default AMIs for the [`spec.amiFamily`]({{< ref "#specamifamily" >}}) or the AMIs selected by the [`spec.amiSelectorTerms`]({{< ref "#specamiselectorterms" >}}) if this field is specified. The `deprecated` status will be shown for resolved AMIs that are deprecated.
 
-When [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume` and the `RebootForDrift` feature gate is enabled, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which. `Unauthorized` means the controller isn't authorized to make a call the replacement needs, and `message` names the call.
+When [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume` and the `RebootForDrift` feature gate is enabled, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which; after 15 minutes it becomes `ChecksIncomplete`. `Unauthorized` means the controller isn't authorized to make a call the replacement needs, and `message` names the call.
 
 ```yaml
 status:

@@ -151,10 +151,18 @@ func (r rootVolumeTask) image(nodeClaim *karpv1.NodeClaim, reboot bool) (string,
 type inPlaceEvaluation struct {
 	// reasons holds every drift reason, with AMIDrift last. It is empty when the NodeClaim has not drifted.
 	reasons []cloudprovider.DriftReason
-	// target is the AMI the node would move to. It is set when AMI drift is the only drift.
+	// target is the AMI a node of the instance type would launch with today, or nil when none is compatible
 	target *v1.AMI
 	// gate names the check that rules out an in-place replacement. It is empty when the node can move in place.
 	gate string
+}
+
+// cause is the gate, with the target's status message when the gate is the target's status reason.
+func (e inPlaceEvaluation) cause() string {
+	if e.target == nil || e.target.InPlaceUpgrade == nil || e.target.InPlaceUpgrade.Message == "" || string(e.target.InPlaceUpgrade.Reason) != e.gate {
+		return e.gate
+	}
+	return fmt.Sprintf("%s (%s)", e.gate, e.target.InPlaceUpgrade.Message)
 }
 
 func (e inPlaceEvaluation) amiOnly() bool {
@@ -177,7 +185,7 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 		return cloudprovider.DriftStatus{}, fmt.Errorf("in-place upgrade checks for ami %s couldn't complete (%s)", e.target.ID, e.target.InPlaceUpgrade.Message)
 	}
 	if lo.Contains(e.reasons, AMIDrift) {
-		c.recorder.Publish(cloudproviderevents.NodeClaimInPlaceUpgradeFallback(nodeClaim, e.gate))
+		c.recorder.Publish(cloudproviderevents.NodeClaimInPlaceUpgradeFallback(nodeClaim, lo.FromPtr(e.target).ID, e.cause()))
 	}
 	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: e.reasons[0]}, nil
 }
@@ -203,7 +211,7 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 		return inPlaceEvaluation{}, err
 	}
 	// AMIDrift goes last, so a NodeClaim with other drift reports the other reason.
-	e := inPlaceEvaluation{reasons: reasons}
+	e := inPlaceEvaluation{reasons: reasons, target: target}
 	if lo.Contains(reasons, AMIDrift) {
 		e.reasons = append(lo.Without(reasons, AMIDrift), AMIDrift)
 	}
@@ -222,7 +230,6 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 		e.gate = InPlaceGatePreviousAttemptFailed
 		return e, nil
 	}
-	e.target = target
 	inst, err := c.getInstance(ctx, nodeClaim.Status.ProviderID)
 	if err != nil {
 		return inPlaceEvaluation{}, err
@@ -334,19 +341,19 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 		// The drift resolved itself after the commit, for example because the EC2NodeClass was reverted.
 		return c.instanceProvider.Reboot(ctx, instanceID, operationID)
 	case e.gate != "":
-		return c.failReboot(nodeClaim, e.gate, nil)
+		return rebootFailed(e.gate, nil)
 	}
 	imageID := e.target.ID
 	token := rootvolume.Token(operationID)
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("image-id", imageID, "operation-id", operationID))
 	tags, err := utils.GetTags(nodeClass, nodeClaim, options.FromContext(ctx).ClusterName)
 	if err != nil {
-		return c.failReboot(nodeClaim, "InvalidTags", err)
+		return rebootFailed("InvalidTags", err)
 	}
 	task, err := c.rootVolumeProvider.Create(ctx, instanceID, imageID, token, tags)
 	if rejected, ok := lo.ErrorsAs[*rootvolume.RejectedError](err); ok {
 		log.FromContext(ctx).Error(err, "failed replacing root volume")
-		return c.failReboot(nodeClaim, rejected.Code, err)
+		return rebootFailed(rejected.Code, err)
 	}
 	if err != nil {
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
@@ -365,15 +372,14 @@ func (c *CloudProvider) finishDriftRebootAfterPolicyChange(ctx context.Context, 
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}
 	if s.Action == cloudprovider.ReplaceNode {
-		return c.failReboot(nodeClaim, InPlaceGateReplaceInstancePolicy, nil)
+		return rebootFailed(InPlaceGateReplaceInstancePolicy, nil)
 	}
 	return c.instanceProvider.Reboot(ctx, instanceID, operationID)
 }
 
-// failReboot fails a drift reboot whose root volume can't be replaced, so core replaces the drained node. cause names
-// the failed gate or EC2's error code.
-func (c *CloudProvider) failReboot(nodeClaim *karpv1.NodeClaim, cause string, err error) error {
-	c.recorder.Publish(cloudproviderevents.NodeClaimInPlaceUpgradeRebootFailed(nodeClaim, cause))
+// rebootFailed fails a drift reboot whose root volume can't be replaced, so core replaces the drained node and reports
+// the cause, a failed gate or EC2's error code, in its RebootFailed event.
+func rebootFailed(cause string, err error) error {
 	if err == nil {
 		return cloudprovider.NewNodeRebootFailedError(fmt.Errorf("%s, %s", rootVolumeReplacementOperationPrefix, cause))
 	}
