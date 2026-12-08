@@ -295,11 +295,10 @@ func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2No
 	return image, nil
 }
 
-// isBareMetal reports whether EC2 refuses root volume replacement for the instance type. Mac bare metal is the
-// only bare metal EC2 supports.
+// isBareMetal reports whether EC2 refuses root volume replacement for the instance type. The SDK has no enum for it;
+// bare metal is only a DescribeInstanceTypes field, and every bare metal type has ".metal" in its name.
 func isBareMetal(instanceType ec2types.InstanceType) bool {
-	name := string(instanceType)
-	return strings.Contains(name, ".metal") && !strings.HasPrefix(name, "mac")
+	return strings.Contains(string(instanceType), ".metal")
 }
 
 // replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. No
