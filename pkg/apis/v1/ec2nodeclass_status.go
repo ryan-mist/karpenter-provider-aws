@@ -78,7 +78,54 @@ type AMI struct {
 	// Requirements of the AMI to be utilized on an instance type
 	// +required
 	Requirements []corev1.NodeSelectorRequirement `json:"requirements"`
+	// InPlaceUpgrade reports whether nodes can move to this AMI by replacing their root volume in place.
+	// Set only when amiDriftPolicy is ReplaceRootVolume.
+	// +optional
+	InPlaceUpgrade *InPlaceUpgrade `json:"inPlaceUpgrade,omitempty" hash:"ignore"`
 }
+
+// InPlaceUpgrade is the result of the AMI checks for an in-place root volume replacement.
+type InPlaceUpgrade struct {
+	// Supported is true when nodes can move to this AMI in place, subject to per-node checks.
+	// +required
+	Supported bool `json:"supported"`
+	// Reason names the check that failed when Supported is false.
+	// +optional
+	Reason InPlaceUpgradeReason `json:"reason,omitempty"`
+	// Message describes the failed check or denied call when Reason is Unknown, ChecksIncomplete or Unauthorized, and
+	// names EC2's error when a root volume replacement found the root snapshot unreadable.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// LastTransitionTime is when Supported or Reason last changed. An Unknown result becomes ChecksIncomplete, and
+	// nodes are replaced, 15 minutes after this time.
+	// +optional
+	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
+}
+
+// InPlaceUpgradeReason names the AMI check that failed. It has no enum validation so a newer controller can write a
+// new reason against an older CRD.
+type InPlaceUpgradeReason string
+
+const (
+	// InPlaceUpgradeReasonUnsupportedAMIFamily is set for Windows and Custom AMI families. Windows takes a long first
+	// boot on a fresh root, and Karpenter can't tell which OS a Custom AMI carries.
+	InPlaceUpgradeReasonUnsupportedAMIFamily InPlaceUpgradeReason = "UnsupportedAMIFamily"
+	// InPlaceUpgradeReasonProductCodes is set when the AMI carries Marketplace product codes.
+	InPlaceUpgradeReasonProductCodes InPlaceUpgradeReason = "ProductCodes"
+	// InPlaceUpgradeReasonSnapshotNotReadable is set when the account can't create a volume from the AMI's root
+	// snapshot, or the AMI has no EBS root snapshot. Without ec2:DescribeSnapshots it is learned from the first
+	// replacement EC2 fails with InvalidSnapshot.NotFound.
+	InPlaceUpgradeReasonSnapshotNotReadable InPlaceUpgradeReason = "SnapshotNotReadable"
+	// InPlaceUpgradeReasonUnauthorized is set when the controller isn't authorized to make a call the replacement
+	// needs. Message names the denied call.
+	InPlaceUpgradeReasonUnauthorized InPlaceUpgradeReason = "Unauthorized"
+	// InPlaceUpgradeReasonUnknown is set when a check couldn't complete. Nodes wait for a grace period before being
+	// replaced.
+	InPlaceUpgradeReasonUnknown InPlaceUpgradeReason = "Unknown"
+	// InPlaceUpgradeReasonChecksIncomplete is set when the checks stayed Unknown for the grace period. Nodes drifting
+	// to the AMI are replaced.
+	InPlaceUpgradeReasonChecksIncomplete InPlaceUpgradeReason = "ChecksIncomplete"
+)
 
 type CapacityReservation struct {
 	// The availability zone the capacity reservation is available in.

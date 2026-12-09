@@ -213,6 +213,15 @@ func (p *DefaultProvider) amis(ctx context.Context, nodeClass *v1.EC2NodeClass) 
 						CreationDate: lo.FromPtr(image.CreationDate),
 						Deprecated:   candidateDeprecated,
 						Requirements: reqs,
+
+						Platform:        image.Platform,
+						BootMode:        image.BootMode,
+						EnaSupport:      lo.FromPtr(image.EnaSupport),
+						SriovNetSupport: lo.FromPtr(image.SriovNetSupport),
+						TpmSupport:      image.TpmSupport,
+						HasProductCodes: len(image.ProductCodes) > 0,
+						UsageOperation:  lo.FromPtr(image.UsageOperation),
+						RootSnapshotID:  rootSnapshotID(image),
 					}
 					if v, ok := images[reqsHash]; ok {
 						if cmpResult := compareAMI(v, ami); cmpResult <= 0 {
@@ -269,4 +278,15 @@ func compareAMI(i, j AMI) int {
 	}
 	// If all attributes are are equal, both AMIs are exactly identical
 	return 0
+}
+
+// rootSnapshotID returns the snapshot behind the image's root device, or "" if the image has none.
+func rootSnapshotID(image ec2types.Image) string {
+	rootDevice := lo.FromPtr(image.RootDeviceName)
+	for _, bdm := range image.BlockDeviceMappings {
+		if lo.FromPtr(bdm.DeviceName) == rootDevice && bdm.Ebs != nil {
+			return lo.FromPtr(bdm.Ebs.SnapshotId)
+		}
+	}
+	return ""
 }

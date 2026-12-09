@@ -57,6 +57,17 @@ spec:
                 EC2NodeClassSpec is the top level specification for the AWS Karpenter Provider.
                 This will contain configuration necessary to launch instances in AWS.
               properties:
+                amiDriftPolicy:
+                  description: |-
+                    AMIDriftPolicy controls how Karpenter resolves AMI drift. ReplaceInstance, the default, replaces the node.
+                    ReplaceRootVolume replaces the instance's root volume from the new AMI in place, keeping instance store and data
+                    volumes, when AMI drift is the only drift and every in-place check passes; otherwise the node is replaced. It
+                    requires the RebootForDrift feature gate. Changing this field doesn't drift nodes. Replacing the root volume
+                    resets NitroTPM state, so anything sealed to the TPM, such as Bottlerocket TPM-backed storage encryption, is lost.
+                  enum:
+                    - ReplaceInstance
+                    - ReplaceRootVolume
+                  type: string
                 amiFamily:
                   description: |-
                     AMIFamily dictates the UserData format and default BlockDeviceMappings used when generating launch templates.
@@ -684,6 +695,31 @@ spec:
                       id:
                         description: ID of the AMI
                         type: string
+                      inPlaceUpgrade:
+                        description: |-
+                          InPlaceUpgrade reports whether nodes can move to this AMI by replacing their root volume in place.
+                          Set only when amiDriftPolicy is ReplaceRootVolume.
+                        properties:
+                          lastTransitionTime:
+                            description: |-
+                              LastTransitionTime is when Supported or Reason last changed. An Unknown result becomes ChecksIncomplete, and
+                              nodes are replaced, 15 minutes after this time.
+                            format: date-time
+                            type: string
+                          message:
+                            description: |-
+                              Message describes the failed check or denied call when Reason is Unknown, ChecksIncomplete or Unauthorized, and
+                              names EC2's error when a root volume replacement found the root snapshot unreadable.
+                            type: string
+                          reason:
+                            description: Reason names the check that failed when Supported is false.
+                            type: string
+                          supported:
+                            description: Supported is true when nodes can move to this AMI in place, subject to per-node checks.
+                            type: boolean
+                        required:
+                          - supported
+                        type: object
                       name:
                         description: Name of the AMI
                         type: string

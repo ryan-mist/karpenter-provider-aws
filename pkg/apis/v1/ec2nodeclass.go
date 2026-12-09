@@ -175,7 +175,23 @@ type EC2NodeClassSpec struct {
 	// CPUOptions defines the CPU options for the instance.
 	// +optional
 	CPUOptions *CPUOptions `json:"cpuOptions,omitempty"`
+	// AMIDriftPolicy controls how Karpenter resolves AMI drift. ReplaceInstance, the default, replaces the node.
+	// ReplaceRootVolume replaces the instance's root volume from the new AMI in place, keeping instance store and data
+	// volumes, when AMI drift is the only drift and every in-place check passes; otherwise the node is replaced. It
+	// requires the RebootForDrift feature gate. Changing this field doesn't drift nodes. Replacing the root volume
+	// resets NitroTPM state, so anything sealed to the TPM, such as Bottlerocket TPM-backed storage encryption, is lost.
+	// +kubebuilder:validation:Enum:={ReplaceInstance,ReplaceRootVolume}
+	// +optional
+	AMIDriftPolicy *AMIDriftPolicy `json:"amiDriftPolicy,omitempty" hash:"ignore"`
 }
+
+// AMIDriftPolicy controls how Karpenter resolves AMI drift.
+type AMIDriftPolicy string
+
+const (
+	AMIDriftPolicyReplaceInstance   AMIDriftPolicy = "ReplaceInstance"
+	AMIDriftPolicyReplaceRootVolume AMIDriftPolicy = "ReplaceRootVolume"
+)
 
 // SubnetSelectorTerm defines selection logic for a subnet used by Karpenter to launch nodes.
 // If multiple fields are used for selection, the requirements are ANDed.
@@ -575,6 +591,10 @@ func (in *EC2NodeClass) Hash(caBundle *string) string {
 		IgnoreZeroValue: true,
 		ZeroNil:         true,
 	})))
+}
+
+func (in *EC2NodeClass) ReplacesRootVolumeOnAMIDrift() bool {
+	return lo.FromPtr(in.Spec.AMIDriftPolicy) == AMIDriftPolicyReplaceRootVolume
 }
 
 func (in *EC2NodeClass) LegacyInstanceProfileName(clusterName, region string) string {

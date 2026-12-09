@@ -291,6 +291,91 @@ The AllowScopedDeletion Sid allows [TerminateInstances](https://docs.aws.amazon.
 }
 ```
 
+#### AllowScopedReplaceRootVolume
+
+The AllowScopedReplaceRootVolume Sid allows [CreateReplaceRootVolumeTask](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateReplaceRootVolumeTask.html) on instances that carry the same `kubernetes.io/cluster/${ClusterName}` and `karpenter.sh/nodepool` tags as AllowScopedDeletion, so Karpenter can only replace the root volume of instances it manages. Karpenter uses it to resolve AMI drift in place when an EC2NodeClass sets [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "../concepts/nodeclasses#specamidriftpolicy" >}}).
+
+Before draining a node for this, Karpenter makes the same call with `DryRun` set against a running instance of the EC2NodeClass, along with a `DryRun` call to DescribeReplaceRootVolumeTasks. If one of them is denied, the AMIs are reported in `status.amis[].inPlaceUpgrade` with reason `Unauthorized` and a message naming the denied call, and drifted nodes are replaced instead. A real call that EC2 denies fails that node's reboot, so it is replaced, and other nodes drifting to the same AMI are replaced instead of drained.
+
+```json
+{
+  "Sid": "AllowScopedReplaceRootVolume",
+  "Effect": "Allow",
+  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:*:instance/*",
+  "Action": "ec2:CreateReplaceRootVolumeTask",
+  "Condition": {
+    "StringEquals": {
+      "aws:ResourceTag/kubernetes.io/cluster/${ClusterName}": "owned"
+    },
+    "StringLike": {
+      "aws:ResourceTag/karpenter.sh/nodepool": "*"
+    }
+  }
+}
+```
+
+#### AllowReplaceRootVolumeResources
+
+The AllowReplaceRootVolumeResources Sid allows CreateReplaceRootVolumeTask on the other resources the request names: the AMI and its snapshot that the replacement volume is restored from, and the volumes involved. The volumes don't exist before the call, so they can't carry a tag condition. The image resource allows any AMI, like AllowScopedEC2InstanceAccessActions does for `RunInstances`; you can narrow it with an `ec2:Owner` condition.
+
+```json
+{
+  "Sid": "AllowReplaceRootVolumeResources",
+  "Effect": "Allow",
+  "Resource": [
+    "arn:${AWS::Partition}:ec2:${AWS::Region}::image/*",
+    "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*",
+    "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+  ],
+  "Action": "ec2:CreateReplaceRootVolumeTask"
+}
+```
+
+#### AllowScopedReplaceRootVolumeTaskWithTags
+
+The AllowScopedReplaceRootVolumeTaskWithTags Sid allows CreateReplaceRootVolumeTask to create the replace root volume task only when the request tags it like the instances Karpenter launches. Karpenter tags each task with `kubernetes.io/cluster/${ClusterName}`, `eks:eks-cluster-name`, `karpenter.sh/nodepool`, `karpenter.k8s.aws/ec2nodeclass` and the EC2NodeClass `spec.tags`, plus a `karpenter.k8s.aws/replace-root-volume-token` tag it uses to recognize its own tasks.
+
+```json
+{
+  "Sid": "AllowScopedReplaceRootVolumeTaskWithTags",
+  "Effect": "Allow",
+  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+  "Action": "ec2:CreateReplaceRootVolumeTask",
+  "Condition": {
+    "StringEquals": {
+      "aws:RequestTag/kubernetes.io/cluster/${ClusterName}": "owned",
+      "aws:RequestTag/eks:eks-cluster-name": "${ClusterName}"
+    },
+    "StringLike": {
+      "aws:RequestTag/karpenter.sh/nodepool": "*"
+    }
+  }
+}
+```
+
+#### AllowScopedReplaceRootVolumeTaskTagging
+
+The AllowScopedReplaceRootVolumeTaskTagging Sid allows [CreateTags](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateTags.html) on replace root volume tasks only as part of CreateReplaceRootVolumeTask, with the same request tags as AllowScopedReplaceRootVolumeTaskWithTags.
+
+```json
+{
+  "Sid": "AllowScopedReplaceRootVolumeTaskTagging",
+  "Effect": "Allow",
+  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+  "Action": "ec2:CreateTags",
+  "Condition": {
+    "StringEquals": {
+      "aws:RequestTag/kubernetes.io/cluster/${ClusterName}": "owned",
+      "aws:RequestTag/eks:eks-cluster-name": "${ClusterName}",
+      "ec2:CreateAction": "CreateReplaceRootVolumeTask"
+    },
+    "StringLike": {
+      "aws:RequestTag/karpenter.sh/nodepool": "*"
+    }
+  }
+}
+```
+
 ### KarpenterControllerIAMIntegrationPolicy
 
 The `IAMIntegrationPolicy` manages IAM instance profile operations. Given a cluster name of `bob-karpenter-demo`, this policy would be named: `KarpenterControllerIAMIntegrationPolicy-bob-karpenter-demo`
@@ -536,8 +621,9 @@ ResourceDiscoveryPolicy:
 
 #### AllowRegionalReadActions
 
-The AllowRegionalReadActions Sid allows [DescribeCapacityReservations](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeCapacityReservations.html), [DescribeImages](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html), [DescribeInstances](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstances.html), [DescribeInstanceStatus](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceStatus.html), [DescribeInstanceTypeOfferings](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceTypeOfferings.html), [DescribeInstanceTypes](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceTypes.html), [DescribeLaunchTemplates](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeLaunchTemplates.html), [DescribePlacementGroups](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribePlacementGroups.html), [DescribeSecurityGroups](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSecurityGroups.html), [DescribeSpotPriceHistory](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSpotPriceHistory.html), and [DescribeSubnets](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSubnets.html) actions for the current AWS region.
+The AllowRegionalReadActions Sid allows [DescribeCapacityReservations](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeCapacityReservations.html), [DescribeImages](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html), [DescribeInstances](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstances.html), [DescribeInstanceStatus](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceStatus.html), [DescribeInstanceTypeOfferings](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceTypeOfferings.html), [DescribeInstanceTypes](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceTypes.html), [DescribeLaunchTemplates](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeLaunchTemplates.html), [DescribePlacementGroups](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribePlacementGroups.html), [DescribeReplaceRootVolumeTasks](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeReplaceRootVolumeTasks.html), [DescribeSecurityGroups](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSecurityGroups.html), [DescribeSnapshots](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSnapshots.html), [DescribeSpotPriceHistory](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSpotPriceHistory.html), and [DescribeSubnets](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSubnets.html) actions for the current AWS region.
 This allows the Karpenter controller to do any of those read-only actions across all related resources for that AWS region.
+DescribeSnapshots is optional. It is only used to find AMIs whose root snapshot the account can't read before draining a node toward them with [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "../concepts/nodeclasses#permissions" >}}). Without it, the first replacement toward such an AMI fails, that drained node is replaced, and other nodes drifting to the AMI are replaced without being drained.
 
 ```json
 {
@@ -553,7 +639,9 @@ This allows the Karpenter controller to do any of those read-only actions across
     "ec2:DescribeInstanceTypes",
     "ec2:DescribeLaunchTemplates",
     "ec2:DescribePlacementGroups",
+    "ec2:DescribeReplaceRootVolumeTasks",
     "ec2:DescribeSecurityGroups",
+    "ec2:DescribeSnapshots",
     "ec2:DescribeSpotPriceHistory",
     "ec2:DescribeSubnets"
   ],

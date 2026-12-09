@@ -59,6 +59,17 @@ const (
 	ProtectedProfilesTTL = 1 * time.Hour
 	// OverlayPricedTypesTTL is the duration for checking overlays
 	OverlayPricedTypesTTL = 5 * time.Minute
+	// RootVolumeTasksTTL is how long an instance's replace root volume tasks stay cached after they were last read, and
+	// how long the absence of a task is served. Reads refresh the entry, so a NodeClaim that rebooted without a
+	// Karpenter task is described about once per TTL for as long as it lives.
+	RootVolumeTasksTTL = time.Hour
+	// RootVolumeUnfinishedTaskTTL is how long an unfinished replace root volume task is served before it is described again
+	RootVolumeUnfinishedTaskTTL = 5 * time.Second
+	// RootVolumeTaskMetricsMaxAge skips metrics for replace root volume tasks that completed this long before they were
+	// first read, as after a restart. It must not exceed RootVolumeTasksTTL, or a task read again could count twice.
+	RootVolumeTaskMetricsMaxAge = RootVolumeTasksTTL
+	// RootVolumeDescribeDeniedTTL is how long replace root volume tasks aren't described after a describe was denied
+	RootVolumeDescribeDeniedTTL = 5 * time.Minute
 )
 
 const (
