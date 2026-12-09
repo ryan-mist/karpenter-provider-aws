@@ -45,6 +45,19 @@ type ReplaceRootVolumeTaskBehavior struct {
 	replaceRootVolumeTaskTokens          map[replaceRootVolumeTaskToken]replaceRootVolumeTaskRequest
 	replaceRootVolumeTaskDeniedAction    string
 	describeReplaceRootVolumeTasksDenied bool
+	unreadableSnapshotImages             map[string]bool
+}
+
+// SetReplaceRootVolumeTaskSnapshotUnreadable makes a real CreateReplaceRootVolumeTask toward the image fail with
+// InvalidSnapshot.NotFound, as EC2 does when the account can't read the image's root snapshot, such as an AMI shared
+// with launch permission only. Like EC2, the dry run still succeeds.
+func (b *ReplaceRootVolumeTaskBehavior) SetReplaceRootVolumeTaskSnapshotUnreadable(imageID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.unreadableSnapshotImages == nil {
+		b.unreadableSnapshotImages = map[string]bool{}
+	}
+	b.unreadableSnapshotImages[imageID] = true
 }
 
 // DenyDescribeReplaceRootVolumeTasks makes DescribeReplaceRootVolumeTasks, dry run or not, fail with
@@ -73,6 +86,7 @@ func (b *ReplaceRootVolumeTaskBehavior) resetReplaceRootVolumeTasks() {
 	b.replaceRootVolumeTaskTokens = nil
 	b.replaceRootVolumeTaskDeniedAction = ""
 	b.describeReplaceRootVolumeTasksDenied = false
+	b.unreadableSnapshotImages = nil
 }
 
 type replaceRootVolumeTaskToken struct{ instanceID, token string }
@@ -147,6 +161,9 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 				Code:    "DryRunOperation",
 				Message: "Request would have succeeded, but DryRun flag is set.",
 			}
+		}
+		if b.unreadableSnapshotImages[aws.ToString(input.ImageId)] {
+			return nil, &smithy.GenericAPIError{Code: "InvalidSnapshot.NotFound", Message: "The snapshot does not exist."}
 		}
 		var tags []ec2types.Tag
 		for _, spec := range input.TagSpecifications {

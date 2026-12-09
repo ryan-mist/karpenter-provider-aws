@@ -16,6 +16,7 @@ package nodeclass
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -52,6 +53,12 @@ import (
 const (
 	// snapshotReadableTTL keeps snapshot results for about one AMI reconcile period, so sharing changes are picked up.
 	snapshotReadableTTL = 5 * time.Minute
+	// snapshotsDeniedTTL is how long a denied DescribeSnapshots skips the snapshot check before it is called again.
+	snapshotsDeniedTTL = awscache.ValidationTTL
+	// learnedSnapshotNotReadableTTL is how long SnapshotNotReadable learned from a real swap stands even when
+	// DescribeSnapshots reports the snapshot readable. After it, DescribeSnapshots decides when allowed; without it, the
+	// learned result stays until the AMI leaves status.amis.
+	learnedSnapshotNotReadableTTL = awscache.ValidationTTL
 	// dryRunTTL keeps dry run results, measured on the reconciler's clock, as long as the root volume provider remembers
 	// a denied real swap, so the dry run decides again once that memory lapses.
 	dryRunTTL = awscache.ValidationTTL
@@ -80,15 +87,17 @@ const (
 const (
 	actionCreateReplaceRootVolumeTask    = "ec2:CreateReplaceRootVolumeTask"
 	actionDescribeReplaceRootVolumeTasks = "ec2:DescribeReplaceRootVolumeTasks"
-	actionDescribeSnapshots              = "ec2:DescribeSnapshots"
 	actionCreateTags                     = "ec2:CreateTags"
 )
 
-// Dry run cache keys for the calls that don't depend on the AMI.
-const (
-	dryRunKeyDescribeTasks     = "describe-replace-root-volume-tasks"
-	dryRunKeyDescribeSnapshots = "describe-snapshots"
-)
+// dryRunKeyDescribeTasks is the dry run cache key for DescribeReplaceRootVolumeTasks, which doesn't depend on the AMI.
+const dryRunKeyDescribeTasks = "describe-replace-root-volume-tasks"
+
+// snapshotsDeniedKey is the snapshot cache key holding when DescribeSnapshots was last denied.
+const snapshotsDeniedKey = "describe-snapshots-denied"
+
+// errSnapshotsDenied means DescribeSnapshots isn't allowed, so readability is learned from real swaps instead.
+var errSnapshotsDenied = errors.New("not authorized to call ec2:DescribeSnapshots")
 
 // dryRunResult is a deterministic dry run outcome. Transient failures are not cached.
 type dryRunResult struct {
@@ -131,11 +140,10 @@ type inPlaceCheck func(ctx context.Context, s *inPlaceScope, image amifamily.AMI
 
 // inPlaceScope is built once per reconcile and runs each call the AMIs share at most once.
 type inPlaceScope struct {
-	nodeClass       *v1.EC2NodeClass
-	readable        func() (map[string]bool, error)
-	candidates      func() ([]karpv1.NodeClaim, error)
-	snapshotsDryRun func() (dryRunResult, bool)
-	describeDryRun  func() (dryRunResult, bool)
+	nodeClass      *v1.EC2NodeClass
+	readable       func() (map[string]bool, error)
+	candidates     func() ([]karpv1.NodeClaim, error)
+	describeDryRun func() (dryRunResult, bool)
 }
 
 func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeClass) (reconcile.Result, error) {
@@ -208,14 +216,13 @@ func (u *InPlaceUpgrade) evaluate(ctx context.Context, s *inPlaceScope, image am
 // checks returns the AMI checks in order. --disable-dry-run skips the dry runs, like the other EC2NodeClass validation.
 func (u *InPlaceUpgrade) checks(ctx context.Context) []inPlaceCheck {
 	if options.FromContext(ctx).DisableDryRun {
-		return []inPlaceCheck{checkPlatform, checkProductCodes, checkRootSnapshot, checkSnapshotReadable}
+		return []inPlaceCheck{checkPlatform, checkProductCodes, checkRootSnapshot, u.checkSnapshotReadable}
 	}
 	return []inPlaceCheck{
 		checkPlatform,
 		checkProductCodes,
 		checkRootSnapshot,
-		checkSnapshotsPermission,
-		checkSnapshotReadable,
+		u.checkSnapshotReadable,
 		u.checkKnownCreatePermission,
 		checkDescribePermission,
 		u.checkCreatePermission,
@@ -228,7 +235,7 @@ func (u *InPlaceUpgrade) newScope(ctx context.Context, nodeClass *v1.EC2NodeClas
 	s := &inPlaceScope{nodeClass: nodeClass}
 	s.readable = sync.OnceValues(func() (map[string]bool, error) {
 		readable, err := u.readableSnapshots(ctx, snapshotIDs)
-		if err != nil {
+		if err != nil && !errors.Is(err, errSnapshotsDenied) {
 			log.FromContext(ctx).Error(err, "failed checking ami snapshots for in-place upgrade")
 		}
 		return readable, err
@@ -239,18 +246,6 @@ func (u *InPlaceUpgrade) newScope(ctx context.Context, nodeClass *v1.EC2NodeClas
 			log.FromContext(ctx).Error(err, "failed finding an instance for the in-place upgrade dry run")
 		}
 		return candidates, err
-	})
-	s.snapshotsDryRun = sync.OnceValues(func() (dryRunResult, bool) {
-		return u.dryRun(ctx, nodeClass, dryRunKeyDescribeSnapshots, actionDescribeSnapshots, func() error {
-			_, err := u.ec2api.DescribeSnapshots(ctx, &ec2.DescribeSnapshotsInput{
-				Filters: []ec2types.Filter{{Name: aws.String("snapshot-id"), Values: snapshotIDs[:1]}},
-				DryRun:  aws.Bool(true),
-			})
-			if awserrors.IsDryRunError(err) {
-				return nil
-			}
-			return lo.Ternary(err != nil, err, fmt.Errorf("DescribeSnapshots didn't answer DryRunOperation"))
-		})
 	})
 	s.describeDryRun = sync.OnceValues(func() (dryRunResult, bool) {
 		candidates, _ := s.candidates()
@@ -274,28 +269,50 @@ func checkRootSnapshot(_ context.Context, _ *inPlaceScope, image amifamily.AMI) 
 	return lo.Ternary(image.RootSnapshotID == "", unsupported(v1.InPlaceUpgradeReasonSnapshotNotReadable), nil), false
 }
 
-// checkSnapshotsPermission dry runs DescribeSnapshots. A transient failure passes, since checkSnapshotReadable reports
-// the same failure.
-func checkSnapshotsPermission(_ context.Context, s *inPlaceScope, _ amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
-	result, ok := s.snapshotsDryRun()
-	if !ok {
-		return nil, true
+// checkSnapshotReadable reports an AMI whose root snapshot the account can't create a volume from. The
+// CreateReplaceRootVolumeTask dry run doesn't check the snapshot, so it is read with DescribeSnapshots, which is
+// optional. Without it the check passes, and the first real swap EC2 fails with InvalidSnapshot.NotFound decides
+// instead: the root volume provider remembers it, and this check persists it in status so it survives restarts.
+//
+// A learned result stands for learnedSnapshotNotReadableTTL. After that, DescribeSnapshots decides when it is allowed,
+// since sharing the snapshot fixes the AMI. Without DescribeSnapshots nothing can tell that without draining another
+// node, so the learned result stays until the AMI leaves status.amis.
+func (u *InPlaceUpgrade) checkSnapshotReadable(_ context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	learnedAt, learned := u.learnedSnapshotNotReadable(s.nodeClass, image.AmiID)
+	if learned && u.clk.Since(learnedAt) < learnedSnapshotNotReadableTTL {
+		return snapshotNotReadableLearned(), false
 	}
-	return denied(result), false
-}
-
-func checkSnapshotReadable(_ context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
 	readable, err := s.readable()
 	r, ok := readable[image.RootSnapshotID]
 	switch {
-	case awserrors.IsUnauthorizedOperationError(err):
-		return unauthorized(actionDescribeSnapshots), true
+	case errors.Is(err, errSnapshotsDenied):
+		return lo.Ternary(learned, snapshotNotReadableLearned(), nil), false
+	case !ok && learned:
+		// A transient failure doesn't undo what a real swap showed.
+		return snapshotNotReadableLearned(), true
 	case !ok:
 		return unknown(inPlaceUpgradeMessageSnapshot), true
 	case !r:
 		return unsupported(v1.InPlaceUpgradeReasonSnapshotNotReadable), false
 	}
 	return nil, false
+}
+
+// learnedSnapshotNotReadable returns when a real swap toward the AMI last failed because its root snapshot isn't
+// readable: the root volume provider's memory, or the result persisted in status, whichever is later.
+func (u *InPlaceUpgrade) learnedSnapshotNotReadable(nodeClass *v1.EC2NodeClass, imageID string) (time.Time, bool) {
+	at, ok := u.rootVolumeProvider.UnreadableSnapshot(imageID)
+	for _, ami := range nodeClass.Status.AMIs {
+		if r := ami.InPlaceUpgrade; ami.ID == imageID && r != nil && r.Reason == v1.InPlaceUpgradeReasonSnapshotNotReadable &&
+			r.Message == rootvolume.SnapshotNotReadableMessage {
+			at, ok = lo.Latest(at, lo.FromPtr(r.LastTransitionTime).Time), true
+		}
+	}
+	return at, ok
+}
+
+func snapshotNotReadableLearned() *v1.InPlaceUpgrade {
+	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage}
 }
 
 // checkKnownCreatePermission applies the cached create dry run, or a denial EC2 returned for a real swap since, which a
@@ -490,8 +507,12 @@ func (u *InPlaceUpgrade) transitionTime(current, result *v1.InPlaceUpgrade) *met
 }
 
 // readableSnapshots reports, for each snapshot it could check, whether the account can create a volume from it.
-// Snapshots missing from the result could not be checked.
+// Snapshots missing from the result could not be checked. errSnapshotsDenied means DescribeSnapshots isn't allowed; it
+// isn't called again for snapshotsDeniedTTL.
 func (u *InPlaceUpgrade) readableSnapshots(ctx context.Context, snapshotIDs []string) (map[string]bool, error) {
+	if v, ok := u.snapshotCache.Get(snapshotsDeniedKey); ok && u.clk.Since(v.(time.Time)) < snapshotsDeniedTTL {
+		return nil, errSnapshotsDenied
+	}
 	out := map[string]bool{}
 	var misses []string
 	for _, id := range snapshotIDs {
@@ -504,27 +525,41 @@ func (u *InPlaceUpgrade) readableSnapshots(ctx context.Context, snapshotIDs []st
 	if len(misses) == 0 {
 		return out, nil
 	}
-	// Without owner or restorable-by parameters, DescribeSnapshots returns every snapshot the account can create a
-	// volume from: its own, those shared with it and public ones. The snapshot-id filter drops the ones it can't
-	// read from the result, where listing them in SnapshotIds would fail the whole call.
-	found := map[string]bool{}
-	for _, chunk := range lo.Chunk(misses, 200) {
-		paginator := ec2.NewDescribeSnapshotsPaginator(u.ec2api, &ec2.DescribeSnapshotsInput{
-			Filters: []ec2types.Filter{{Name: aws.String("snapshot-id"), Values: chunk}},
-		})
-		for paginator.HasMorePages() {
-			page, err := paginator.NextPage(ctx)
-			if err != nil {
-				return out, fmt.Errorf("describing snapshots, %w", err)
-			}
-			for _, snapshot := range page.Snapshots {
-				found[lo.FromPtr(snapshot.SnapshotId)] = true
-			}
-		}
+	found, err := u.describeSnapshots(ctx, misses)
+	if awserrors.IsUnauthorizedOperationError(err) {
+		log.FromContext(ctx).V(1).Info("not authorized to describe snapshots, learning root snapshot readability from root volume replacements")
+		u.snapshotCache.Set(snapshotsDeniedKey, u.clk.Now(), snapshotsDeniedTTL)
+		return nil, errSnapshotsDenied
+	}
+	if err != nil {
+		return out, fmt.Errorf("describing snapshots, %w", err)
 	}
 	for _, id := range misses {
 		out[id] = found[id]
 		u.snapshotCache.SetDefault(id, found[id])
 	}
 	return out, nil
+}
+
+// describeSnapshots returns the snapshots among snapshotIDs the account can create a volume from. Without owner or
+// restorable-by parameters, DescribeSnapshots returns every snapshot the account can create a volume from: its own,
+// those shared with it and public ones. The snapshot-id filter drops the ones it can't read from the result, where
+// listing them in SnapshotIds would fail the whole call.
+func (u *InPlaceUpgrade) describeSnapshots(ctx context.Context, snapshotIDs []string) (map[string]bool, error) {
+	found := map[string]bool{}
+	for _, chunk := range lo.Chunk(snapshotIDs, 200) {
+		paginator := ec2.NewDescribeSnapshotsPaginator(u.ec2api, &ec2.DescribeSnapshotsInput{
+			Filters: []ec2types.Filter{{Name: aws.String("snapshot-id"), Values: chunk}},
+		})
+		for paginator.HasMorePages() {
+			page, err := paginator.NextPage(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, snapshot := range page.Snapshots {
+				found[lo.FromPtr(snapshot.SnapshotId)] = true
+			}
+		}
+	}
+	return found, nil
 }

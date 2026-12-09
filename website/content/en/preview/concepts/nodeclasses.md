@@ -1077,7 +1077,7 @@ The AMI checks are reported per AMI in [`status.amis`]({{< ref "#statusamis" >}}
 
 - The AMI family isn't `Custom` or a Windows family (`UnsupportedAMIFamily`). Karpenter can't tell which OS a `Custom` AMI runs; custom AMIs built from AL2023 or Bottlerocket can set that `amiFamily` instead.
 - The AMI has no AWS Marketplace product codes (`ProductCodes`).
-- The account can create a volume from the AMI's root snapshot (`SnapshotNotReadable`). AMIs shared from another account need their snapshots shared too: launch permission on the AMI is not enough.
+- The account can create a volume from the AMI's root snapshot (`SnapshotNotReadable`). AMIs shared from another account need their snapshots shared too: launch permission on the AMI is not enough. Karpenter checks this with `DescribeSnapshots` when the controller is allowed to call it. Without that permission, the check passes, and Karpenter learns it from the first replacement EC2 rejects with `InvalidSnapshot.NotFound`: that one drained node is replaced, and the AMI reports `SnapshotNotReadable` with a `message` naming the error, so other nodes drifting to it are replaced without being drained. See [Permissions](#permissions) for how long that result holds.
 - The controller is authorized to make the calls the replacement needs (`Unauthorized`). See [Permissions](#permissions).
 
 The node checks compare the AMI with the running instance. When any check fails, Karpenter replaces the node and records an `InPlaceUpgradeFallback` event on the NodeClaim naming the target AMI and the check, at most hourly per check:
@@ -1122,12 +1122,19 @@ Nodes that use [`instanceStorePolicy: RAID0`]({{< ref "#specinstancestorepolicy"
 Replacing root volumes requires additional IAM permissions, see [`AllowScopedReplaceRootVolume`]({{<ref "../reference/cloudformation#allowscopedreplacerootvolume" >}}) and the statements after it.
 Karpenter tags each replace root volume task like the instances it launches, so IAM policies can scope the task by the same tags.
 
-Before it drains any node, Karpenter checks the permissions with `DryRun` calls to `CreateReplaceRootVolumeTask`, against a running node of each AMI's architecture, and to `DescribeReplaceRootVolumeTasks` and `DescribeSnapshots`.
+Before it drains any node, Karpenter checks the permissions with `DryRun` calls to `CreateReplaceRootVolumeTask`, against a running node of each AMI's architecture, and to `DescribeReplaceRootVolumeTasks`.
 A denied call marks the AMIs it affects `Unauthorized` in [`status.amis`]({{< ref "#statusamis" >}}), with a `message` naming the call, so drifted nodes are replaced instead.
 When tagging the task is denied, the message names the missing tag-on-create permission (`ec2:CreateTags` for `CreateReplaceRootVolumeTask`).
 The checks only write `status.amis`, never an EC2NodeClass condition, so a missing permission never blocks launches.
 If EC2 denies a real replacement anyway, that node is replaced, and other nodes drifting to the same AMI are replaced instead of drained until the next check.
 With `--disable-dry-run`, the checks are skipped.
+
+`ec2:DescribeSnapshots` is optional. The `CreateReplaceRootVolumeTask` dry run passes even when the account can't read the AMI's root snapshot, so Karpenter reads the snapshot with `DescribeSnapshots` to find such AMIs before draining any node.
+When the call is denied, Karpenter skips that check, without reporting the AMI `Unauthorized` or `Unknown`, and checks again every 30 minutes.
+What you lose without it is one drained node per unreadable AMI: the first replacement toward the AMI fails with `InvalidSnapshot.NotFound`, that node is replaced, and the AMI is marked `SnapshotNotReadable` so other nodes are replaced without being drained.
+The result is kept in `status.amis`, so it survives controller restarts.
+It stands for 30 minutes; after that, an allowed `DescribeSnapshots` decides again, so sharing the snapshot with the account makes the AMI supported.
+Without `DescribeSnapshots`, nothing can tell that the snapshot was shared without draining another node, so the result stays until the AMI leaves `status.amis`, for example when a new AMI is selected.
 
 ## spec.capacityReservationSelectorTerms
 
@@ -2015,7 +2022,7 @@ status:
 
 [`status.amis`]({{< ref "#statusamis" >}}) contains the resolved `id`, `name`, `requirements`, and the `deprecated` status of either the default AMIs for the [`spec.amiFamily`]({{< ref "#specamifamily" >}}) or the AMIs selected by the [`spec.amiSelectorTerms`]({{< ref "#specamiselectorterms" >}}) if this field is specified. The `deprecated` status will be shown for resolved AMIs that are deprecated.
 
-When [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume` and the `RebootForDrift` feature gate is enabled, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which; after 15 minutes it becomes `ChecksIncomplete`. `Unauthorized` means the controller isn't authorized to make a call the replacement needs, and `message` names the call.
+When [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume` and the `RebootForDrift` feature gate is enabled, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which; after 15 minutes it becomes `ChecksIncomplete`. `Unauthorized` means the controller isn't authorized to make a call the replacement needs, and `message` names the call. `SnapshotNotReadable` with a `message` naming `InvalidSnapshot.NotFound` was learned from a replacement EC2 rejected, when the controller can't call `ec2:DescribeSnapshots`.
 
 ```yaml
 status:
@@ -2032,6 +2039,14 @@ status:
     inPlaceUpgrade:
       supported: false
       reason: SnapshotNotReadable
+      lastTransitionTime: "2026-12-01T10:00:00Z"
+  - id: ami-0jkl
+    name: golden-ami-arm64
+    requirements: [...]
+    inPlaceUpgrade:
+      supported: false
+      reason: SnapshotNotReadable
+      message: CreateReplaceRootVolumeTask returned InvalidSnapshot.NotFound for the root snapshot
       lastTransitionTime: "2026-12-01T10:00:00Z"
   - id: ami-0ghi
     name: custom-ami-amd64-nvidia

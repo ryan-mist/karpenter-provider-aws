@@ -190,6 +190,42 @@ var _ = Describe("Unauthorized", func() {
 	})
 })
 
+var _ = Describe("UnreadableSnapshot", func() {
+	It("should remember a create that couldn't read the root snapshot per image for ValidationTTL", func() {
+		fakeEC2API.SetReplaceRootVolumeTaskSnapshotUnreadable("ami-1")
+		// The dry run doesn't check the snapshot.
+		Expect(provider.DryRun(ctx, "i-dryrun", "ami-1", nil)).To(Succeed())
+		_, ok := provider.UnreadableSnapshot("ami-1")
+		Expect(ok).To(BeFalse())
+		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
+		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
+		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeTrue())
+		Expect(err.Error()).To(ContainSubstring("replacing root volume, InvalidSnapshot.NotFound"))
+		at, ok := provider.UnreadableSnapshot("ami-1")
+		Expect(ok).To(BeTrue())
+		Expect(at).To(Equal(fakeClock.Now()))
+		// It isn't a denial, and other images are unaffected.
+		_, ok = provider.Unauthorized("ami-1")
+		Expect(ok).To(BeFalse())
+		_, ok = provider.UnreadableSnapshot("ami-2")
+		Expect(ok).To(BeFalse())
+		fakeClock.Step(awscache.ValidationTTL - time.Second)
+		_, ok = provider.UnreadableSnapshot("ami-1")
+		Expect(ok).To(BeTrue())
+		fakeClock.Step(time.Second)
+		_, ok = provider.UnreadableSnapshot("ami-1")
+		Expect(ok).To(BeFalse())
+	})
+	It("should not report other deterministic rejections as an unreadable snapshot", func() {
+		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
+		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
+		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
+		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeFalse())
+		_, ok := provider.UnreadableSnapshot("ami-1")
+		Expect(ok).To(BeFalse())
+	})
+})
+
 var _ = Describe("DeniedAction", func() {
 	It("should name the action from EC2's message or fall back", func() {
 		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")

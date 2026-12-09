@@ -712,6 +712,17 @@ if mdadm --detail --scan 2>/dev/null | grep -q "ARRAY" && [ ! -s "$MD_CONFIG" ];
 fi
 ```
 
+### Nodes are replaced instead of having their root volume replaced, with `SnapshotNotReadable`
+
+An AMI reports `SnapshotNotReadable` in [`status.amis`]({{<ref "./concepts/nodeclasses#statusamis" >}}) when the account can't create a volume from the AMI's root snapshot, and nodes drifting to it are replaced instead of having their root volume replaced.
+This is common for golden AMIs shared from a central account with launch permission only: instances launch from the AMI, but `CreateReplaceRootVolumeTask` needs the root snapshot itself.
+
+When the controller can't call `ec2:DescribeSnapshots`, Karpenter finds this out from the first replacement toward the AMI, which EC2 rejects with `InvalidSnapshot.NotFound` after the node was drained.
+That node is replaced, its `InPlaceUpgradeFallback` and `RebootFailed` events name the error, and the AMI's `message` reads `CreateReplaceRootVolumeTask returned InvalidSnapshot.NotFound for the root snapshot`.
+
+To replace root volumes from the AMI, share its root snapshot with the account (`create-volume-permission` on the snapshot, and access to its KMS key if it is encrypted with a customer managed key).
+Then either allow `ec2:DescribeSnapshots`, so Karpenter sees the snapshot is readable within 30 minutes, or select a new AMI: without `DescribeSnapshots`, Karpenter keeps the result for as long as the AMI stays in `status.amis`, since it can't tell the snapshot was shared without draining another node.
+
 ### Root volume left behind after a failed replacement
 
 When a replace root volume task started by [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftpolicy" >}}) fails after EC2 has detached the root volume, EC2 reattaches the original root volume with `DeleteOnTermination` set to `false`.

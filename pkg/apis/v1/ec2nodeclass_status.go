@@ -92,7 +92,8 @@ type InPlaceUpgrade struct {
 	// Reason names the check that failed when Supported is false.
 	// +optional
 	Reason InPlaceUpgradeReason `json:"reason,omitempty"`
-	// Message describes the failed check or denied call when Reason is Unknown, ChecksIncomplete or Unauthorized.
+	// Message describes the failed check or denied call when Reason is Unknown, ChecksIncomplete or Unauthorized, and
+	// names EC2's error when a root volume replacement found the root snapshot unreadable.
 	// +optional
 	Message string `json:"message,omitempty"`
 	// LastTransitionTime is when Supported or Reason last changed. An Unknown result becomes ChecksIncomplete, and
@@ -112,7 +113,8 @@ const (
 	// InPlaceUpgradeReasonProductCodes is set when the AMI carries Marketplace product codes.
 	InPlaceUpgradeReasonProductCodes InPlaceUpgradeReason = "ProductCodes"
 	// InPlaceUpgradeReasonSnapshotNotReadable is set when the account can't create a volume from the AMI's root
-	// snapshot, or the AMI has no EBS root snapshot.
+	// snapshot, or the AMI has no EBS root snapshot. Without ec2:DescribeSnapshots it is learned from the first
+	// replacement EC2 fails with InvalidSnapshot.NotFound.
 	InPlaceUpgradeReasonSnapshotNotReadable InPlaceUpgradeReason = "SnapshotNotReadable"
 	// InPlaceUpgradeReasonUnauthorized is set when the controller isn't authorized to make a call the replacement
 	// needs. Message names the denied call.

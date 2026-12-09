@@ -1143,7 +1143,6 @@ var _ = Describe("In-place AMI drift", func() {
 			Entry("UnauthorizedOperation", "UnauthorizedOperation"),
 			Entry("InvalidParameterValue", "InvalidParameterValue"),
 			Entry("InvalidParameterCombination", "InvalidParameterCombination"),
-			Entry("InvalidSnapshot.NotFound", "InvalidSnapshot.NotFound"),
 			Entry("InvalidAMIID.NotFound", "InvalidAMIID.NotFound"),
 			Entry("InvalidAMIID.Malformed", "InvalidAMIID.Malformed"),
 			Entry("OperationNotPermitted", "OperationNotPermitted"),
@@ -1159,6 +1158,39 @@ var _ = Describe("In-place AMI drift", func() {
 			_ = other.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
 			nodeClaim = other
 			expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
+		})
+		It("should fail the reboot when EC2 can't read the target's root snapshot and replace other nodes drifting to the AMI", func() {
+			// An AMI shared with launch permission only: the dry run passes, the real call fails.
+			awsEnv.EC2API.SetReplaceRootVolumeTaskSnapshotUnreadable(newStandardAMI)
+			drifting := nodeClaim.DeepCopy()
+			drainEvents()
+			err := provider.Reboot(ctx, nodeClaim, operationID)
+			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "expected NodeRebootFailedError, got %v", err)
+			Expect(err.Error()).To(ContainSubstring("InvalidSnapshot.NotFound"))
+			Expect(creates()).To(HaveLen(1))
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
+			// The fallback event names the cause, since other nodes drifting to the AMI are replaced too.
+			Expect(drainEvents()).To(ConsistOf(And(ContainSubstring("InPlaceUpgradeFallback"), ContainSubstring(newStandardAMI),
+				ContainSubstring(fmt.Sprintf("SnapshotNotReadable (%s)", rootvolume.SnapshotNotReadableMessage)))))
+			at, ok := rootVolumes.UnreadableSnapshot(newStandardAMI)
+			Expect(ok).To(BeTrue())
+			Expect(at).To(Equal(clk.Now()))
+			Expect(denied(newStandardAMI)).To(BeFalse())
+			// Another node drifting to the same AMI is replaced instead of drained, before the EC2NodeClass reconciles.
+			_ = drifting.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
+			_ = drifting.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
+			nodeClaim = drifting
+			expectFallback(string(v1.InPlaceUpgradeReasonSnapshotNotReadable))
+			Expect(creates()).To(HaveLen(1))
+		})
+		It("should replace nodes drifting to an AMI the EC2NodeClass marked SnapshotNotReadable from a real swap", func() {
+			target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage}
+			apply()
+			expectRebootFailed(string(v1.InPlaceUpgradeReasonSnapshotNotReadable))
+			Expect(creates()).To(BeEmpty())
+			_ = nodeClaim.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
+			_ = nodeClaim.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
+			expectFallback(fmt.Sprintf("SnapshotNotReadable (%s)", rootvolume.SnapshotNotReadableMessage))
 		})
 		DescribeTable("should retry transient EC2 errors",
 			func(err error) {

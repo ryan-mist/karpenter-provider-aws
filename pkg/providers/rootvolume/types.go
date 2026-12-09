@@ -118,8 +118,8 @@ type Provider interface {
 	// Replace replaces the instance's root volume from imageID for the operation. EC2's client token is the operation's
 	// Token, so a retry returns the operation's task in its current state instead of starting another; a failed one
 	// comes with a NodeRebootFailedError. The task carries tags plus the cluster tag and TokenTagKey. An EC2 rejection
-	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code, and a denial is remembered for
-	// Unauthorized. A terminated instance returns a NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the
+	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code. A denial is remembered for
+	// Unauthorized, and an unreadable root snapshot for UnreadableSnapshot. A terminated instance returns a NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the
 	// operation's task exists with another image or other tags, and IncorrectInstanceState are retryable, and make the
 	// next Latest describe the instance.
 	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)
@@ -133,4 +133,7 @@ type Provider interface {
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
 	// Unauthorized returns the denial Replace got toward imageID within the last awscache.ValidationTTL, if any.
 	Unauthorized(imageID string) (Denial, bool)
+	// UnreadableSnapshot returns when Replace toward imageID last failed with SnapshotNotFoundErrorCode, if within the
+	// last awscache.ValidationTTL.
+	UnreadableSnapshot(imageID string) (time.Time, bool)
 }

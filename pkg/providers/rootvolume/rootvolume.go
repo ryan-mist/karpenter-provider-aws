@@ -51,9 +51,17 @@ func Token(operationID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// SnapshotNotFoundErrorCode is what CreateReplaceRootVolumeTask returns when the account can't create a volume from the
+// image's root snapshot, as for an AMI shared with launch permission only. The dry run doesn't check the snapshot, so
+// only the real call finds out.
+const SnapshotNotFoundErrorCode = "InvalidSnapshot.NotFound"
+
+// SnapshotNotReadableMessage is the status.amis[].inPlaceUpgrade message for an AMI that a real swap found unreadable.
+const SnapshotNotReadableMessage = "CreateReplaceRootVolumeTask returned " + SnapshotNotFoundErrorCode + " for the root snapshot"
+
 // deterministicCreateErrorCodes are create errors a retry can't fix. Prefix matches cover the families EC2 returns.
 var (
-	deterministicCreateErrorCodes        = []string{awserrors.UnauthorizedOperationErrorCode, "InvalidSnapshot.NotFound", "OperationNotPermitted"}
+	deterministicCreateErrorCodes        = []string{awserrors.UnauthorizedOperationErrorCode, SnapshotNotFoundErrorCode, "OperationNotPermitted"}
 	deterministicCreateErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
 )
 
@@ -66,6 +74,12 @@ type rejectedError struct {
 func (e *rejectedError) Error() string { return e.err.Error() }
 
 func (e *rejectedError) Unwrap() error { return e.err }
+
+// IsSnapshotNotReadableError reports whether Replace failed because the account can't read the image's root snapshot.
+func IsSnapshotNotReadableError(err error) bool {
+	rejected, ok := lo.ErrorsAs[*rejectedError](err)
+	return ok && rejected.Code == SnapshotNotFoundErrorCode
+}
 
 // entry is an instance's cache entry: Karpenter's tasks on it, keyed by task ID.
 type entry struct {
@@ -87,20 +101,24 @@ type DefaultProvider struct {
 	// mu guards every read-modify-write of an instance's entry, which the cache's own lock doesn't make atomic
 	mu               sync.Mutex
 	instances        *cache.Cache
-	unauthorized     *cache.Cache
+	rejections       *cache.Cache
 	describeDeniedAt time.Time
 }
 
-// NewDefaultProvider returns a provider caching tasks in instanceCache and denials in unauthorizedCache. Entries
+// unreadableSnapshotKey is the rejection cache key for an image whose root snapshot a real swap found unreadable. Denials
+// are keyed by the bare image ID.
+func unreadableSnapshotKey(imageID string) string { return "snapshot/" + imageID }
+
+// NewDefaultProvider returns a provider caching tasks in instanceCache and rejections in rejectionCache. Entries
 // expire on clk after awscache.RootVolumeTasksTTL and awscache.ValidationTTL; the caches' own expiry only cleans up.
-func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string, instanceCache, unauthorizedCache *cache.Cache) *DefaultProvider {
+func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string, instanceCache, rejectionCache *cache.Cache) *DefaultProvider {
 	return &DefaultProvider{
-		ec2api:       ec2api,
-		batcher:      batcher.NewDescribeReplaceRootVolumeTasksBatcher(ctx, ec2api),
-		clk:          clk,
-		clusterName:  clusterName,
-		instances:    instanceCache,
-		unauthorized: unauthorizedCache,
+		ec2api:      ec2api,
+		batcher:     batcher.NewDescribeReplaceRootVolumeTasksBatcher(ctx, ec2api),
+		clk:         clk,
+		clusterName: clusterName,
+		instances:   instanceCache,
+		rejections:  rejectionCache,
 	}
 }
 
@@ -109,7 +127,7 @@ func (p *DefaultProvider) Reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.instances.Flush()
-	p.unauthorized.Flush()
+	p.rejections.Flush()
 	p.describeDeniedAt = time.Time{}
 }
 
@@ -251,7 +269,8 @@ func (p *DefaultProvider) describeDenied() bool {
 	return !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < awscache.RootVolumeDescribeDeniedTTL
 }
 
-// createError classifies a failed create. A denial is remembered for imageID, and a terminated instance is reported as
+// createError classifies a failed create. A denial or an unreadable snapshot is remembered for imageID, and a terminated
+// instance is reported as
 // not found. Everything else is left to the caller's retry with the same token: throttling and server errors,
 // IdempotentParameterMismatch (the operation's task exists toward another image or with other tags, which the next
 // Latest finds), and IncorrectInstanceState (another token's task is active or the instance isn't running; EC2
@@ -266,6 +285,9 @@ func (p *DefaultProvider) createError(imageID string, err error) error {
 	case code == awserrors.UnauthorizedOperationErrorCode:
 		p.recordUnauthorized(imageID, DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
 		return &rejectedError{Code: code, err: wrapped}
+	case code == SnapshotNotFoundErrorCode:
+		p.rejections.SetDefault(unreadableSnapshotKey(imageID), p.clk.Now())
+		return &rejectedError{Code: code, err: wrapped}
 	case lo.Contains(deterministicCreateErrorCodes, code) || lo.SomeBy(deterministicCreateErrorCodePrefixes, func(p string) bool { return strings.HasPrefix(code, p) }):
 		return &rejectedError{Code: code, err: wrapped}
 	case awserrors.IsNotFound(err):
@@ -275,15 +297,23 @@ func (p *DefaultProvider) createError(imageID string, err error) error {
 }
 
 func (p *DefaultProvider) recordUnauthorized(imageID, action string) {
-	p.unauthorized.SetDefault(imageID, Denial{Action: action, At: p.clk.Now()})
+	p.rejections.SetDefault(imageID, Denial{Action: action, At: p.clk.Now()})
 }
 
 func (p *DefaultProvider) Unauthorized(imageID string) (Denial, bool) {
-	v, ok := p.unauthorized.Get(imageID)
+	v, ok := p.rejections.Get(imageID)
 	if !ok || p.clk.Since(v.(Denial).At) >= awscache.ValidationTTL {
 		return Denial{}, false
 	}
 	return v.(Denial), true
+}
+
+func (p *DefaultProvider) UnreadableSnapshot(imageID string) (time.Time, bool) {
+	v, ok := p.rejections.Get(unreadableSnapshotKey(imageID))
+	if !ok || p.clk.Since(v.(time.Time)) >= awscache.ValidationTTL {
+		return time.Time{}, false
+	}
+	return v.(time.Time), true
 }
 
 // describe stores the instance's Karpenter tasks and when it was checked. An UnauthorizedOperation is logged once

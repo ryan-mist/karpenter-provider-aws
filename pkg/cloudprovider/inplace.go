@@ -228,6 +228,11 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 		// no other node is drained for a swap that would be refused the same way.
 		return string(v1.InPlaceUpgradeReasonUnauthorized), nil
 	}
+	if _, ok := c.rootVolumeProvider.UnreadableSnapshot(target.ID); ok {
+		// EC2 just failed a real swap toward the AMI because the account can't read its root snapshot, which the dry
+		// run doesn't check. The EC2NodeClass persists it on its next reconcile.
+		return string(v1.InPlaceUpgradeReasonSnapshotNotReadable), nil
+	}
 	switch {
 	case target.InPlaceUpgrade == nil:
 		// Only until the EC2NodeClass controller's next reconcile.
@@ -322,6 +327,11 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 		return rebootFailed("InvalidTags", err)
 	}
 	_, err = c.rootVolumeProvider.Replace(ctx, instanceID, e.target.ID, operationID, tags)
+	if rootvolume.IsSnapshotNotReadableError(err) {
+		// This drained node is replaced, and the provider remembers the AMI so no other node is drained toward it.
+		c.recorder.Publish(cloudproviderevents.NodeClaimInPlaceUpgradeFallback(nodeClaim, e.target.ID,
+			fmt.Sprintf("%s (%s)", v1.InPlaceUpgradeReasonSnapshotNotReadable, rootvolume.SnapshotNotReadableMessage)))
+	}
 	return err
 }
 

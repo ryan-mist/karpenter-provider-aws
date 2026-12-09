@@ -348,11 +348,12 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		Expect(snapshotAPI.CallCount()).To(Equal(2))
 	})
-	It("should mark AMIs Unauthorized when the snapshot check is denied", func() {
+	It("should skip the snapshot check when DescribeSnapshots is denied", func() {
 		snapshotAPI.Denied = true
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: "Controller isn't authorized to call ec2:DescribeSnapshots"}))
+		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 	})
 
 	Context("Permission dry run", func() {
@@ -506,14 +507,14 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			// The dry run never creates a task.
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{})).To(HaveField("ReplaceRootVolumeTasks", BeEmpty()))
 		})
-		It("should also dry run DescribeReplaceRootVolumeTasks and DescribeSnapshots, once per cache period", func() {
+		It("should also dry run DescribeReplaceRootVolumeTasks, once per cache period, but not DescribeSnapshots", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			describes := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Len()
 			Expect(describes).To(Equal(1))
 			input := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Pop()
 			Expect(aws.ToBool(input.DryRun)).To(BeTrue())
 			snapshotDryRuns := lo.Filter(snapshotAPI.Calls, func(i *ec2.DescribeSnapshotsInput, _ int) bool { return aws.ToBool(i.DryRun) })
-			Expect(snapshotDryRuns).To(HaveLen(1))
+			Expect(snapshotDryRuns).To(BeEmpty())
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(1))
 			awsEnv.Clock.Step(awscache.ValidationTTL)
@@ -529,15 +530,80 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(dryRuns()).To(BeEmpty())
 			expectNoCondition()
 		})
-		It("should mark AMIs Unauthorized when DescribeSnapshots is denied, without reading snapshots", func() {
+		It("should mark AMIs supported when DescribeSnapshots is denied, and not call it again for the cache period", func() {
 			snapshotAPI.Denied = true
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
-			expected := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: "Controller isn't authorized to call ec2:DescribeSnapshots"}
-			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(expected))
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 			Expect(snapshotAPI.Calls).To(HaveLen(1))
-			Expect(aws.ToBool(snapshotAPI.Calls[0].DryRun)).To(BeTrue())
-			Expect(dryRuns()).To(BeEmpty())
+			Expect(aws.ToBool(snapshotAPI.Calls[0].DryRun)).To(BeFalse())
+			// The swap's own permissions are still dry run.
+			Expect(instanceByImage()).To(HaveLen(2))
 			expectNoCondition()
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(snapshotAPI.Calls).To(HaveLen(1))
+			awsEnv.Clock.Step(awscache.ValidationTTL)
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(snapshotAPI.Calls).To(HaveLen(2))
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+		})
+		Context("Snapshot readability learned from a real swap", func() {
+			learned := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage}
+			// failSwap has a real swap toward the image fail as EC2 fails it for a snapshot the account can't read,
+			// as a drift reboot would see it. The dry run passes.
+			failSwap := func(imageID string) {
+				GinkgoHelper()
+				awsEnv.EC2API.SetReplaceRootVolumeTaskSnapshotUnreadable(imageID)
+				_, err := rootVolumes.Replace(ctx, "i-0123456789abcdef0", imageID, "unreadable", nil)
+				Expect(err).To(HaveOccurred())
+				Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeTrue())
+			}
+			BeforeEach(func() {
+				snapshotAPI.Denied = true
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+				awsEnv.Clock.Step(time.Second)
+				failSwap("ami-amd64")
+			})
+			It("should mark the AMI SnapshotNotReadable on the next reconcile, though its dry run passes", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
+				Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+				Expect(rootVolumes.DryRun(ctx, "i-0123456789abcdef0", "ami-amd64", nil)).To(Succeed())
+				expectNoCondition()
+			})
+			It("should keep the result across a restart and after the cache period while DescribeSnapshots is denied", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				rootVolumes.Reset()
+				restarted := newController()
+				awsEnv.Clock.Step(awscache.ValidationTTL)
+				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
+				awsEnv.Clock.Step(24 * time.Hour)
+				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
+			})
+			It("should keep the result for the cache period, then let an allowed DescribeSnapshots decide", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				// The role gains ec2:DescribeSnapshots and the snapshot is shared.
+				snapshotAPI.Denied = false
+				restarted := newController()
+				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
+				awsEnv.Clock.Step(awscache.ValidationTTL)
+				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+			})
+			It("should keep the result while DescribeSnapshots fails transiently", func() {
+				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+				snapshotAPI.Denied = false
+				snapshotAPI.Error = fmt.Errorf("throttled")
+				restarted := newController()
+				awsEnv.Clock.Step(awscache.ValidationTTL)
+				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
+				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
+				Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
+			})
 		})
 		DescribeTable("should mark AMIs Unauthorized and name the denied action",
 			func(action, message string) {
