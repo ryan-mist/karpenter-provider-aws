@@ -76,6 +76,13 @@ func AWS(c env.Clients) *perf.Provider {
 				AMISelectorTerms:           []v1.AMISelectorTerm{{Alias: "al2023@latest"}},
 				SubnetSelectorTerms:        []v1.SubnetSelectorTerm{{Tags: map[string]string{"karpenter.sh/discovery": cluster}}},
 				SecurityGroupSelectorTerms: []v1.SecurityGroupSelectorTerm{{Tags: map[string]string{"karpenter.sh/discovery": cluster}}},
+				// The AL2023 default root volume, set explicitly as most NodeClasses do, so the per-instance-type
+				// blockDeviceMappings resolution in List and launch template Resolve is measured. Launches are unchanged.
+				BlockDeviceMappings: []*v1.BlockDeviceMapping{{
+					DeviceName: lo.ToPtr("/dev/xvda"),
+					RootVolume: true,
+					EBS:        &v1.BlockDevice{VolumeSize: lo.ToPtr("20Gi"), VolumeType: lo.ToPtr("gp3"), Encrypted: lo.ToPtr(true)},
+				}},
 			}})
 		},
 		NodePool: func(_ *perf.Scenario, nc client.Object) *karpv1.NodePool {

@@ -45,6 +45,7 @@ import (
 	"sigs.k8s.io/karpenter/test/suites/performancev2/perf/scenarios"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	"github.com/aws/karpenter-provider-aws/test/suites/performancev2"
 )
 
@@ -182,6 +183,10 @@ var _ = Describe("AWS plugin", func() {
 		nc := p.NodeClass(&scenarios.Topology)
 		Expect(nc).To(BeAssignableToTypeOf(&v1.EC2NodeClass{}))
 		Expect(nc.(*v1.EC2NodeClass).Spec.Role).To(Equal("KarpenterNodeRole-c1"))
+		// A static copy of the AL2023 default, so it's resolved per instance type but launches and capacity don't change
+		Expect(nc.(*v1.EC2NodeClass).Spec.BlockDeviceMappings).To(ConsistOf(SatisfyAll(
+			HaveField("DeviceName", Equal(amifamily.AL2023{}.EphemeralBlockDevice())), HaveField("RootVolume", BeTrue()),
+			HaveField("EBS", HaveValue(Equal(amifamily.DefaultEBS))))))
 		np := p.NodePool(&scenarios.Topology, nc)
 		Expect(np.Spec.Template.Spec.NodeClassRef.Kind).To(Equal("EC2NodeClass"))
 		Expect(np.Spec.Template.Spec.NodeClassRef.Name).To(Equal(nc.GetName()))
