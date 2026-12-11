@@ -17,6 +17,7 @@ package batcher
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -25,10 +26,12 @@ import (
 	"github.com/samber/lo"
 
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
+	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 )
 
 const (
-	// replaceRootVolumeTasksInstanceIDFilter is the only filter DescribeReplaceRootVolumeTasks supports.
+	// replaceRootVolumeTasksInstanceIDFilter is the filter the batcher coalesces lookups on. EC2 also accepts tag: and
+	// tag-key filters on this API, which a single instance's lookup doesn't need.
 	replaceRootVolumeTasksInstanceIDFilter = "instance-id"
 	// maxReplaceRootVolumeTasksFilterValues caps the instance-id values in one call. EC2 does not publish a limit for
 	// this API; 100 stays well under the 200 values per filter that other EC2 describe APIs accept.
@@ -79,9 +82,16 @@ func execDescribeReplaceRootVolumeTasksBatch(ec2api sdk.EC2API) BatchExecutor[ec
 		tasksByInstance := map[string][]ec2types.ReplaceRootVolumeTask{}
 		errsByInstance := map[string]error{}
 		for _, chunk := range lo.Chunk(instanceIDs, maxReplaceRootVolumeTasksFilterValues) {
-			if err := describeReplaceRootVolumeTasks(ctx, ec2api, chunk, tasksByInstance); err != nil {
+			err := describeReplaceRootVolumeTasks(ctx, ec2api, chunk, tasksByInstance)
+			switch {
+			case err == nil:
+			case len(chunk) > 1 && awserrors.IsInvalidParameterValue(err):
+				// EC2 fails the whole call when one instance ID can't be decoded, so the chunk is described one
+				// instance at a time and only the caller with that ID gets the error.
+				describeReplaceRootVolumeTasksIndividually(ctx, ec2api, chunk, tasksByInstance, errsByInstance)
+			default:
 				// A partial result would read as "this instance has no task", so every caller in the chunk gets the
-				// error instead.
+				// error instead. Throttling and server errors would fail the same way one instance at a time.
 				for _, id := range chunk {
 					errsByInstance[id] = err
 				}
@@ -99,6 +109,28 @@ func execDescribeReplaceRootVolumeTasksBatch(ec2api sdk.EC2API) BatchExecutor[ec
 		}
 		return results
 	}
+}
+
+// describeReplaceRootVolumeTasksIndividually describes each instance on its own, concurrently, recording its tasks in
+// tasksByInstance or its error in errsByInstance.
+func describeReplaceRootVolumeTasksIndividually(ctx context.Context, ec2api sdk.EC2API, instanceIDs []string,
+	tasksByInstance map[string][]ec2types.ReplaceRootVolumeTask, errsByInstance map[string]error) {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, id := range instanceIDs {
+		wg.Go(func() {
+			tasks := map[string][]ec2types.ReplaceRootVolumeTask{}
+			err := describeReplaceRootVolumeTasks(ctx, ec2api, []string{id}, tasks)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errsByInstance[id] = err
+				return
+			}
+			tasksByInstance[id] = append(tasksByInstance[id], tasks[id]...)
+		})
+	}
+	wg.Wait()
 }
 
 // describeReplaceRootVolumeTasks pages the tasks of instanceIDs into tasksByInstance, leaving it untouched on error.

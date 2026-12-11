@@ -121,6 +121,50 @@ var _ = Describe("DescribeReplaceRootVolumeTasks Batcher", func() {
 		}
 		wg.Wait()
 	})
+	It("should fail only the caller whose instance ID EC2 can't decode", func() {
+		// The bad ID shares a chunk with 99 good ones and the next chunk holds the rest.
+		instanceIDs := lo.Times(150, func(i int) string { return fmt.Sprintf("i-%d", i) })
+		instanceIDs[7] = "not-an-instance"
+		for _, id := range instanceIDs {
+			fakeEC2API.PutReplaceRootVolumeTask(task(id))
+		}
+		errs := make([]error, len(instanceIDs))
+		outputs := make([]*ec2.DescribeReplaceRootVolumeTasksOutput, len(instanceIDs))
+		var wg sync.WaitGroup
+		for i, id := range instanceIDs {
+			wg.Go(func() { outputs[i], errs[i] = b.DescribeReplaceRootVolumeTasks(ctx, byInstance(id)) })
+		}
+		wg.Wait()
+		for i := range instanceIDs {
+			if i == 7 {
+				Expect(errs[i]).To(HaveOccurred())
+				Expect(errs[i].Error()).To(ContainSubstring("Invalid Id"))
+				continue
+			}
+			Expect(errs[i]).ToNot(HaveOccurred())
+			Expect(outputs[i].ReplaceRootVolumeTasks).To(HaveLen(1))
+			Expect(aws.ToString(outputs[i].ReplaceRootVolumeTasks[0].InstanceId)).To(Equal(instanceIDs[i]))
+		}
+		// Every value is described at most twice: once in its chunk and once on its own when the chunk failed.
+		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.ForEach(func(call *ec2.DescribeReplaceRootVolumeTasksInput) {
+			Expect(len(call.Filters[0].Values)).To(BeNumerically("<=", 100))
+		})
+		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeNumerically("<=", 2+100))
+	})
+	It("should not describe instances one at a time when the call is throttled", func() {
+		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
+		instanceIDs := []string{"i-1", "i-2", "i-3"}
+		errs := make([]error, len(instanceIDs))
+		var wg sync.WaitGroup
+		for i, id := range instanceIDs {
+			wg.Go(func() { _, errs[i] = b.DescribeReplaceRootVolumeTasks(ctx, byInstance(id)) })
+		}
+		wg.Wait()
+		for _, err := range errs {
+			Expect(err).To(HaveOccurred())
+		}
+		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(1))
+	})
 	DescribeTable("should reject inputs that are not a single instance lookup",
 		func(input *ec2.DescribeReplaceRootVolumeTasksInput) {
 			_, err := b.DescribeReplaceRootVolumeTasks(ctx, input)

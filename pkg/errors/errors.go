@@ -141,6 +141,18 @@ func IgnoreUnauthorizedOperationError(err error) error {
 	return err
 }
 
+// IsInvalidParameterValue reports an InvalidParameterValue error, which EC2 describe calls return for the whole call
+// when one of the IDs in it can't be decoded.
+func IsInvalidParameterValue(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
+		return apiErr.ErrorCode() == RunInstancesInvalidParameterValueCode
+	}
+	return false
+}
+
 func IsRateLimitedError(err error) bool {
 	if err == nil {
 		return false

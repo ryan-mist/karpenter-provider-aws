@@ -220,7 +220,7 @@ func unauthorizedOperation(action, resource string) error {
 	}
 }
 
-// DescribeReplaceRootVolumeTasks supports the instance-id filter and task IDs, the same as EC2. It returns every match
+// DescribeReplaceRootVolumeTasks supports task IDs and the instance-id, tag: and tag-key filters, the same as EC2. It returns every match
 // on one page, sorted by task ID so results are stable.
 func (e *EC2API) DescribeReplaceRootVolumeTasks(_ context.Context, input *ec2.DescribeReplaceRootVolumeTasksInput, _ ...func(*ec2.Options)) (*ec2.DescribeReplaceRootVolumeTasksOutput, error) {
 	b := &e.ReplaceRootVolumeTaskBehavior
@@ -234,12 +234,18 @@ func (e *EC2API) DescribeReplaceRootVolumeTasks(_ context.Context, input *ec2.De
 		if lo.FromPtr(input.DryRun) {
 			return nil, &smithy.GenericAPIError{Code: "DryRunOperation", Message: "Request would have succeeded, but DryRun flag is set."}
 		}
-		var instanceIDs []string
 		for _, filter := range input.Filters {
-			if aws.ToString(filter.Name) != "instance-id" {
-				return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: fmt.Sprintf("unsupported filter %s", aws.ToString(filter.Name))}
+			name := aws.ToString(filter.Name)
+			if name != "instance-id" && name != "tag-key" && !strings.HasPrefix(name, "tag:") {
+				return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: fmt.Sprintf("unsupported filter %s", name)}
 			}
-			instanceIDs = append(instanceIDs, filter.Values...)
+			// EC2 fails the whole call when an instance ID can't be decoded, and returns nothing for one that doesn't
+			// exist.
+			if name == "instance-id" {
+				if _, bad := lo.Find(filter.Values, func(id string) bool { return !strings.HasPrefix(id, "i-") }); bad {
+					return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: "Invalid Id"}
+				}
+			}
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -247,11 +253,27 @@ func (e *EC2API) DescribeReplaceRootVolumeTasks(_ context.Context, input *ec2.De
 			if len(input.ReplaceRootVolumeTaskIds) > 0 && !slices.Contains(input.ReplaceRootVolumeTaskIds, aws.ToString(task.ReplaceRootVolumeTaskId)) {
 				return false
 			}
-			return len(input.Filters) == 0 || slices.Contains(instanceIDs, aws.ToString(task.InstanceId))
+			return lo.EveryBy(input.Filters, func(filter ec2types.Filter) bool { return replaceRootVolumeTaskMatches(task, filter) })
 		})
 		sort.Slice(tasks, func(i, j int) bool {
 			return aws.ToString(tasks[i].ReplaceRootVolumeTaskId) < aws.ToString(tasks[j].ReplaceRootVolumeTaskId)
 		})
 		return &ec2.DescribeReplaceRootVolumeTasksOutput{ReplaceRootVolumeTasks: tasks}, nil
+	})
+}
+
+// replaceRootVolumeTaskMatches reports whether the task matches one of the filter's values. Filter names are checked by
+// the caller.
+func replaceRootVolumeTaskMatches(task ec2types.ReplaceRootVolumeTask, filter ec2types.Filter) bool {
+	name := aws.ToString(filter.Name)
+	switch name {
+	case "instance-id":
+		return slices.Contains(filter.Values, aws.ToString(task.InstanceId))
+	case "tag-key":
+		return lo.SomeBy(task.Tags, func(t ec2types.Tag) bool { return slices.Contains(filter.Values, aws.ToString(t.Key)) })
+	}
+	key := strings.TrimPrefix(name, "tag:")
+	return lo.SomeBy(task.Tags, func(t ec2types.Tag) bool {
+		return aws.ToString(t.Key) == key && slices.Contains(filter.Values, aws.ToString(t.Value))
 	})
 }
