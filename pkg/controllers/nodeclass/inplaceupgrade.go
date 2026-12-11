@@ -216,12 +216,10 @@ func (u *InPlaceUpgrade) evaluate(ctx context.Context, s *inPlaceScope, image am
 // checks returns the AMI checks in order. --disable-dry-run skips the dry runs, like the other EC2NodeClass validation.
 func (u *InPlaceUpgrade) checks(ctx context.Context) []inPlaceCheck {
 	if options.FromContext(ctx).DisableDryRun {
-		return []inPlaceCheck{checkPlatform, checkProductCodes, checkRootSnapshot, u.checkSnapshotReadable}
+		return []inPlaceCheck{checkImage, u.checkSnapshotReadable}
 	}
 	return []inPlaceCheck{
-		checkPlatform,
-		checkProductCodes,
-		checkRootSnapshot,
+		checkImage,
 		u.checkSnapshotReadable,
 		u.checkKnownCreatePermission,
 		checkDescribePermission,
@@ -257,16 +255,10 @@ func (u *InPlaceUpgrade) newScope(ctx context.Context, nodeClass *v1.EC2NodeClas
 	return s
 }
 
-func checkPlatform(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
-	return lo.Ternary(image.Platform == ec2types.PlatformValuesWindows, unsupported(v1.InPlaceUpgradeReasonUnsupportedAMIFamily), nil), false
-}
-
-func checkProductCodes(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
-	return lo.Ternary(image.HasProductCodes, unsupported(v1.InPlaceUpgradeReasonProductCodes), nil), false
-}
-
-func checkRootSnapshot(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
-	return lo.Ternary(image.RootSnapshotID == "", unsupported(v1.InPlaceUpgradeReasonSnapshotNotReadable), nil), false
+// checkImage applies EC2's requirements on the image alone: its platform, product codes and root snapshot.
+func checkImage(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
+	reason := rootvolume.UnsupportedImageReason(image)
+	return lo.Ternary(reason != "", unsupported(reason), nil), false
 }
 
 // checkSnapshotReadable reports an AMI whose root snapshot the account can't create a volume from. The

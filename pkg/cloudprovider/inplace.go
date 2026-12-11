@@ -17,10 +17,8 @@ package cloudprovider
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
-	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/samber/lo"
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -36,20 +34,13 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
 
-// Node-level gates for an in-place root volume replacement. Each names the check that sent a NodeClaim with AMI-only
-// drift down the replace path. AMI-level gates are reported in status.amis[].inPlaceUpgrade and reuse its reasons.
+// Drift gates for an in-place root volume replacement. Each names the check that sent a NodeClaim with AMI-only drift
+// down the replace path. AMI-level gates are reported in status.amis[].inPlaceUpgrade and reuse its reasons, and EC2's
+// requirements on the instance and image are named by rootvolume.UnsupportedReason.
 const (
 	InPlaceGateNotAMIOnly            = "NotAMIOnlyDrift"
 	InPlaceGateNoTargetAMI           = "NoTargetAMI"
 	InPlaceGatePreviousAttemptFailed = "PreviousAttemptFailed"
-	InPlaceGateInstanceNotRunning    = "InstanceNotRunning"
-	InPlaceGateBareMetal             = "BareMetal"
-	InPlaceGateInstanceProductCodes  = "InstanceProductCodes"
-	InPlaceGateInstanceNitroTPM      = "InstanceNitroTPM"
-	InPlaceGateBootMode              = "BootMode"
-	InPlaceGateENA                   = "ENA"
-	InPlaceGateSriovNet              = "SriovNet"
-	InPlaceGateUsageOperation        = "UsageOperation"
 	InPlaceGateTargetIsCurrentImage  = "TargetIsCurrentImage"
 	InPlaceGateRootVolumeDetached    = "RootVolumeDetached"
 	InPlaceGateReplaceInstancePolicy = "ReplaceInstancePolicy"
@@ -57,10 +48,7 @@ const (
 	InPlaceGateNodeClassNotFound     = "NodeClassNotFound"
 )
 
-const (
-	sriovNetSupportSimple                = "simple"
-	rootVolumeReplacementOperationPrefix = "replacing root volume"
-)
+const rootVolumeReplacementOperationPrefix = "replacing root volume"
 
 // rootVolumeTask is the instance's latest Karpenter task, read for NodeClaims in rootvolume.LookupSince's scope.
 type rootVolumeTask struct {
@@ -243,50 +231,12 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 		return string(target.InPlaceUpgrade.Reason), nil
 	case target.ID == currentImageID:
 		return InPlaceGateTargetIsCurrentImage, nil
-	case inst.State != ec2types.InstanceStateNameRunning:
-		return InPlaceGateInstanceNotRunning, nil
-	case isBareMetal(inst.Type):
-		return InPlaceGateBareMetal, nil
-	case len(inst.ProductCodes) > 0:
-		return InPlaceGateInstanceProductCodes, nil
 	}
-	return c.imageAttributeGate(ctx, nodeClass, inst, target)
-}
-
-// imageAttributeGate checks the rules EC2 places on the target image's attributes for the instance.
-func (c *CloudProvider) imageAttributeGate(ctx context.Context, nodeClass *v1.EC2NodeClass, inst *instance.Instance, target *v1.AMI) (string, error) {
 	targetImage, err := c.imageAttributes(ctx, nodeClass, target.ID)
 	if err != nil {
 		return "", err
 	}
-	switch {
-	case bootModeConflicts(targetImage.BootMode, inst.BootMode):
-		return InPlaceGateBootMode, nil
-	// EC2 refuses to replace the root volume of a NitroTPM instance from an AMI without NitroTPM. Every other
-	// combination is allowed.
-	case inst.TpmSupport != "" && targetImage.TpmSupport != ec2types.TpmSupportValuesV20:
-		return InPlaceGateInstanceNitroTPM, nil
-	case inst.EnaSupport && !targetImage.EnaSupport:
-		return InPlaceGateENA, nil
-	case inst.SriovNetSupport == sriovNetSupportSimple && targetImage.SriovNetSupport != sriovNetSupportSimple:
-		return InPlaceGateSriovNet, nil
-	case billingDiffers(targetImage.UsageOperation, inst.UsageOperation):
-		return InPlaceGateUsageOperation, nil
-	}
-	return "", nil
-}
-
-// bootModeConflicts reports whether EC2 refuses the image's boot mode for the instance. EC2 keeps the instance's boot
-// mode. An AMI that requires uefi or legacy-bios must match it; uefi-preferred or an unset boot mode boots in the
-// instance's current mode.
-func bootModeConflicts(image ec2types.BootModeValues, current ec2types.InstanceBootModeValues) bool {
-	return (image == ec2types.BootModeValuesUefi || image == ec2types.BootModeValuesLegacyBios) && string(image) != string(current)
-}
-
-// billingDiffers reports whether the image's billing code differs from the instance's, which EC2 refuses. A code
-// missing on either side is left to EC2, which refuses the create if they differ, and the drained node is replaced.
-func billingDiffers(image, inst string) bool {
-	return image != "" && inst != "" && image != inst
+	return rootvolume.UnsupportedReason(inst, targetImage), nil
 }
 
 // imageAttributes reads the attributes status.amis doesn't carry from the AMI provider's cached list. A target missing
@@ -301,12 +251,6 @@ func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2No
 		return amifamily.AMI{}, fmt.Errorf("getting image attributes, ami %s not found", imageID)
 	}
 	return image, nil
-}
-
-// isBareMetal reports whether EC2 refuses root volume replacement for the instance type. The SDK has no enum for it;
-// bare metal is only a DescribeInstanceTypes field, and every bare metal type has ".metal" in its name.
-func isBareMetal(instanceType ec2types.InstanceType) bool {
-	return strings.Contains(string(instanceType), ".metal")
 }
 
 // replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. When

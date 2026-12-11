@@ -481,10 +481,10 @@ var _ = Describe("In-place AMI drift", func() {
 		It("should keep node gate names distinct from status.amis reasons, which share the fallback event", func() {
 			gates := []string{
 				cloudprovider.InPlaceGateNotAMIOnly, cloudprovider.InPlaceGateNoTargetAMI, cloudprovider.InPlaceGatePreviousAttemptFailed,
-				cloudprovider.InPlaceGateInstanceNotRunning, cloudprovider.InPlaceGateBareMetal, cloudprovider.InPlaceGateInstanceProductCodes,
-				cloudprovider.InPlaceGateInstanceNitroTPM, cloudprovider.InPlaceGateBootMode, cloudprovider.InPlaceGateENA,
-				cloudprovider.InPlaceGateSriovNet, cloudprovider.InPlaceGateUsageOperation, cloudprovider.InPlaceGateTargetIsCurrentImage, cloudprovider.InPlaceGateRootVolumeDetached,
-				cloudprovider.InPlaceGateReplaceInstancePolicy,
+				rootvolume.ReasonInstanceNotRunning, rootvolume.ReasonBareMetal, rootvolume.ReasonInstanceProductCodes,
+				rootvolume.ReasonInstanceNitroTPM, rootvolume.ReasonBootMode, rootvolume.ReasonENA,
+				rootvolume.ReasonSriovNet, rootvolume.ReasonUsageOperation, cloudprovider.InPlaceGateTargetIsCurrentImage, cloudprovider.InPlaceGateRootVolumeDetached,
+				cloudprovider.InPlaceGateReplaceInstancePolicy, cloudprovider.InPlaceGateNoLongerDrifted, cloudprovider.InPlaceGateNodeClassNotFound,
 			}
 			reasons := []v1.InPlaceUpgradeReason{
 				v1.InPlaceUpgradeReasonUnsupportedAMIFamily, v1.InPlaceUpgradeReasonProductCodes, v1.InPlaceUpgradeReasonSnapshotNotReadable,
@@ -552,87 +552,19 @@ var _ = Describe("In-place AMI drift", func() {
 			It("should replace bare metal instances", func() {
 				useInstanceType("m5.metal", oldStandardAMI)
 				apply()
-				expectFallback(cloudprovider.InPlaceGateBareMetal)
+				expectFallback(rootvolume.ReasonBareMetal)
 			})
-			It("should replace instances that aren't running", func() {
-				instance.State = &ec2types.InstanceState{Name: ec2types.InstanceStateNameStopped}
-				apply()
-				expectFallback(cloudprovider.InPlaceGateInstanceNotRunning)
-			})
-			It("should replace instances with product codes", func() {
-				instance.ProductCodes = []ec2types.ProductCode{{ProductCodeId: aws.String("abc")}}
-				apply()
-				expectFallback(cloudprovider.InPlaceGateInstanceProductCodes)
-			})
-			DescribeTable("should follow EC2's NitroTPM rule",
-				func(instanceTPM bool, amiTPM bool, allowed bool) {
-					if instanceTPM {
-						instance.TpmSupport = aws.String("v2.0")
-					}
-					if amiTPM {
-						images[newStandardAMI].TpmSupport = ec2types.TpmSupportValuesV20
-					}
-					apply()
-					if allowed {
-						expectRebootNode()
-					} else {
-						expectFallback(cloudprovider.InPlaceGateInstanceNitroTPM)
-					}
-				},
-				Entry("NitroTPM instance to a NitroTPM AMI", true, true, true),
-				Entry("NitroTPM instance to an AMI without NitroTPM", true, false, false),
-				Entry("instance without NitroTPM to a NitroTPM AMI", false, true, true),
-				Entry("neither uses NitroTPM", false, false, true),
-			)
-			It("should replace when the target AMI requires a different boot mode", func() {
-				images[newStandardAMI].BootMode = ec2types.BootModeValuesUefi
-				apply()
-				expectFallback(cloudprovider.InPlaceGateBootMode)
-			})
-			DescribeTable("should allow boot modes EC2 accepts",
-				func(amiMode ec2types.BootModeValues, instanceMode ec2types.InstanceBootModeValues) {
-					images[newStandardAMI].BootMode = amiMode
-					instance.CurrentInstanceBootMode = instanceMode
-					apply()
-					expectRebootNode()
-				},
-				Entry("unset", ec2types.BootModeValues(""), ec2types.InstanceBootModeValuesLegacyBios),
-				Entry("uefi-preferred", ec2types.BootModeValuesUefiPreferred, ec2types.InstanceBootModeValuesUefi),
-				Entry("matching legacy-bios", ec2types.BootModeValuesLegacyBios, ec2types.InstanceBootModeValuesLegacyBios),
-				Entry("matching uefi", ec2types.BootModeValuesUefi, ec2types.InstanceBootModeValuesUefi),
-			)
+			// rootvolume's suite covers each of EC2's requirements; these check the instance and the target image reach it.
 			It("should replace an ENA instance when the target AMI lacks ENA", func() {
 				images[newStandardAMI].EnaSupport = aws.Bool(false)
 				apply()
-				expectFallback(cloudprovider.InPlaceGateENA)
+				expectFallback(rootvolume.ReasonENA)
 			})
 			It("should allow a non-ENA instance to move to an ENA AMI", func() {
 				instance.EnaSupport = aws.Bool(false)
 				apply()
 				expectRebootNode()
 			})
-			It("should replace an sriov-net instance when the target AMI lacks it", func() {
-				instance.SriovNetSupport = aws.String("simple")
-				apply()
-				expectFallback(cloudprovider.InPlaceGateSriovNet)
-			})
-			It("should replace when the target AMI's billing information differs from the instance's", func() {
-				instance.UsageOperation = aws.String("RunInstances")
-				images[newStandardAMI].UsageOperation = aws.String("RunInstances:0010")
-				apply()
-				expectFallback(cloudprovider.InPlaceGateUsageOperation)
-			})
-			DescribeTable("should allow billing information EC2 accepts or that is unknown",
-				func(instanceCode, amiCode string) {
-					instance.UsageOperation = lo.EmptyableToPtr(instanceCode)
-					images[newStandardAMI].UsageOperation = lo.EmptyableToPtr(amiCode)
-					apply()
-					expectRebootNode()
-				},
-				Entry("matching", "RunInstances", "RunInstances"),
-				Entry("unknown on the instance", "", "RunInstances:0010"),
-				Entry("unknown on the AMI", "RunInstances", ""),
-			)
 			It("should swap in place when the kubelet's Kubernetes minor differs from the target AMI's", func() {
 				// The Kubernetes version isn't checked: the target AMI's version can't be known reliably before boot.
 				node.Status.NodeInfo.KubeletVersion = "v1.32.9"
@@ -1091,7 +1023,7 @@ var _ = Describe("In-place AMI drift", func() {
 		It("should fail the reboot and name the gate when a gate fails at issue time", func() {
 			images[newStandardAMI].EnaSupport = aws.Bool(false)
 			apply()
-			expectRebootFailed(cloudprovider.InPlaceGateENA)
+			expectRebootFailed(rootvolume.ReasonENA)
 			Expect(creates()).To(BeEmpty())
 		})
 		It("should fail the reboot when the node picked up another drift reason", func() {
@@ -1244,7 +1176,7 @@ var _ = Describe("In-place AMI drift", func() {
 			// before the deletion would still be swapped, never plainly rebooted.
 			images[newStandardAMI].EnaSupport = aws.Bool(false)
 			apply()
-			expectRebootFailed(cloudprovider.InPlaceGateENA)
+			expectRebootFailed(rootvolume.ReasonENA)
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 	})
