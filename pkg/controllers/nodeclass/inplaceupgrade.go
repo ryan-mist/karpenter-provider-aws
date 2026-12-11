@@ -46,6 +46,7 @@ import (
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/arczonalshift"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
@@ -116,12 +117,13 @@ type InPlaceUpgrade struct {
 	amiProvider        amifamily.Provider
 	ec2api             sdk.EC2API
 	rootVolumeProvider rootvolume.Provider
+	zonalShiftProvider arczonalshift.Provider
 	snapshotCache      *cache.Cache
 	dryRunCache        *cache.Cache
 }
 
 func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, recorder events.Recorder, amiProvider amifamily.Provider, ec2api sdk.EC2API,
-	rootVolumeProvider rootvolume.Provider) *InPlaceUpgrade {
+	rootVolumeProvider rootvolume.Provider, zonalShiftProvider arczonalshift.Provider) *InPlaceUpgrade {
 	return &InPlaceUpgrade{
 		clk:                clk,
 		kubeClient:         kubeClient,
@@ -129,6 +131,7 @@ func NewInPlaceUpgradeReconciler(clk clock.Clock, kubeClient client.Client, reco
 		amiProvider:        amiProvider,
 		ec2api:             ec2api,
 		rootVolumeProvider: rootVolumeProvider,
+		zonalShiftProvider: zonalShiftProvider,
 		snapshotCache:      cache.New(snapshotReadableTTL, time.Minute),
 		dryRunCache:        cache.New(time.Hour, time.Hour),
 	}
@@ -429,7 +432,8 @@ func (u *InPlaceUpgrade) dryRunCandidates(ctx context.Context, nodeClass *v1.EC2
 		_, err := utils.ParseInstanceID(nc.Status.ProviderID)
 		return nc.DeletionTimestamp.IsZero() && err == nil &&
 			nc.StatusConditions().Get(karpv1.ConditionTypeInitialized).IsTrue() &&
-			!nc.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue()
+			!nc.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue() &&
+			!u.zonallyShifted(ctx, nc)
 	})
 	sort.Slice(candidates, func(i, j int) bool {
 		if !candidates[i].CreationTimestamp.Equal(&candidates[j].CreationTimestamp) {
@@ -438,6 +442,13 @@ func (u *InPlaceUpgrade) dryRunCandidates(ctx context.Context, nodeClass *v1.EC2
 		return candidates[i].Name < candidates[j].Name
 	})
 	return candidates, nil
+}
+
+// zonallyShifted reports whether the NodeClaim is in an availability zone with an active zonal shift. The dry run
+// skips those instances, like the swap and the reboot do, so no call goes to the impaired zone.
+func (u *InPlaceUpgrade) zonallyShifted(ctx context.Context, nodeClaim karpv1.NodeClaim) bool {
+	zoneID := nodeClaim.Labels[v1.LabelTopologyZoneID]
+	return zoneID != "" && u.zonalShiftProvider.IsZonalShifted(ctx, zoneID)
 }
 
 // architectureMatches reports whether the NodeClaim's architecture is one the AMI's status.amis entries allow.

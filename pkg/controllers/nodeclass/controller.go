@@ -56,6 +56,7 @@ import (
 	kubeletcel "github.com/aws/karpenter-provider-aws/pkg/cel"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/arczonalshift"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/capacityreservation"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instanceprofile"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instancetype"
@@ -93,6 +94,7 @@ func NewController(
 	capacityReservationProvider capacityreservation.Provider,
 	placementGroupProvider placementgroup.Provider,
 	rootVolumeProvider rootvolume.Provider,
+	zonalShiftProvider arczonalshift.Provider,
 	ec2api sdk.EC2API,
 	validationCache *cache.Cache,
 	recreationCache *cache.Cache,
@@ -111,7 +113,7 @@ func NewController(
 		reconcilers: []reconcile.TypedReconciler[*v1.EC2NodeClass]{
 			NewAMIReconciler(clk, amiProvider),
 			// Must run right after the AMI reconciler, which rebuilds status.amis.
-			NewInPlaceUpgradeReconciler(clk, kubeClient, recorder, amiProvider, ec2api, rootVolumeProvider),
+			NewInPlaceUpgradeReconciler(clk, kubeClient, recorder, amiProvider, ec2api, rootVolumeProvider, zonalShiftProvider),
 			NewCapacityReservationReconciler(clk, capacityReservationProvider),
 			NewPlacementGroupReconciler(clk, placementGroupProvider),
 			NewSubnetReconciler(clk, subnetProvider),

@@ -1126,7 +1126,7 @@ Nodes that use [`instanceStorePolicy: RAID0`]({{< ref "#specinstancestorepolicy"
 Replacing root volumes requires additional IAM permissions, see [`AllowScopedReplaceRootVolume`]({{<ref "../reference/cloudformation#allowscopedreplacerootvolume" >}}) and the statements after it.
 Karpenter tags each replace root volume task like the instances it launches, so IAM policies can scope the task by the same tags.
 
-Before it drains any node, Karpenter checks the permissions with `DryRun` calls to `CreateReplaceRootVolumeTask`, against a running node of each AMI's architecture, and to `DescribeReplaceRootVolumeTasks`.
+Before it drains any node, Karpenter checks the permissions with `DryRun` calls to `CreateReplaceRootVolumeTask`, against a running node of each AMI's architecture outside zonally shifted availability zones, and to `DescribeReplaceRootVolumeTasks`.
 A denied call marks the AMIs it affects `Unauthorized` in [`status.amis`]({{< ref "#statusamis" >}}), with a `message` naming the call, so drifted nodes are replaced instead.
 When tagging the task is denied, the message names the missing tag-on-create permission (`ec2:CreateTags` for `CreateReplaceRootVolumeTask`).
 The checks only write `status.amis`, never an EC2NodeClass condition, so a missing permission never blocks launches.

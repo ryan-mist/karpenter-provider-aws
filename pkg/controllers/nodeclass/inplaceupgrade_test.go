@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/arczonalshift"
+	arczonalshifttypes "github.com/aws/aws-sdk-go-v2/service/arczonalshift/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
@@ -79,7 +81,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 	newController := func() *nodeclass.Controller {
 		return nodeclass.NewController(awsEnv.Clock, env.Client, cloudProvider, events.NewRecorder(&record.FakeRecorder{}), fake.DefaultRegion,
 			awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider,
-			awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.RootVolumeProvider, awsEnv.EC2API, awsEnv.ValidationCache,
+			awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.RootVolumeProvider, awsEnv.ZonalShiftProvider, awsEnv.EC2API, awsEnv.ValidationCache,
 			awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
 	}
 
@@ -254,7 +256,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		// The AMI reconciler normally leaves the list cached; drop it so the in-place reconciler's own List fails.
 		awsEnv.AMICache.Flush()
 		awsEnv.EC2API.NextError.Set(fmt.Errorf("throttled"))
-		result, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider).Reconcile(ctx, nodeClass)
+		result, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider, awsEnv.ZonalShiftProvider).Reconcile(ctx, nodeClass)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(result.RequeueAfter).To(Equal(time.Minute))
 		Expect(nodeClass.Status.AMIs).To(HaveLen(2))
@@ -334,7 +336,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			{ID: "ami-amd64", Requirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelInstanceGPUCount, Operator: corev1.NodeSelectorOpExists}}},
 			{ID: "ami-amd64", Requirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelInstanceAcceleratorCount, Operator: corev1.NodeSelectorOpExists}}},
 		}
-		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider).Reconcile(ctx, nodeClass)
+		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider, awsEnv.ZonalShiftProvider).Reconcile(ctx, nodeClass)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(withoutTime(nodeClass.Status.AMIs[0].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		Expect(withoutTime(nodeClass.Status.AMIs[1].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
@@ -441,7 +443,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 				recorder = record.NewFakeRecorder(100)
 				dryRunController = nodeclass.NewController(awsEnv.Clock, env.Client, cloudProvider, events.NewRecorder(recorder), fake.DefaultRegion,
 					awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider,
-					awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.RootVolumeProvider, awsEnv.EC2API, awsEnv.ValidationCache,
+					awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.RootVolumeProvider, awsEnv.ZonalShiftProvider, awsEnv.EC2API, awsEnv.ValidationCache,
 					awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
 			})
 			It("should make no in-place EC2 calls and write no inPlaceUpgrade", func() {
@@ -732,6 +734,28 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 			Expect(lo.Map(dryRuns(), func(i *ec2.CreateReplaceRootVolumeTaskInput, _ int) string { return aws.ToString(i.InstanceId) })).To(HaveEach("i-0eeeeeeeeeeeeeeee"))
 		})
+		It("should not dry run against a node in a zonally shifted availability zone", func() {
+			ExpectDeleted(ctx, env.Client, armNodeClaim)
+			nodeClaim.Labels[v1.LabelTopologyZoneID] = "tstz1-az1"
+			ExpectApplied(ctx, env.Client, nodeClaim)
+			awsEnv.ARCZonalShiftAPI.GetManagedResourceBehavior.Output.Set(&arczonalshift.GetManagedResourceOutput{
+				ZonalShifts: []arczonalshifttypes.ZonalShiftInResource{{
+					AwayFrom:      aws.String("tstz1-az1"),
+					ExpiryTime:    aws.Time(time.Now().Add(time.Hour)),
+					AppliedStatus: arczonalshifttypes.AppliedStatusApplied,
+				}},
+			})
+			Expect(awsEnv.ZonalShiftProvider.UpdateZonalShifts(ctx)).To(Succeed())
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64").Message).To(Equal("waiting for a running node to check permissions against"))
+			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(0))
+			// A node in another zone is used instead.
+			other := nodeClaimFor("i-0eeeeeeeeeeeeeeee", karpv1.ArchitectureAmd64)
+			other.Labels[v1.LabelTopologyZoneID] = "tstz1-az2"
+			ExpectApplied(ctx, env.Client, other)
+			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
+			Expect(instanceByImage()).To(Equal(map[string]string{"ami-amd64": "i-0eeeeeeeeeeeeeeee"}))
+		})
 		It("should not dry run AMIs that already failed another check", func() {
 			amd64Image.ProductCodes = []ec2types.ProductCode{{ProductCodeId: aws.String("abc123"), ProductCodeType: ec2types.ProductCodeValuesMarketplace}}
 			setImages(amd64Image, arm64Image)
@@ -837,7 +861,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
 			first := lastTransition()
 			// The in-place reconciler is driven directly, so its own AMI List can fail while status.amis is kept.
-			reconciler := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider)
+			reconciler := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, env.Client, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider, awsEnv.ZonalShiftProvider)
 			amd64 := func() *v1.InPlaceUpgrade {
 				GinkgoHelper()
 				ami, ok := lo.Find(nodeClass.Status.AMIs, func(a v1.AMI) bool { return a.ID == "ami-amd64" })
