@@ -392,13 +392,12 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 
 // replaceInstanceDriftStatus answers drift on a ReplaceInstance EC2NodeClass, which may still have a task from before.
 func (c *CloudProvider) replaceInstanceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
-	switch {
-	case task == nil:
-	case !task.Terminal():
+	if task != nil && !task.Terminal() {
 		return cloudprovider.DriftStatus{}, taskInProgressError(task)
-	case task.Succeeded() && task.ImageID != "" && task.ImageID != nodeClaim.Status.ImageID:
+	}
+	if image := imageAfter(nodeClaim.Status.ImageID, task); image != nodeClaim.Status.ImageID {
 		nodeClaim = nodeClaim.DeepCopy()
-		nodeClaim.Status.ImageID = task.ImageID
+		nodeClaim.Status.ImageID = image
 	}
 	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
 }

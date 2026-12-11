@@ -380,6 +380,10 @@ var _ = Describe("In-place AMI drift", func() {
 				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
 				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
+			It("should keep status.imageID when a succeeded task names no image", func() {
+				addTask(task("", ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
+				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+			})
 			It("should wait while a swap's task is still running", func() {
 				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
 				expectInProgress("is in-progress")

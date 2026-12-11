@@ -103,22 +103,27 @@ func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *kar
 // drift: terminating mid-swap would leave the original root behind. A succeeded task means the node runs its image
 // even before status.imageID catches up.
 func (r rootVolumeTask) image(nodeClaim *karpv1.NodeClaim, reboot bool) (string, bool, error) {
-	task := r.task
-	switch {
-	case !r.inScope:
-	case task != nil && !task.Terminal():
-		return "", false, taskInProgressError(task)
-	case !reboot && r.rebooting && !r.ofThisReboot():
+	if !r.inScope {
+		return nodeClaim.Status.ImageID, false, nil
+	}
+	if r.task != nil && !r.task.Terminal() {
+		return "", false, taskInProgressError(r.task)
+	}
+	if !reboot && r.rebooting && !r.ofThisReboot() {
 		// The reboot may be swapping the root volume and not have created its task yet. Its outcome is only known
 		// once this reboot's task finishes, or the reboot ends.
 		return "", false, cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("node is rebooting, waiting for its root volume replacement outcome"))
-	case task == nil:
-	case task.Succeeded() && task.ImageID != "":
-		return task.ImageID, false, nil
-	case task.Failed():
-		return nodeClaim.Status.ImageID, true, nil
 	}
-	return nodeClaim.Status.ImageID, false, nil
+	return imageAfter(nodeClaim.Status.ImageID, r.task), r.task != nil && r.task.Failed(), nil
+}
+
+// imageAfter returns the image the node runs after a finished task: the task's image when it succeeded, and current
+// otherwise or without a task.
+func imageAfter(current string, task *rootvolume.Task) string {
+	if task != nil && task.Succeeded() && task.ImageID != "" {
+		return task.ImageID
+	}
+	return current
 }
 
 // inPlaceEvaluation is the outcome of evaluating a NodeClaim on a ReplaceRootVolume EC2NodeClass.
