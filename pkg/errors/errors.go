@@ -15,6 +15,7 @@ limitations under the License.
 package errors
 
 import (
+	"regexp"
 	"strings"
 
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
@@ -33,6 +34,9 @@ const (
 	InsufficientFreeAddressesInSubnetErrorCode     = "InsufficientFreeAddressesInSubnet"
 	MaxFleetCountExceededErrorCode                 = "MaxFleetCountExceeded"
 	InvalidUserDataMalformedCode                   = "InvalidUserData.Malformed"
+	// SnapshotNotFoundErrorCode is what CreateReplaceRootVolumeTask returns when the account can't create a volume
+	// from the image's root snapshot, as for an AMI shared with launch permission only.
+	SnapshotNotFoundErrorCode = "InvalidSnapshot.NotFound"
 )
 
 var (
@@ -50,6 +54,18 @@ var (
 		"EntityAlreadyExists",
 		"InvalidLaunchTemplateName.AlreadyExistsException",
 	)
+
+	// replaceRootVolumeRejectedErrorCodes are CreateReplaceRootVolumeTask errors a retry can't fix. The prefixes cover
+	// the families EC2 returns.
+	replaceRootVolumeRejectedErrorCodes = sets.New(
+		UnauthorizedOperationErrorCode,
+		SnapshotNotFoundErrorCode,
+		"OperationNotPermitted",
+	)
+	replaceRootVolumeRejectedErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
+
+	// deniedActionPattern finds the action EC2 names in an UnauthorizedOperation message.
+	deniedActionPattern = regexp.MustCompile(`not authorized to perform:? (ec2:[A-Za-z]+)`)
 
 	reservationCapacityExceededErrorCode = "ReservationCapacityExceeded"
 	// returned when launching into an interruptible capacity reservation that is being reclaimed
@@ -139,6 +155,45 @@ func IgnoreUnauthorizedOperationError(err error) error {
 		return nil
 	}
 	return err
+}
+
+// DeniedAction returns the action EC2 named in an UnauthorizedOperation error, or fallback when it named none. It
+// keeps only the action, without the resource, so messages built from it are the same across resources.
+func DeniedAction(err error, fallback string) string {
+	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
+		if m := deniedActionPattern.FindStringSubmatch(apiErr.ErrorMessage()); m != nil {
+			return m[1]
+		}
+	}
+	return fallback
+}
+
+// IsSnapshotNotFound reports an InvalidSnapshot.NotFound error.
+func IsSnapshotNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
+		return apiErr.ErrorCode() == SnapshotNotFoundErrorCode
+	}
+	return false
+}
+
+// IsReplaceRootVolumeRejected reports a CreateReplaceRootVolumeTask error that a retry with the same parameters can't
+// fix, and returns its code.
+func IsReplaceRootVolumeRejected(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	apiErr, ok := lo.ErrorsAs[smithy.APIError](err)
+	if !ok {
+		return "", false
+	}
+	code := apiErr.ErrorCode()
+	if replaceRootVolumeRejectedErrorCodes.Has(code) || lo.SomeBy(replaceRootVolumeRejectedErrorCodePrefixes, func(p string) bool { return strings.HasPrefix(code, p) }) {
+		return code, true
+	}
+	return "", false
 }
 
 // IsInvalidParameterValue reports an InvalidParameterValue error, which EC2 describe calls return for the whole call

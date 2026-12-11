@@ -133,7 +133,7 @@ type Provider interface {
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
 	// Unauthorized returns the denial Replace got toward imageID within the last awscache.ValidationTTL, if any.
 	Unauthorized(imageID string) (Denial, bool)
-	// UnreadableSnapshot returns when Replace toward imageID last failed with SnapshotNotFoundErrorCode, if within the
+	// UnreadableSnapshot returns when Replace toward imageID last failed with awserrors.SnapshotNotFoundErrorCode, if within the
 	// last awscache.ValidationTTL.
 	UnreadableSnapshot(imageID string) (time.Time, bool)
 }

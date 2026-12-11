@@ -20,14 +20,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
-	"github.com/aws/smithy-go"
 	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
 	"k8s.io/utils/clock"
@@ -51,19 +49,9 @@ func Token(operationID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SnapshotNotFoundErrorCode is what CreateReplaceRootVolumeTask returns when the account can't create a volume from the
-// image's root snapshot, as for an AMI shared with launch permission only. The dry run doesn't check the snapshot, so
-// only the real call finds out.
-const SnapshotNotFoundErrorCode = "InvalidSnapshot.NotFound"
-
 // SnapshotNotReadableMessage is the status.amis[].inPlaceUpgrade message for an AMI that a real swap found unreadable.
-const SnapshotNotReadableMessage = "CreateReplaceRootVolumeTask returned " + SnapshotNotFoundErrorCode + " for the root snapshot"
-
-// deterministicCreateErrorCodes are create errors a retry can't fix. Prefix matches cover the families EC2 returns.
-var (
-	deterministicCreateErrorCodes        = []string{awserrors.UnauthorizedOperationErrorCode, SnapshotNotFoundErrorCode, "OperationNotPermitted"}
-	deterministicCreateErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
-)
+// The dry run doesn't check the snapshot, so only the real call finds out.
+const SnapshotNotReadableMessage = "CreateReplaceRootVolumeTask returned " + awserrors.SnapshotNotFoundErrorCode + " for the root snapshot"
 
 // rejectedError is an EC2 error a retry can't fix. Code is EC2's error code.
 type rejectedError struct {
@@ -78,7 +66,7 @@ func (e *rejectedError) Unwrap() error { return e.err }
 // IsSnapshotNotReadableError reports whether Replace failed because the account can't read the image's root snapshot.
 func IsSnapshotNotReadableError(err error) bool {
 	rejected, ok := lo.ErrorsAs[*rejectedError](err)
-	return ok && rejected.Code == SnapshotNotFoundErrorCode
+	return ok && rejected.Code == awserrors.SnapshotNotFoundErrorCode
 }
 
 // entry is an instance's cache entry: Karpenter's tasks on it, keyed by task ID.
@@ -277,20 +265,16 @@ func (p *DefaultProvider) describeDenied() bool {
 // returns our own task before this check).
 func (p *DefaultProvider) createError(imageID string, err error) error {
 	wrapped := fmt.Errorf("creating replace root volume task, %w", err)
-	var code string
-	if apiErr, ok := lo.ErrorsAs[smithy.APIError](err); ok {
-		code = apiErr.ErrorCode()
+	if code, ok := awserrors.IsReplaceRootVolumeRejected(err); ok {
+		switch {
+		case awserrors.IsUnauthorizedOperationError(err):
+			p.recordUnauthorized(imageID, awserrors.DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
+		case awserrors.IsSnapshotNotFound(err):
+			p.rejections.SetDefault(unreadableSnapshotKey(imageID), p.clk.Now())
+		}
+		return &rejectedError{Code: code, err: wrapped}
 	}
-	switch {
-	case code == awserrors.UnauthorizedOperationErrorCode:
-		p.recordUnauthorized(imageID, DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
-		return &rejectedError{Code: code, err: wrapped}
-	case code == SnapshotNotFoundErrorCode:
-		p.rejections.SetDefault(unreadableSnapshotKey(imageID), p.clk.Now())
-		return &rejectedError{Code: code, err: wrapped}
-	case lo.Contains(deterministicCreateErrorCodes, code) || lo.SomeBy(deterministicCreateErrorCodePrefixes, func(p string) bool { return strings.HasPrefix(code, p) }):
-		return &rejectedError{Code: code, err: wrapped}
-	case awserrors.IsNotFound(err):
+	if awserrors.IsNotFound(err) {
 		return cloudprovider.NewNodeClaimNotFoundError(wrapped)
 	}
 	return wrapped

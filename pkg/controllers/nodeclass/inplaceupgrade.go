@@ -374,7 +374,7 @@ func (u *InPlaceUpgrade) dryRun(ctx context.Context, nodeClass *v1.EC2NodeClass,
 	case err == nil:
 		result = dryRunResult{allowed: true, at: u.clk.Now()}
 	case awserrors.IsUnauthorizedOperationError(err):
-		result = dryRunResult{deniedAction: rootvolume.DeniedAction(err, action), at: u.clk.Now()}
+		result = dryRunResult{deniedAction: awserrors.DeniedAction(err, action), at: u.clk.Now()}
 	default:
 		log.FromContext(ctx).WithValues("check", key).Error(err, "failed in-place upgrade dry run")
 		return dryRunResult{}, false

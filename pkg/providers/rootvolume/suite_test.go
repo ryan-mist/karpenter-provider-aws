@@ -33,6 +33,7 @@ import (
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
+	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 
@@ -164,7 +165,7 @@ var _ = Describe("DryRunDescribe", func() {
 		apiErr, ok := lo.ErrorsAs[smithy.APIError](err)
 		Expect(ok).To(BeTrue())
 		Expect(apiErr.ErrorCode()).To(Equal("UnauthorizedOperation"))
-		Expect(rootvolume.DeniedAction(err, "")).To(Equal("ec2:DescribeReplaceRootVolumeTasks"))
+		Expect(awserrors.DeniedAction(err, "")).To(Equal("ec2:DescribeReplaceRootVolumeTasks"))
 	})
 })
 
@@ -230,10 +231,33 @@ var _ = Describe("DeniedAction", func() {
 	It("should name the action from EC2's message or fall back", func() {
 		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
 		err := provider.DryRun(ctx, "i-dryrun", "ami-target", nil)
-		Expect(rootvolume.DeniedAction(err, "fallback")).To(Equal("ec2:CreateTags"))
-		Expect(rootvolume.DeniedAction(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "nope"}, "fallback")).To(Equal("fallback"))
-		Expect(rootvolume.DeniedAction(fmt.Errorf("not an API error"), "fallback")).To(Equal("fallback"))
+		Expect(awserrors.DeniedAction(err, "fallback")).To(Equal("ec2:CreateTags"))
+		Expect(awserrors.DeniedAction(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "nope"}, "fallback")).To(Equal("fallback"))
+		Expect(awserrors.DeniedAction(fmt.Errorf("not an API error"), "fallback")).To(Equal("fallback"))
 	})
+})
+
+var _ = Describe("IsReplaceRootVolumeRejected", func() {
+	DescribeTable("should reject only the codes a retry can't fix",
+		func(err error, rejected bool) {
+			code, ok := awserrors.IsReplaceRootVolumeRejected(err)
+			Expect(ok).To(Equal(rejected))
+			if rejected {
+				Expect(code).To(Equal(lo.Must(lo.ErrorsAs[smithy.APIError](err)).ErrorCode()))
+			}
+		},
+		Entry("UnauthorizedOperation", &smithy.GenericAPIError{Code: "UnauthorizedOperation"}, true),
+		Entry("InvalidSnapshot.NotFound", &smithy.GenericAPIError{Code: "InvalidSnapshot.NotFound"}, true),
+		Entry("OperationNotPermitted", &smithy.GenericAPIError{Code: "OperationNotPermitted"}, true),
+		Entry("an InvalidParameter code", &smithy.GenericAPIError{Code: "InvalidParameterCombination"}, true),
+		Entry("an InvalidAMIID code", fmt.Errorf("wrapped, %w", &smithy.GenericAPIError{Code: "InvalidAMIID.Malformed"}), true),
+		Entry("IdempotentParameterMismatch", &smithy.GenericAPIError{Code: "IdempotentParameterMismatch"}, false),
+		Entry("IncorrectInstanceState", &smithy.GenericAPIError{Code: "IncorrectInstanceState"}, false),
+		Entry("InvalidInstanceID.NotFound", &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"}, false),
+		Entry("throttling", &smithy.GenericAPIError{Code: "RequestLimitExceeded"}, false),
+		Entry("a non-API error", fmt.Errorf("connection reset"), false),
+		Entry("nil", nil, false),
+	)
 })
 
 var _ = Describe("Replace", func() {
