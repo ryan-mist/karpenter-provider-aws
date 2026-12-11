@@ -192,6 +192,21 @@ var _ = Describe("Unauthorized", func() {
 })
 
 var _ = Describe("UnreadableSnapshot", func() {
+	It("should return the operation's task on a retry even after the image's snapshot became unreadable", func() {
+		instanceID := fake.InstanceID()
+		created, err := provider.Replace(ctx, instanceID, "ami-1", "operation", nil)
+		Expect(err).ToNot(HaveOccurred())
+		// EC2 answers a token it has seen before it checks the snapshot, so the retry joins the task.
+		fakeEC2API.SetReplaceRootVolumeTaskSnapshotUnreadable("ami-1")
+		retried, err := provider.Replace(ctx, instanceID, "ami-1", "operation", nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(retried.ID).To(Equal(created.ID))
+		_, ok := provider.UnreadableSnapshot("ami-1")
+		Expect(ok).To(BeFalse())
+		// A new operation's create checks the snapshot.
+		_, err = provider.Replace(ctx, fake.InstanceID(), "ami-1", "other", nil)
+		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeTrue())
+	})
 	It("should remember a create that couldn't read the root snapshot per image for ValidationTTL", func() {
 		fakeEC2API.SetReplaceRootVolumeTaskSnapshotUnreadable("ami-1")
 		// The dry run doesn't check the snapshot.

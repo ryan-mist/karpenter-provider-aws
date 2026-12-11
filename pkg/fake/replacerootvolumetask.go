@@ -162,9 +162,6 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 				Message: "Request would have succeeded, but DryRun flag is set.",
 			}
 		}
-		if b.unreadableSnapshotImages[aws.ToString(input.ImageId)] {
-			return nil, &smithy.GenericAPIError{Code: "InvalidSnapshot.NotFound", Message: "The snapshot does not exist."}
-		}
 		var tags []ec2types.Tag
 		for _, spec := range input.TagSpecifications {
 			if spec.ResourceType == ec2types.ResourceTypeReplaceRootVolumeTask {
@@ -183,6 +180,10 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 			}
 			task := b.replaceRootVolumeTasks[req.taskID]
 			return &ec2.CreateReplaceRootVolumeTaskOutput{ReplaceRootVolumeTask: &task}, nil
+		}
+		// EC2 answers a client token it has seen before checking the image's snapshot.
+		if b.unreadableSnapshotImages[aws.ToString(input.ImageId)] {
+			return nil, &smithy.GenericAPIError{Code: "InvalidSnapshot.NotFound", Message: "The snapshot does not exist."}
 		}
 		for _, task := range b.replaceRootVolumeTasks {
 			if aws.ToString(task.InstanceId) == aws.ToString(input.InstanceId) && !fakeReplaceRootVolumeTaskTerminal(task.TaskState) {
