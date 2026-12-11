@@ -321,8 +321,9 @@ func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	return err
 }
 
-// Reboot replaces the root volume instead of rebooting when it resolves AMI drift on a ReplaceRootVolume EC2NodeClass
-// (see replaceRootVolume). Every other reboot, including repair, is a plain RebootInstances.
+// Reboot replaces the root volume instead of rebooting when core committed the reboot to resolve drift (see
+// driftReboot), and fails the reboot when it can't, so core replaces the node. Every other reboot, including repair, is
+// a plain RebootInstances.
 func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, operationID string) error {
 	id, err := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
 	if err != nil {
@@ -355,12 +356,12 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	case err != nil:
 		return err
 	case nodeClass == nil:
-		// The NodePool or EC2NodeClass is gone or terminating, so drift can't be evaluated. Finish the committed reboot.
-		return c.instanceProvider.Reboot(ctx, instanceID, operationID)
+		// The NodePool or EC2NodeClass is gone or terminating, so drift can't be evaluated. The drained node is replaced.
+		return rebootFailed(InPlaceGateNodeClassNotFound, nil)
 	case replacesRootVolume(ctx, nodeClass):
 		return c.replaceRootVolume(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
 	}
-	return c.finishDriftRebootAfterPolicyChange(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
+	return c.finishDriftRebootAfterPolicyChange(ctx, nodeClaim, nodeClass, rv)
 }
 
 func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {

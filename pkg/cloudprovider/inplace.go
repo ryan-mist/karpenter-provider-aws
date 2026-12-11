@@ -53,6 +53,8 @@ const (
 	InPlaceGateTargetIsCurrentImage  = "TargetIsCurrentImage"
 	InPlaceGateRootVolumeDetached    = "RootVolumeDetached"
 	InPlaceGateReplaceInstancePolicy = "ReplaceInstancePolicy"
+	InPlaceGateNoLongerDrifted       = "NoLongerDrifted"
+	InPlaceGateNodeClassNotFound     = "NodeClassNotFound"
 )
 
 const (
@@ -307,9 +309,9 @@ func isBareMetal(instanceType ec2types.InstanceType) bool {
 	return strings.Contains(string(instanceType), ".metal")
 }
 
-// replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. No
-// drift left: plain reboot. Still drifted but a gate fails or EC2 rejects the task: NodeRebootFailedError, and core
-// replaces the drained node.
+// replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. When
+// the drift is gone, a gate fails or EC2 rejects the task, it returns NodeRebootFailedError and core replaces the
+// drained node. A drift reboot either swaps the root volume or fails; it never falls back to a plain RebootInstances.
 func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, instanceID, operationID string, rv rootVolumeTask) error {
 	e, err := c.evaluateInPlace(ctx, nodeClaim, nodeClass, rv, true)
 	if err != nil {
@@ -317,8 +319,9 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 	}
 	switch {
 	case len(e.reasons) == 0:
-		// The drift resolved itself after the commit, for example because the EC2NodeClass was reverted.
-		return c.instanceProvider.Reboot(ctx, instanceID, operationID)
+		// The drift resolved itself after the commit, for example because the EC2NodeClass was reverted. The node is
+		// already drained, so it is replaced.
+		return rebootFailed(InPlaceGateNoLongerDrifted, nil)
 	case e.gate != "":
 		return rebootFailed(e.gate, nil)
 	}
@@ -337,9 +340,8 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 
 // finishDriftRebootAfterPolicyChange issues a drift reboot that core committed while the EC2NodeClass used
 // ReplaceRootVolume, after the EC2NodeClass switched to ReplaceInstance or RebootForDrift was disabled during the
-// drain. The drained node is replaced
-// if it is still drifted, and plainly rebooted to finish the committed operation if not.
-func (c *CloudProvider) finishDriftRebootAfterPolicyChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, instanceID, operationID string, rv rootVolumeTask) error {
+// drain. The drained node is replaced whether or not it is still drifted.
+func (c *CloudProvider) finishDriftRebootAfterPolicyChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) error {
 	// Waits on any unfinished task and credits a succeeded one's image, like GetDriftStatus.
 	s, err := c.replaceInstanceDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
 	if err != nil {
@@ -348,7 +350,7 @@ func (c *CloudProvider) finishDriftRebootAfterPolicyChange(ctx context.Context, 
 	if s.Action == cloudprovider.ReplaceNode {
 		return rebootFailed(InPlaceGateReplaceInstancePolicy, nil)
 	}
-	return c.instanceProvider.Reboot(ctx, instanceID, operationID)
+	return rebootFailed(InPlaceGateNoLongerDrifted, nil)
 }
 
 // rebootFailed fails a drift reboot whose root volume can't be replaced, so core replaces the drained node and reports

@@ -1102,10 +1102,14 @@ Nodes in an availability zone with an active zonal shift also wait.
 
 ### What happens during the replacement
 
-Karpenter drains the node, then checks again before starting the replacement, since the EC2NodeClass or the instance may have changed during the drain:
+Karpenter drains the node, then checks again before starting the replacement, since the EC2NodeClass or the instance may have changed during the drain.
+When the root volume can't be replaced, the reboot fails and Karpenter replaces the drained node; it never falls back to a plain reboot.
+The NodeClaim's `RebootFailed` event names the cause after `replacing root volume`:
 
-- When the node is no longer drifted, for example because the EC2NodeClass was reverted, Karpenter reboots it without replacing the root volume.
-- When the node is still drifted but its root volume can't be replaced, because a check now fails, the policy was switched to `ReplaceInstance`, or EC2 rejects the replacement, the reboot fails and Karpenter replaces the drained node. The NodeClaim's `RebootFailed` event names the cause after `replacing root volume`.
+- The node is no longer drifted, for example because the EC2NodeClass was reverted (`NoLongerDrifted`).
+- The NodePool or EC2NodeClass was deleted (`NodeClassNotFound`).
+- The policy was switched to `ReplaceInstance` (`ReplaceInstancePolicy`).
+- A check now fails (the check's reason), or EC2 rejects the replacement (EC2's error code).
 
 Once the replacement starts, the node counts against the `Drifted` [disruption budget]({{<ref "./disruption#nodepool-disruption-budgets" >}}) until it is initialized again, and Karpenter doesn't consider it for drift until the replacement's outcome is known: the NodeClaim keeps its `Drifted` condition and no other disruption is started for it while EC2 reports the replace root volume task as unfinished, however long that takes.
 When the replacement succeeds, Karpenter updates the NodeClaim's `status.imageID` to the new AMI and deletes the replaced root volume.
