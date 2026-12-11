@@ -771,6 +771,25 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(0))
 			expectNoCondition()
 		})
+		It("should mark the AMI Unauthorized when EC2 denies a real swap while dry runs are disabled", func() {
+			dryRunCtx := options.ToContext(ctx, test.Options(test.OptionsFields{DisableDryRun: lo.ToPtr(true)}))
+			ExpectObjectReconciled(dryRunCtx, env.Client, dryRunController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+			// A drift reboot's swap is the first call EC2 sees, and it is denied.
+			awsEnv.Clock.Step(time.Second)
+			refuseSwap("ami-amd64", "ec2:CreateReplaceRootVolumeTask")
+			calls := awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()
+			ExpectObjectReconciled(dryRunCtx, env.Client, dryRunController, nodeClass)
+			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(calls))
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: "Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask"}))
+			Expect(inPlaceUpgrade("ami-arm64").Supported).To(BeTrue())
+			expectNoCondition()
+			// Once the denial lapses, the AMI is supported again, since no dry run can tell.
+			awsEnv.Clock.Step(awscache.ValidationTTL)
+			ExpectObjectReconciled(dryRunCtx, env.Client, dryRunController, nodeClass)
+			Expect(inPlaceUpgrade("ami-amd64").Supported).To(BeTrue())
+			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(calls))
+		})
 		It("should report denials only per AMI, keeping the EC2NodeClass Ready", func() {
 			awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
 			ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)

@@ -1131,7 +1131,7 @@ A denied call marks the AMIs it affects `Unauthorized` in [`status.amis`]({{< re
 When tagging the task is denied, the message names the missing tag-on-create permission (`ec2:CreateTags` for `CreateReplaceRootVolumeTask`).
 The checks only write `status.amis`, never an EC2NodeClass condition, so a missing permission never blocks launches.
 If EC2 denies a real replacement anyway, that node is replaced, and other nodes drifting to the same AMI are replaced instead of drained until the next check.
-With `--disable-dry-run`, the checks are skipped.
+With `--disable-dry-run`, the checks are skipped; a real replacement EC2 denies still marks the AMI `Unauthorized` for 30 minutes.
 
 `ec2:DescribeSnapshots` is optional. The `CreateReplaceRootVolumeTask` dry run passes even when the account can't read the AMI's root snapshot, so Karpenter reads the snapshot with `DescribeSnapshots` to find such AMIs before draining any node.
 When the call is denied, Karpenter skips that check, without reporting the AMI `Unauthorized` or `Unknown`, and checks again every 30 minutes.

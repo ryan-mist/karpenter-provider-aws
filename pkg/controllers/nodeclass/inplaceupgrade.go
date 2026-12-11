@@ -216,10 +216,11 @@ func (u *InPlaceUpgrade) evaluate(ctx context.Context, s *inPlaceScope, image am
 	return &v1.InPlaceUpgrade{Supported: true}, requeue
 }
 
-// checks returns the AMI checks in order. --disable-dry-run skips the dry runs, like the other EC2NodeClass validation.
+// checks returns the AMI checks in order. --disable-dry-run skips the dry runs, like the other EC2NodeClass validation,
+// but still persists a denial EC2 returned for a real swap, which no dry run would have caught.
 func (u *InPlaceUpgrade) checks(ctx context.Context) []inPlaceCheck {
 	if options.FromContext(ctx).DisableDryRun {
-		return []inPlaceCheck{checkImage, u.checkSnapshotReadable}
+		return []inPlaceCheck{checkImage, u.checkSnapshotReadable, u.checkKnownCreatePermission}
 	}
 	return []inPlaceCheck{
 		checkImage,
