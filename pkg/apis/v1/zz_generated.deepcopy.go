@@ -457,9 +457,9 @@ func (in *EC2NodeClassSpec) DeepCopyInto(out *EC2NodeClassSpec) {
 		*out = new(CPUOptions)
 		(*in).DeepCopyInto(*out)
 	}
-	if in.AMIDriftPolicy != nil {
-		in, out := &in.AMIDriftPolicy, &out.AMIDriftPolicy
-		*out = new(AMIDriftPolicy)
+	if in.AMIDriftAction != nil {
+		in, out := &in.AMIDriftAction, &out.AMIDriftAction
+		*out = new(AMIDriftAction)
 		**out = **in
 	}
 }

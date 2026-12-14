@@ -98,7 +98,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Spec: v1.EC2NodeClassSpec{
 				AMIFamily:        lo.ToPtr(v1.AMIFamilyAL2023),
 				AMISelectorTerms: []v1.AMISelectorTerm{{Tags: map[string]string{"rvr": "true"}}},
-				AMIDriftPolicy:   lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume),
+				AMIDriftAction:   lo.ToPtr(v1.AMIDriftActionReplaceRootVolume),
 			},
 		})
 		amd64Image = image("ami-amd64", "x86_64", "snap-amd64")
@@ -108,8 +108,8 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		setImages(amd64Image, arm64Image)
 	})
 
-	It("should leave inPlaceUpgrade unset when amiDriftPolicy is ReplaceInstance", func() {
-		nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+	It("should leave inPlaceUpgrade unset when amiDriftAction is ReplaceNode", func() {
+		nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
@@ -119,22 +119,22 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		}
 		Expect(snapshotAPI.CallCount()).To(Equal(0))
 	})
-	It("should treat an unset amiDriftPolicy as ReplaceInstance", func() {
-		nodeClass.Spec.AMIDriftPolicy = nil
+	It("should treat an unset amiDriftAction as ReplaceNode", func() {
+		nodeClass.Spec.AMIDriftAction = nil
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		Expect(nodeClass.Spec.AMIDriftPolicy).To(BeNil())
+		Expect(nodeClass.Spec.AMIDriftAction).To(BeNil())
 		for _, ami := range nodeClass.Status.AMIs {
 			Expect(ami.InPlaceUpgrade).To(BeNil())
 		}
 	})
-	It("should clear inPlaceUpgrade when amiDriftPolicy is switched back to ReplaceInstance", func() {
+	It("should clear inPlaceUpgrade when amiDriftAction is switched back to ReplaceNode", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		Expect(inPlaceUpgrade("ami-amd64")).ToNot(BeNil())
 		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+		nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		Expect(inPlaceUpgrade("ami-amd64")).To(BeNil())
@@ -473,8 +473,8 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 				Expect(warnings[0]).To(HavePrefix(corev1.EventTypeWarning))
 				Expect(warnings[0]).To(ContainSubstring("RebootForDrift"))
 			})
-			It("should not warn for an EC2NodeClass with amiDriftPolicy ReplaceInstance", func() {
-				nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+			It("should not warn for an EC2NodeClass with amiDriftAction ReplaceNode", func() {
+				nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 				ExpectApplied(ctx, env.Client, nodeClass)
 				ExpectObjectReconciled(ctx, env.Client, dryRunController, nodeClass)
 				Expect(inactiveEvents()).To(BeEmpty())

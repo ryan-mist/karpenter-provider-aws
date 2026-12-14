@@ -119,15 +119,15 @@ var _ = Describe("Hash", func() {
 		Entry("Modified AMISelector", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMISelectorTerms: []v1.AMISelectorTerm{{Tags: map[string]string{"": "ami-test-value"}}}}}),
 		Entry("Modified SubnetSelector", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{SubnetSelectorTerms: []v1.SubnetSelectorTerm{{Tags: map[string]string{"subnet-test-key": "subnet-test-value"}}}}}),
 		Entry("Modified SecurityGroupSelector", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{SecurityGroupSelectorTerms: []v1.SecurityGroupSelectorTerm{{Tags: map[string]string{"security-group-test-key": "security-group-test-value"}}}}}),
-		Entry("AMIDriftPolicy ReplaceRootVolume", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume)}}),
-		Entry("AMIDriftPolicy ReplaceInstance", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)}}),
+		Entry("AMIDriftAction ReplaceRootVolume", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftAction: lo.ToPtr(v1.AMIDriftActionReplaceRootVolume)}}),
+		Entry("AMIDriftAction ReplaceNode", staticHash, v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftAction: lo.ToPtr(v1.AMIDriftActionReplaceNode)}}),
 	)
-	It("should not change the hash or need a hash version bump when amiDriftPolicy is flipped", func() {
-		// Because amiDriftPolicy is ignored, NodeClaims launched before it was set keep matching and no hash version
+	It("should not change the hash or need a hash version bump when amiDriftAction is flipped", func() {
+		// Because amiDriftAction is ignored, NodeClaims launched before it was set keep matching and no hash version
 		// bump is needed.
 		before := nodeClass.Hash(testCABundle)
-		for _, policy := range []*v1.AMIDriftPolicy{lo.ToPtr(v1.AMIDriftPolicyReplaceInstance), lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume), lo.ToPtr(v1.AMIDriftPolicy("")), nil} {
-			nodeClass.Spec.AMIDriftPolicy = policy
+		for _, action := range []*v1.AMIDriftAction{lo.ToPtr(v1.AMIDriftActionReplaceNode), lo.ToPtr(v1.AMIDriftActionReplaceRootVolume), lo.ToPtr(v1.AMIDriftAction("")), nil} {
+			nodeClass.Spec.AMIDriftAction = action
 			Expect(nodeClass.Hash(testCABundle)).To(Equal(before))
 		}
 		Expect(v1.EC2NodeClassHashVersion).To(Equal("v6"))

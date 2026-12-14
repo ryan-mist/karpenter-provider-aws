@@ -361,7 +361,7 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	case replacesRootVolume(ctx, nodeClass):
 		return c.replaceRootVolume(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
 	}
-	return c.finishDriftRebootAfterPolicyChange(ctx, nodeClaim, nodeClass, rv)
+	return c.finishDriftRebootAfterActionChange(ctx, nodeClaim, nodeClass, rv)
 }
 
 func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
@@ -371,7 +371,7 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 // GetDriftStatus answers ReplaceNode for drift, except AMI-only drift on a ReplaceRootVolume EC2NodeClass that passes
 // the in-place gates while RebootForDrift is enabled, which answers RebootNode. While a swap Karpenter started is unconfirmed it returns a
 // DriftOperationInProgressError, so core neither reboots again nor clears drift. A succeeded task counts as the node's
-// image before status.imageID catches up, under either policy.
+// image before status.imageID catches up, under either action.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
 	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
 	if err != nil || nodeClass == nil {
@@ -387,11 +387,11 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	if replacesRootVolume(ctx, nodeClass) {
 		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, rv)
 	}
-	return c.replaceInstanceDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
+	return c.replaceNodeDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
 }
 
-// replaceInstanceDriftStatus answers drift on a ReplaceInstance EC2NodeClass, which may still have a task from before.
-func (c *CloudProvider) replaceInstanceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
+// replaceNodeDriftStatus answers drift on a ReplaceNode EC2NodeClass, which may still have a task from before.
+func (c *CloudProvider) replaceNodeDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
 	if task != nil && !task.Terminal() {
 		return cloudprovider.DriftStatus{}, taskInProgressError(task)
 	}

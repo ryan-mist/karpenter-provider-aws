@@ -280,7 +280,7 @@ var _ = Describe("In-place AMI drift", func() {
 			fmt.Sprintf("/aws/service/eks/optimized-ami/%s/amazon-linux-2023/x86_64/nvidia/recommended/image_id", version):   newNvidiaAMI,
 			fmt.Sprintf("/aws/service/eks/optimized-ami/%s/amazon-linux-2023/arm64/standard/recommended/image_id", version):  newArmAMI,
 		}
-		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume), Tags: map[string]string{"team": "a"}}})
+		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{Spec: v1.EC2NodeClassSpec{AMIDriftAction: lo.ToPtr(v1.AMIDriftActionReplaceRootVolume), Tags: map[string]string{"team": "a"}}})
 		nodeClass.Status = v1.EC2NodeClassStatus{
 			InstanceProfile: "test-profile",
 			Subnets:         []v1.Subnet{{ID: subnet, Zone: "test-zone-1a", ZoneID: zoneID}},
@@ -339,15 +339,15 @@ var _ = Describe("In-place AMI drift", func() {
 	})
 
 	Context("GetDriftStatus", func() {
-		It("should replace AMI drift when amiDriftPolicy is ReplaceInstance, without reading root volume tasks for a node that never rebooted", func() {
-			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+		It("should replace AMI drift when amiDriftAction is ReplaceNode, without reading root volume tasks for a node that never rebooted", func() {
+			nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 			apply()
 			expectNoTaskReads()
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			Expect(fakeRecorder.Events).ToNot(Receive())
 		})
-		It("should replace AMI drift when amiDriftPolicy is unset", func() {
-			nodeClass.Spec.AMIDriftPolicy = nil
+		It("should replace AMI drift when amiDriftAction is unset", func() {
+			nodeClass.Spec.AMIDriftAction = nil
 			apply()
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 		})
@@ -370,9 +370,9 @@ var _ = Describe("In-place AMI drift", func() {
 				expectInProgress("is in-progress")
 			})
 		})
-		Context("after the policy is switched to ReplaceInstance", func() {
+		Context("after the action is switched to ReplaceNode", func() {
 			BeforeEach(func() {
-				nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+				nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 				apply()
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 			})
@@ -405,8 +405,8 @@ var _ = Describe("In-place AMI drift", func() {
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			})
 		})
-		It("should report AMI drift first for other drift on a ReplaceInstance EC2NodeClass", func() {
-			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+		It("should report AMI drift first for other drift on a ReplaceNode EC2NodeClass", func() {
+			nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 			instance.SubnetId = aws.String(fake.SubnetID())
 			apply()
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
@@ -488,7 +488,7 @@ var _ = Describe("In-place AMI drift", func() {
 				rootvolume.ReasonInstanceNotRunning, rootvolume.ReasonBareMetal, rootvolume.ReasonInstanceProductCodes,
 				rootvolume.ReasonInstanceNitroTPM, rootvolume.ReasonBootMode, rootvolume.ReasonENA,
 				rootvolume.ReasonSriovNet, rootvolume.ReasonUsageOperation, cloudprovider.InPlaceGateTargetIsCurrentImage, cloudprovider.InPlaceGateRootVolumeDetached,
-				cloudprovider.InPlaceGateReplaceInstancePolicy, cloudprovider.InPlaceGateNoLongerDrifted, cloudprovider.InPlaceGateNodeClassNotFound,
+				cloudprovider.InPlaceGateReplaceNodeAction, cloudprovider.InPlaceGateNoLongerDrifted, cloudprovider.InPlaceGateNodeClassNotFound,
 			}
 			reasons := []v1.InPlaceUpgradeReason{
 				v1.InPlaceUpgradeReasonUnsupportedAMIFamily, v1.InPlaceUpgradeReasonProductCodes, v1.InPlaceUpgradeReasonSnapshotNotReadable,
@@ -964,7 +964,7 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 		It("should fail the reboot without replacing the root volume when the RebootForDrift feature gate is disabled", func() {
 			withRebootForDrift(false)
-			expectRebootFailed(cloudprovider.InPlaceGateReplaceInstancePolicy)
+			expectRebootFailed(cloudprovider.InPlaceGateReplaceNodeAction)
 			Expect(creates()).To(BeEmpty())
 		})
 		It("should leave this operation's task to finish when the RebootForDrift feature gate is disabled", func() {
@@ -974,30 +974,30 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
-		It("should fail the reboot when the EC2NodeClass switched to ReplaceInstance and the node is still drifted", func() {
-			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+		It("should fail the reboot when the EC2NodeClass switched to ReplaceNode and the node is still drifted", func() {
+			nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 			apply()
-			expectRebootFailed(cloudprovider.InPlaceGateReplaceInstancePolicy)
+			expectRebootFailed(cloudprovider.InPlaceGateReplaceNodeAction)
 			Expect(creates()).To(BeEmpty())
 		})
-		It("should fail the reboot when the EC2NodeClass switched to ReplaceInstance and the drift is gone", func() {
-			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+		It("should fail the reboot when the EC2NodeClass switched to ReplaceNode and the drift is gone", func() {
+			nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 			useInstanceType("m5.large", newStandardAMI)
 			apply()
 			expectRebootFailed(cloudprovider.InPlaceGateNoLongerDrifted)
 			Expect(creates()).To(BeEmpty())
 		})
-		It("should leave this operation's task to finish when the EC2NodeClass switched to ReplaceInstance", func() {
+		It("should leave this operation's task to finish when the EC2NodeClass switched to ReplaceNode", func() {
 			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
-			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+			nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 			apply()
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
-		It("should wait on another operation's running task when the EC2NodeClass switched to ReplaceInstance", func() {
+		It("should wait on another operation's running task when the EC2NodeClass switched to ReplaceNode", func() {
 			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "other"))
-			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+			nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 			apply()
 			err := provider.Reboot(ctx, nodeClaim, operationID)
 			Expect(err).To(HaveOccurred())
@@ -1006,9 +1006,9 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
-		It("should fail the reboot when the EC2NodeClass switched to ReplaceInstance and another operation's swap reached the target", func() {
+		It("should fail the reboot when the EC2NodeClass switched to ReplaceNode and another operation's swap reached the target", func() {
 			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "other"))
-			nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+			nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 			apply()
 			expectRebootFailed(cloudprovider.InPlaceGateNoLongerDrifted)
 			Expect(creates()).To(BeEmpty())
@@ -1169,8 +1169,8 @@ var _ = Describe("In-place AMI drift", func() {
 				Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 			},
 			Entry("with ReplaceRootVolume", func() {}),
-			Entry("after a switch to ReplaceInstance", func() {
-				nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+			Entry("after a switch to ReplaceNode", func() {
+				nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 				apply()
 			}),
 			Entry("after the EC2NodeClass was deleted", func() { ExpectDeleted(ctx, env.Client, nodeClass) }),

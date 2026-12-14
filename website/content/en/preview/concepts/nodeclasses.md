@@ -60,8 +60,8 @@ spec:
   # May be omitted when using an `alias` amiSelectorTerm, otherwise required.
   amiFamily: AL2
 
-  # Optional, how nodes drifted only by their AMI are updated, ReplaceInstance when unset
-  amiDriftPolicy: ReplaceInstance
+  # Optional, how nodes drifted only by their AMI are updated, ReplaceNode when unset
+  amiDriftAction: ReplaceNode
 
   # Required, discovers subnets to attach to instances
   # Each term in the array of subnetSelectorTerms is ORed together
@@ -1038,24 +1038,24 @@ Specify using custom ssm parameter name or ARN:
 When using a custom SSM parameter, you'll need to expand the `ssm:GetParameter` permissions on the Karpenter IAM role to include your custom parameter, as the default policy only allows access to the AWS public parameters.
 {{% /alert %}}
 
-## spec.amiDriftPolicy
+## spec.amiDriftAction
 
 <i class="fa-solid fa-circle-info"></i> <b>Feature State: </b> [Alpha]({{<ref "../reference/settings#feature-gates" >}})
 
-`amiDriftPolicy` controls how Karpenter updates nodes that are [drifted]({{<ref "./disruption/#drift" >}}) only because the EC2NodeClass resolves a new AMI.
+`amiDriftAction` controls how Karpenter updates nodes that are [drifted]({{<ref "./disruption/#drift" >}}) only because the EC2NodeClass resolves a new AMI.
 
-- `ReplaceInstance` (used when the field is unset): Karpenter replaces the node, as it does for every other drift.
+- `ReplaceNode` (used when the field is unset): Karpenter replaces the node, as it does for every other drift.
 - `ReplaceRootVolume`: Karpenter drains the node and replaces the root volume of the running instance with one restored from the new AMI, through a reboot. The instance, its instance-store volumes, its other EBS volumes and its capacity reservation are kept.
 
 ```yaml
 spec:
-  amiDriftPolicy: ReplaceRootVolume
+  amiDriftAction: ReplaceRootVolume
 ```
 
-Changing `amiDriftPolicy` doesn't drift nodes on its own.
+Changing `amiDriftAction` doesn't drift nodes on its own.
 
 `ReplaceRootVolume` requires the `RebootForDrift` [feature gate]({{<ref "../reference/settings#feature-gates" >}}) (Helm: `settings.featureGates.rebootForDrift`).
-While the gate is disabled, Karpenter replaces drifted nodes as it does for `ReplaceInstance`, runs none of the checks below, leaves `inPlaceUpgrade` unset in [`status.amis`]({{< ref "#statusamis" >}}), and records an `InPlaceUpgradeInactive` warning event on the EC2NodeClass.
+While the gate is disabled, Karpenter replaces drifted nodes as it does for `ReplaceNode`, runs none of the checks below, leaves `inPlaceUpgrade` unset in [`status.amis`]({{< ref "#statusamis" >}}), and records an `InPlaceUpgradeInactive` warning event on the EC2NodeClass.
 
 {{% alert title="Note" color="warning" %}}
 Replacing the root volume keeps the instance at the cost of a longer pod outage.
@@ -1093,7 +1093,7 @@ The node checks compare the AMI with the running instance. When any check fails,
 {{% alert title="Note" color="primary" %}}
 In-place updates don't check the AMI's Kubernetes version against the node's.
 Aliases resolve to AMIs for your cluster's Kubernetes version, so they never move a node to an older version.
-With `amiSelectorTerms`, don't select an AMI with an older Kubernetes minor version than your nodes run; use `ReplaceInstance` for that change.
+With `amiSelectorTerms`, don't select an AMI with an older Kubernetes minor version than your nodes run; use `ReplaceNode` for that change.
 {{% /alert %}}
 
 While an AMI's checks haven't run yet or couldn't complete (`Unknown`), for example because EC2 throttled a call, drifted nodes wait.
@@ -1108,7 +1108,7 @@ The NodeClaim's `RebootFailed` event names the cause after `replacing root volum
 
 - The node is no longer drifted, for example because the EC2NodeClass was reverted (`NoLongerDrifted`).
 - The NodePool or EC2NodeClass was deleted (`NodeClassNotFound`).
-- The policy was switched to `ReplaceInstance` (`ReplaceInstancePolicy`).
+- The action was switched to `ReplaceNode` (`ReplaceNodeAction`).
 - A check now fails (the check's reason), or EC2 rejects the replacement (EC2's error code).
 
 Once the replacement starts, the node counts against the `Drifted` [disruption budget]({{<ref "./disruption#nodepool-disruption-budgets" >}}) until it is initialized again, and Karpenter doesn't consider it for drift until the replacement's outcome is known: the NodeClaim keeps its `Drifted` condition and no other disruption is started for it while EC2 reports the replace root volume task as unfinished, however long that takes.
@@ -2026,7 +2026,7 @@ status:
 
 [`status.amis`]({{< ref "#statusamis" >}}) contains the resolved `id`, `name`, `requirements`, and the `deprecated` status of either the default AMIs for the [`spec.amiFamily`]({{< ref "#specamifamily" >}}) or the AMIs selected by the [`spec.amiSelectorTerms`]({{< ref "#specamiselectorterms" >}}) if this field is specified. The `deprecated` status will be shown for resolved AMIs that are deprecated.
 
-When [`spec.amiDriftPolicy`]({{< ref "#specamidriftpolicy" >}}) is `ReplaceRootVolume` and the `RebootForDrift` feature gate is enabled, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which; after 15 minutes it becomes `ChecksIncomplete`. `Unauthorized` means the controller isn't authorized to make a call the replacement needs, and `message` names the call. `SnapshotNotReadable` with a `message` naming `InvalidSnapshot.NotFound` was learned from a replacement EC2 rejected, when the controller can't call `ec2:DescribeSnapshots`.
+When [`spec.amiDriftAction`]({{< ref "#specamidriftaction" >}}) is `ReplaceRootVolume` and the `RebootForDrift` feature gate is enabled, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which; after 15 minutes it becomes `ChecksIncomplete`. `Unauthorized` means the controller isn't authorized to make a call the replacement needs, and `message` names the call. `SnapshotNotReadable` with a `message` naming `InvalidSnapshot.NotFound` was learned from a replacement EC2 rejected, when the controller can't call `ec2:DescribeSnapshots`.
 
 ```yaml
 status:

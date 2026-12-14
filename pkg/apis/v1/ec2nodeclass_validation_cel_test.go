@@ -128,21 +128,21 @@ var _ = Describe("CEL/Validation", func() {
 			Expect(env.Client.Create(ctx, nc)).To(Succeed())
 		})
 	})
-	Context("AMIDriftPolicy", func() {
-		DescribeTable("should accept valid policies", func(policy v1.AMIDriftPolicy) {
-			nc.Spec.AMIDriftPolicy = lo.ToPtr(policy)
+	Context("AMIDriftAction", func() {
+		DescribeTable("should accept valid actions", func(action v1.AMIDriftAction) {
+			nc.Spec.AMIDriftAction = lo.ToPtr(action)
 			Expect(env.Client.Create(ctx, nc)).To(Succeed())
 		},
-			Entry("ReplaceInstance", v1.AMIDriftPolicyReplaceInstance),
-			Entry("ReplaceRootVolume", v1.AMIDriftPolicyReplaceRootVolume),
+			Entry("ReplaceNode", v1.AMIDriftActionReplaceNode),
+			Entry("ReplaceRootVolume", v1.AMIDriftActionReplaceRootVolume),
 		)
-		It("should leave the policy unset when it isn't specified", func() {
+		It("should leave the action unset when it isn't specified", func() {
 			Expect(env.Client.Create(ctx, nc)).To(Succeed())
-			Expect(nc.Spec.AMIDriftPolicy).To(BeNil())
+			Expect(nc.Spec.AMIDriftAction).To(BeNil())
 			Expect(nc.ReplacesRootVolumeOnAMIDrift()).To(BeFalse())
 		})
-		It("should fail with an unknown policy", func() {
-			nc.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicy("Reboot"))
+		It("should fail with an unknown action", func() {
+			nc.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftAction("Reboot"))
 			Expect(env.Client.Create(ctx, nc)).ToNot(Succeed())
 		})
 	})

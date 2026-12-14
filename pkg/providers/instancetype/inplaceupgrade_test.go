@@ -38,7 +38,7 @@ var _ = Describe("InstanceType cache keys and status.amis[].inPlaceUpgrade", fun
 	var nodeClass *v1.EC2NodeClass
 	BeforeEach(func() {
 		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{
-			Spec: v1.EC2NodeClassSpec{AMIDriftPolicy: lo.ToPtr(v1.AMIDriftPolicyReplaceRootVolume)},
+			Spec: v1.EC2NodeClassSpec{AMIDriftAction: lo.ToPtr(v1.AMIDriftActionReplaceRootVolume)},
 		})
 		// Set after construction: test.EC2NodeClass merges in its own default status.amis.
 		nodeClass.Status.AMIs = []v1.AMI{
@@ -82,9 +82,9 @@ var _ = Describe("InstanceType cache keys and status.amis[].inPlaceUpgrade", fun
 			Expect(instanceTypeCacheKeys()).To(ConsistOf(keys))
 		}
 	})
-	It("should keep the instance type cache key when amiDriftPolicy changes", func() {
+	It("should keep the instance type cache key when amiDriftAction changes", func() {
 		keys := instanceTypeCacheKeys()
-		nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+		nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 		Expect(instanceTypeCacheKeys()).To(ConsistOf(keys))
 	})
 	It("should still change the instance type cache key when an AMI changes", func() {
@@ -93,7 +93,7 @@ var _ = Describe("InstanceType cache keys and status.amis[].inPlaceUpgrade", fun
 		Expect(instanceTypeCacheKeys()).To(HaveLen(2))
 		Expect(lo.Keys(awsEnv.InstanceTypeCache.Items())).To(ContainElements(keys))
 	})
-	It("should keep the discovered capacity cache key when inPlaceUpgrade or amiDriftPolicy changes", func() {
+	It("should keep the discovered capacity cache key when inPlaceUpgrade or amiDriftAction changes", func() {
 		its, err := awsEnv.InstanceTypesProvider.List(ctx, nodeClass)
 		Expect(err).ToNot(HaveOccurred())
 		it, ok := lo.Find(its, func(it *corecloudprovider.InstanceType) bool {
@@ -118,7 +118,7 @@ var _ = Describe("InstanceType cache keys and status.amis[].inPlaceUpgrade", fun
 		Expect(discoveredKeys()).To(ConsistOf(keys))
 		setInPlaceUpgrade(&v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonProductCodes})
 		Expect(discoveredKeys()).To(ConsistOf(keys))
-		nodeClass.Spec.AMIDriftPolicy = lo.ToPtr(v1.AMIDriftPolicyReplaceInstance)
+		nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 		Expect(discoveredKeys()).To(ConsistOf(keys))
 	})
 })

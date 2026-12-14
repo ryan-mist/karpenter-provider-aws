@@ -696,7 +696,7 @@ This means that your CNI plugin is out of date. You can find instructions on how
 
 ### Node doesn't become Ready after its root volume is replaced
 
-On older AL2023 AMIs, a node with an instance-store RAID0 array (`instanceStorePolicy: RAID0`) doesn't rejoin the cluster after [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftpolicy" >}}) replaces its root volume.
+On older AL2023 AMIs, a node with an instance-store RAID0 array (`instanceStorePolicy: RAID0`) doesn't rejoin the cluster after [`amiDriftAction: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftaction" >}}) replaces its root volume.
 The array survives the swap with its data, but the record of it lives on the root volume, so node startup tries to create the array again, fails, and the kubelet never starts.
 The node never becomes `Ready`, and Karpenter deletes the NodeClaim when the reboot doesn't complete in time.
 Move to an AL2023 AMI release that reuses the existing array, or add this to the EC2NodeClass `userData` on older AMIs. It runs early on every boot and records the assembled array when the record is missing, so node startup reuses it:
@@ -725,7 +725,7 @@ Then either allow `ec2:DescribeSnapshots`, so Karpenter sees the snapshot is rea
 
 ### Root volume left behind after a failed replacement
 
-When a replace root volume task started by [`amiDriftPolicy: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftpolicy" >}}) fails after EC2 has detached the root volume, EC2 reattaches the original root volume with `DeleteOnTermination` set to `false`.
+When a replace root volume task started by [`amiDriftAction: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftaction" >}}) fails after EC2 has detached the root volume, EC2 reattaches the original root volume with `DeleteOnTermination` set to `false`.
 The instance is unreachable until EC2 fails the task, about 30 minutes later, so Karpenter deletes the NodeClaim as soon as EC2 reports the task as `failing-detached`.
 When the instance terminates, the original root volume is left `available` and keeps billing.
 Karpenter doesn't tag, track or delete these volumes, so monitor for them and delete the ones you don't need.

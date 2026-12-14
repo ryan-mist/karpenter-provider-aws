@@ -60,15 +60,15 @@ spec:
                 EC2NodeClassSpec is the top level specification for the AWS Karpenter Provider.
                 This will contain configuration necessary to launch instances in AWS.
               properties:
-                amiDriftPolicy:
+                amiDriftAction:
                   description: |-
-                    AMIDriftPolicy controls how Karpenter resolves AMI drift. ReplaceInstance, the default, replaces the node.
+                    AMIDriftAction controls how Karpenter resolves AMI drift. ReplaceNode, the default, replaces the node.
                     ReplaceRootVolume replaces the instance's root volume from the new AMI in place, keeping instance store and data
                     volumes, when AMI drift is the only drift and every in-place check passes; otherwise the node is replaced. It
                     requires the RebootForDrift feature gate. Changing this field doesn't drift nodes. Replacing the root volume
                     resets NitroTPM state, so anything sealed to the TPM, such as Bottlerocket TPM-backed storage encryption, is lost.
                   enum:
-                    - ReplaceInstance
+                    - ReplaceNode
                     - ReplaceRootVolume
                   type: string
                 amiFamily:
@@ -701,7 +701,7 @@ spec:
                       inPlaceUpgrade:
                         description: |-
                           InPlaceUpgrade reports whether nodes can move to this AMI by replacing their root volume in place.
-                          Set only when amiDriftPolicy is ReplaceRootVolume.
+                          Set only when amiDriftAction is ReplaceRootVolume.
                         properties:
                           lastTransitionTime:
                             description: |-

@@ -280,7 +280,7 @@ settings:
     podDeletionCostManagement: false
     # -- rebootForDrift is ALPHA and is disabled by default.
     # Setting this to true lets Karpenter resolve drift by rebooting a node in place, which EC2NodeClasses with
-    # amiDriftPolicy ReplaceRootVolume use to replace a node's root volume instead of the node.
+    # amiDriftAction ReplaceRootVolume use to replace a node's root volume instead of the node.
     rebootForDrift: false
   # -- AWS-specific Feature Gate configuration values.
   awsFeatureGates:

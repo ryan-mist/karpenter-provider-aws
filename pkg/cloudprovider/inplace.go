@@ -43,7 +43,7 @@ const (
 	InPlaceGatePreviousAttemptFailed = "PreviousAttemptFailed"
 	InPlaceGateTargetIsCurrentImage  = "TargetIsCurrentImage"
 	InPlaceGateRootVolumeDetached    = "RootVolumeDetached"
-	InPlaceGateReplaceInstancePolicy = "ReplaceInstancePolicy"
+	InPlaceGateReplaceNodeAction     = "ReplaceNodeAction"
 	InPlaceGateNoLongerDrifted       = "NoLongerDrifted"
 	InPlaceGateNodeClassNotFound     = "NodeClassNotFound"
 )
@@ -65,9 +65,9 @@ func (r rootVolumeTask) ofThisReboot() bool {
 	return r.rebooting && r.task != nil && !r.task.StartTime.Before(r.since)
 }
 
-// replacesRootVolume reports whether AMI drift on the EC2NodeClass is resolved in place. amiDriftPolicy
+// replacesRootVolume reports whether AMI drift on the EC2NodeClass is resolved in place. amiDriftAction
 // ReplaceRootVolume has no effect while core's RebootForDrift feature gate is disabled, so the EC2NodeClass is treated
-// as ReplaceInstance.
+// as ReplaceNode.
 func replacesRootVolume(ctx context.Context, nodeClass *v1.EC2NodeClass) bool {
 	return karpoptions.FromContext(ctx).FeatureGates.RebootForDrift && nodeClass.ReplacesRootVolumeOnAMIDrift()
 }
@@ -287,17 +287,17 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 	return err
 }
 
-// finishDriftRebootAfterPolicyChange issues a drift reboot that core committed while the EC2NodeClass used
-// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceInstance or RebootForDrift was disabled during the
+// finishDriftRebootAfterActionChange issues a drift reboot that core committed while the EC2NodeClass used
+// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceNode or RebootForDrift was disabled during the
 // drain. The drained node is replaced whether or not it is still drifted.
-func (c *CloudProvider) finishDriftRebootAfterPolicyChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) error {
+func (c *CloudProvider) finishDriftRebootAfterActionChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) error {
 	// Waits on any unfinished task and credits a succeeded one's image, like GetDriftStatus.
-	s, err := c.replaceInstanceDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
+	s, err := c.replaceNodeDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
 	if err != nil {
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}
 	if s.Action == cloudprovider.ReplaceNode {
-		return rebootFailed(InPlaceGateReplaceInstancePolicy, nil)
+		return rebootFailed(InPlaceGateReplaceNodeAction, nil)
 	}
 	return rebootFailed(InPlaceGateNoLongerDrifted, nil)
 }

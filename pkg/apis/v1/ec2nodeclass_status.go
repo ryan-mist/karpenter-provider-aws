@@ -79,7 +79,7 @@ type AMI struct {
 	// +required
 	Requirements []corev1.NodeSelectorRequirement `json:"requirements"`
 	// InPlaceUpgrade reports whether nodes can move to this AMI by replacing their root volume in place.
-	// Set only when amiDriftPolicy is ReplaceRootVolume.
+	// Set only when amiDriftAction is ReplaceRootVolume.
 	// +optional
 	InPlaceUpgrade *InPlaceUpgrade `json:"inPlaceUpgrade,omitempty" hash:"ignore"`
 }
