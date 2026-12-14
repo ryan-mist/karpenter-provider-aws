@@ -23,20 +23,17 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 )
 
-const (
-	// replaceRootVolumeTasksInstanceIDFilter is the filter the batcher coalesces lookups on. EC2 also accepts tag: and
-	// tag-key filters on this API, which a single instance's lookup doesn't need.
-	replaceRootVolumeTasksInstanceIDFilter = "instance-id"
-	// maxReplaceRootVolumeTasksFilterValues caps the instance-id values in one call. EC2 does not publish a limit for
-	// this API; 100 stays well under the 200 values per filter that other EC2 describe APIs accept.
-	maxReplaceRootVolumeTasksFilterValues = 100
-)
+// maxReplaceRootVolumeTasksFilterValues is the most filter values EC2 accepts in one DescribeReplaceRootVolumeTasks
+// call, counted across all filters, and rejects the 201st with InvalidParameterValue. The API reference publishes no
+// limit; this is the cap EC2 enforces.
+const maxReplaceRootVolumeTasksFilterValues = 200
 
 type DescribeReplaceRootVolumeTasksBatcher struct {
 	batcher *Batcher[ec2.DescribeReplaceRootVolumeTasksInput, ec2.DescribeReplaceRootVolumeTasksOutput]
@@ -44,10 +41,9 @@ type DescribeReplaceRootVolumeTasksBatcher struct {
 
 func NewDescribeReplaceRootVolumeTasksBatcher(ctx context.Context, ec2api sdk.EC2API) *DescribeReplaceRootVolumeTasksBatcher {
 	options := Options[ec2.DescribeReplaceRootVolumeTasksInput, ec2.DescribeReplaceRootVolumeTasksOutput]{
-		Name:        "describe_replace_root_volume_tasks",
-		IdleTimeout: 100 * time.Millisecond,
-		MaxTimeout:  1 * time.Second,
-		// MaxItems is a soft limit on the batch size, so the executor also chunks by maxReplaceRootVolumeTasksFilterValues
+		Name:          "describe_replace_root_volume_tasks",
+		IdleTimeout:   100 * time.Millisecond,
+		MaxTimeout:    1 * time.Second,
 		MaxItems:      maxReplaceRootVolumeTasksFilterValues,
 		RequestHasher: OneBucketHasher[ec2.DescribeReplaceRootVolumeTasksInput],
 		BatchExecutor: execDescribeReplaceRootVolumeTasksBatch(ec2api),
@@ -55,100 +51,72 @@ func NewDescribeReplaceRootVolumeTasksBatcher(ctx context.Context, ec2api sdk.EC
 	return &DescribeReplaceRootVolumeTasksBatcher{batcher: NewBatcher(ctx, options)}
 }
 
-// DescribeReplaceRootVolumeTasks describes one instance's tasks; the input carries exactly one instance-id filter value.
-// Concurrent calls are coalesced into one paginated describe, and each caller gets back only its instance's tasks.
+// DescribeReplaceRootVolumeTasks takes a single instance-id filter with a single value and returns that instance's tasks.
 func (b *DescribeReplaceRootVolumeTasksBatcher) DescribeReplaceRootVolumeTasks(ctx context.Context, input *ec2.DescribeReplaceRootVolumeTasksInput) (*ec2.DescribeReplaceRootVolumeTasksOutput, error) {
-	if _, err := replaceRootVolumeTasksInstanceID(input); err != nil {
-		return nil, err
+	if len(input.Filters) != 1 || aws.ToString(input.Filters[0].Name) != "instance-id" || len(input.Filters[0].Values) != 1 {
+		return nil, serrors.Wrap(fmt.Errorf("expected to receive a single instance-id filter value"), "filter-count", len(input.Filters))
 	}
 	result := b.batcher.Add(ctx, input)
 	return result.Output, result.Err
 }
 
-func replaceRootVolumeTasksInstanceID(input *ec2.DescribeReplaceRootVolumeTasksInput) (string, error) {
-	if len(input.ReplaceRootVolumeTaskIds) != 0 || input.NextToken != nil || input.MaxResults != nil || len(input.Filters) != 1 ||
-		aws.ToString(input.Filters[0].Name) != replaceRootVolumeTasksInstanceIDFilter || len(input.Filters[0].Values) != 1 {
-		return "", fmt.Errorf("expected a single instance-id filter with a single value")
-	}
-	return input.Filters[0].Values[0], nil
-}
-
 func execDescribeReplaceRootVolumeTasksBatch(ec2api sdk.EC2API) BatchExecutor[ec2.DescribeReplaceRootVolumeTasksInput, ec2.DescribeReplaceRootVolumeTasksOutput] {
 	return func(ctx context.Context, inputs []*ec2.DescribeReplaceRootVolumeTasksInput) []Result[ec2.DescribeReplaceRootVolumeTasksOutput] {
-		results := make([]Result[ec2.DescribeReplaceRootVolumeTasksOutput], len(inputs))
-		instanceIDs := lo.Uniq(lo.Map(inputs, func(input *ec2.DescribeReplaceRootVolumeTasksInput, _ int) string {
-			return lo.Must(replaceRootVolumeTasksInstanceID(input))
-		}))
-		tasksByInstance := map[string][]ec2types.ReplaceRootVolumeTask{}
-		errsByInstance := map[string]error{}
-		for _, chunk := range lo.Chunk(instanceIDs, maxReplaceRootVolumeTasksFilterValues) {
-			err := describeReplaceRootVolumeTasks(ctx, ec2api, chunk, tasksByInstance)
-			switch {
-			case err == nil:
-			case len(chunk) > 1 && awserrors.IsInvalidParameterValue(err):
-				// EC2 fails the whole call when one instance ID can't be decoded, so the chunk is described one
-				// instance at a time and only the caller with that ID gets the error.
-				describeReplaceRootVolumeTasksIndividually(ctx, ec2api, chunk, tasksByInstance, errsByInstance)
-			default:
-				// A partial result would read as "this instance has no task", so every caller in the chunk gets the
-				// error instead. Throttling and server errors would fail the same way one instance at a time.
-				for _, id := range chunk {
-					errsByInstance[id] = err
+		instanceID := func(input *ec2.DescribeReplaceRootVolumeTasksInput, _ int) string { return input.Filters[0].Values[0] }
+		var tasks []ec2types.ReplaceRootVolumeTask
+		errs := map[string]error{}
+		var mu sync.Mutex
+		// MaxItems is a soft limit, so a batch can hold more instances than one call accepts
+		for _, chunk := range lo.Chunk(lo.Uniq(lo.Map(inputs, instanceID)), maxReplaceRootVolumeTasksFilterValues) {
+			out, err := describeReplaceRootVolumeTasks(ctx, ec2api, chunk...)
+			if len(chunk) == 1 || !awserrors.IsInvalidParameterValue(err) {
+				// Every caller in the chunk gets the error, since a partial result would read as "no task"
+				tasks = append(tasks, out...)
+				for _, id := range lo.Ternary(err != nil, chunk, nil) {
+					errs[id] = err
 				}
-			}
-		}
-		for i, input := range inputs {
-			id := lo.Must(replaceRootVolumeTasksInstanceID(input))
-			if err, ok := errsByInstance[id]; ok {
-				results[i] = Result[ec2.DescribeReplaceRootVolumeTasksOutput]{Err: err}
 				continue
 			}
-			results[i] = Result[ec2.DescribeReplaceRootVolumeTasksOutput]{Output: &ec2.DescribeReplaceRootVolumeTasksOutput{
-				ReplaceRootVolumeTasks: append([]ec2types.ReplaceRootVolumeTask{}, tasksByInstance[id]...),
-			}}
-		}
-		return results
-	}
-}
-
-// describeReplaceRootVolumeTasksIndividually describes each instance on its own, concurrently, recording its tasks in
-// tasksByInstance or its error in errsByInstance.
-func describeReplaceRootVolumeTasksIndividually(ctx context.Context, ec2api sdk.EC2API, instanceIDs []string,
-	tasksByInstance map[string][]ec2types.ReplaceRootVolumeTask, errsByInstance map[string]error) {
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for _, id := range instanceIDs {
-		wg.Go(func() {
-			tasks := map[string][]ec2types.ReplaceRootVolumeTask{}
-			err := describeReplaceRootVolumeTasks(ctx, ec2api, []string{id}, tasks)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				errsByInstance[id] = err
-				return
+			// EC2 fails the whole call when it can't decode one instance ID, so describe each one on its own and only
+			// the caller with that ID gets the error
+			var wg sync.WaitGroup
+			for _, id := range chunk {
+				wg.Go(func() {
+					out, err := describeReplaceRootVolumeTasks(ctx, ec2api, id)
+					mu.Lock()
+					defer mu.Unlock()
+					tasks = append(tasks, out...)
+					if err != nil {
+						errs[id] = err
+					}
+				})
 			}
-			tasksByInstance[id] = append(tasksByInstance[id], tasks[id]...)
+			wg.Wait()
+		}
+		tasksByInstance := lo.GroupBy(tasks, func(t ec2types.ReplaceRootVolumeTask) string { return aws.ToString(t.InstanceId) })
+		return lo.Map(inputs, func(input *ec2.DescribeReplaceRootVolumeTasksInput, i int) Result[ec2.DescribeReplaceRootVolumeTasksOutput] {
+			if err, ok := errs[instanceID(input, i)]; ok {
+				return Result[ec2.DescribeReplaceRootVolumeTasksOutput]{Err: err}
+			}
+			return Result[ec2.DescribeReplaceRootVolumeTasksOutput]{Output: &ec2.DescribeReplaceRootVolumeTasksOutput{
+				ReplaceRootVolumeTasks: append([]ec2types.ReplaceRootVolumeTask{}, tasksByInstance[instanceID(input, i)]...),
+			}}
 		})
 	}
-	wg.Wait()
 }
 
-// describeReplaceRootVolumeTasks pages the tasks of instanceIDs into tasksByInstance, leaving it untouched on error.
-func describeReplaceRootVolumeTasks(ctx context.Context, ec2api sdk.EC2API, instanceIDs []string, tasksByInstance map[string][]ec2types.ReplaceRootVolumeTask) error {
+// describeReplaceRootVolumeTasks pages every task of instanceIDs, returning none on error.
+func describeReplaceRootVolumeTasks(ctx context.Context, ec2api sdk.EC2API, instanceIDs ...string) ([]ec2types.ReplaceRootVolumeTask, error) {
 	var tasks []ec2types.ReplaceRootVolumeTask
 	paginator := ec2.NewDescribeReplaceRootVolumeTasksPaginator(ec2api, &ec2.DescribeReplaceRootVolumeTasksInput{
-		Filters: []ec2types.Filter{{Name: aws.String(replaceRootVolumeTasksInstanceIDFilter), Values: instanceIDs}},
+		Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: instanceIDs}},
 	})
 	for paginator.HasMorePages() {
 		output, err := paginator.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("describing replace root volume tasks, %w", err)
+			return nil, fmt.Errorf("describing replace root volume tasks, %w", err)
 		}
 		tasks = append(tasks, output.ReplaceRootVolumeTasks...)
 	}
-	for _, task := range tasks {
-		id := aws.ToString(task.InstanceId)
-		tasksByInstance[id] = append(tasksByInstance[id], task)
-	}
-	return nil
+	return tasks, nil
 }

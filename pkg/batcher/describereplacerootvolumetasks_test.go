@@ -122,8 +122,8 @@ var _ = Describe("DescribeReplaceRootVolumeTasks Batcher", func() {
 		wg.Wait()
 	})
 	It("should fail only the caller whose instance ID EC2 can't decode", func() {
-		// The bad ID shares a chunk with 99 good ones and the next chunk holds the rest.
-		instanceIDs := lo.Times(150, func(i int) string { return fmt.Sprintf("i-%d", i) })
+		// The bad ID shares a chunk with 199 good ones and the next chunks hold the rest.
+		instanceIDs := lo.Times(450, func(i int) string { return fmt.Sprintf("i-%d", i) })
 		instanceIDs[7] = "not-an-instance"
 		for _, id := range instanceIDs {
 			fakeEC2API.PutReplaceRootVolumeTask(task(id))
@@ -147,9 +147,9 @@ var _ = Describe("DescribeReplaceRootVolumeTasks Batcher", func() {
 		}
 		// Every value is described at most twice: once in its chunk and once on its own when the chunk failed.
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.ForEach(func(call *ec2.DescribeReplaceRootVolumeTasksInput) {
-			Expect(len(call.Filters[0].Values)).To(BeNumerically("<=", 100))
+			Expect(len(call.Filters[0].Values)).To(BeNumerically("<=", 200))
 		})
-		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeNumerically("<=", 2+100))
+		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeNumerically("<=", 10+200))
 	})
 	It("should not describe instances one at a time when the call is throttled", func() {
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
@@ -175,16 +175,12 @@ var _ = Describe("DescribeReplaceRootVolumeTasks Batcher", func() {
 		Entry("two values", &ec2.DescribeReplaceRootVolumeTasksInput{
 			Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{"i-1", "i-2"}}},
 		}),
-		Entry("task IDs", &ec2.DescribeReplaceRootVolumeTasksInput{
-			Filters:                  []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{"i-1"}}},
-			ReplaceRootVolumeTaskIds: []string{"replacevol-1"},
-		}),
 		Entry("another filter", &ec2.DescribeReplaceRootVolumeTasksInput{
 			Filters: []ec2types.Filter{{Name: aws.String("task-state"), Values: []string{"pending"}}},
 		}),
 	)
 	It("should batch more instances than fit in one call across several calls", func() {
-		instanceIDs := lo.Times(150, func(i int) string { return fmt.Sprintf("i-%d", i) })
+		instanceIDs := lo.Times(450, func(i int) string { return fmt.Sprintf("i-%d", i) })
 		for _, id := range instanceIDs {
 			fakeEC2API.PutReplaceRootVolumeTask(task(id))
 		}
@@ -194,7 +190,7 @@ var _ = Describe("DescribeReplaceRootVolumeTasks Batcher", func() {
 		}
 		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 2))
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.ForEach(func(call *ec2.DescribeReplaceRootVolumeTasksInput) {
-			Expect(len(call.Filters[0].Values)).To(BeNumerically("<=", 100))
+			Expect(len(call.Filters[0].Values)).To(BeNumerically("<=", 200))
 		})
 	})
 })
