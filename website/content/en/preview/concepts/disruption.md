@@ -215,7 +215,7 @@ Terminate-first disruption is enabled per disruption method through feature gate
 | `TerminateFirstDrift` | [Drift]({{<ref "#drift" >}}) |
 | `TerminateFirstRepair` | [Node Auto Repair]({{<ref "#node-auto-repair" >}}) |
 
-`TerminateFirstRepair` has no effect unless the `NodeRepair` feature gate is also enabled, and has no effect with `--legacy-node-repair`.
+`TerminateFirstRepair` has no effect unless the `NodeRepair` feature gate is also enabled.
 
 Feature gates apply to every NodePool in the cluster. For example, enabling `TerminateFirstDrift` for one NodePool in a full reservation also changes how drift works for every static NodePool that is at its limit or whose reservations are full.
 
@@ -249,7 +249,7 @@ To stop a rollout, add a `Drifted` budget of `nodes: "0"` to the NodePool. It st
 <i class="fa-solid fa-circle-info"></i> <b>Feature State: </b> Karpenter v1.1.0 [alpha]({{<ref "../reference/settings#feature-gates" >}})
 
 Node Auto Repair automatically identifies and repairs unhealthy nodes in your cluster, either by replacing them or by [rebooting them in place](#repair-actions). Nodes can experience various types of failures affecting their hardware, file systems, or container environments. These failures are surfaced through node status conditions, set by the kubelet, by Karpenter from [EC2 status checks](#interruption), or by a node diagnostic agent such as the [EKS Node Monitoring Agent](https://docs.aws.amazon.com/eks/latest/userguide/node-health.html). When a node reports one of the [monitored conditions](#monitored-node-conditions) for longer than that condition's toleration duration, Karpenter repairs it.
-Karpenter only repairs nodes owned by a NodePool. Karpenter never repairs a NodeClaim without a NodePool, and emits a `DisruptionBlocked` event on every such NodeClaim, healthy or not. [Legacy Node Repair](#legacy-node-repair) still repairs these NodeClaims.
+Karpenter only repairs nodes owned by a NodePool. Karpenter never repairs a NodeClaim without a NodePool, and emits a `DisruptionBlocked` event on every such NodeClaim, healthy or not.
 
 To enable Node Auto Repair:
   1. Ensure you have a [Node Monitoring Agent](https://docs.aws.amazon.com/en_us/eks/latest/userguide/node-health.html) deployed or any agent that will add status conditions to nodes that are supported (e.g., Node Problem Detector). Note: Repairing conditions from [EC2 status checks](#interruption) doesn't require an agent since Karpenter adds them.
@@ -334,36 +334,6 @@ A policy matches the condition's reason with a [Go regular expression](https://p
 
 [comment]: <> (end docs generated content from hack/docs/repairpolicies_gen/main.go)
 
-#### Legacy Node Repair
-
-{{% alert title="Warning" color="warning" %}}
-We plan to deprecate the legacy node repair controller. If you use it because the new one does not work for you, please [open an issue](https://github.com/kubernetes-sigs/karpenter/issues) with your use case/problem.
-{{% /alert %}}
-
-To use the legacy node repair controller (pre-1.15) before node repair became a graceful disruption method, enable the `NodeRepair` feature gate and also set `--legacy-node-repair` (`LEGACY_NODE_REPAIR=true`).
-
-The legacy controller only replaces nodes, and uses the repair policies from before 1.15 instead of the [Monitored Node Conditions](#monitored-node-conditions) above. They match every reason of a condition:
-
-| Condition | Status | Toleration Duration |
-|---|---|---|
-| Ready | False | 30 minutes |
-| Ready | Unknown | 30 minutes |
-| AcceleratedHardwareReady | False | 10 minutes |
-| StorageReady | False | 30 minutes |
-| NetworkingReady | False | 30 minutes |
-| KernelReady | False | 30 minutes |
-| ContainerRuntimeReady | False | 30 minutes |
-
-When a node reports one of these conditions for longer than its toleration duration, Karpenter deletes the node's NodeClaim and forcefully terminates it, without pre-spinning a replacement. It sets the NodeClaim's termination timestamp to the current time, so the drain bypasses PDBs. It ignores NodePool Disruption Budgets and the `karpenter.sh/do-not-disrupt` annotation. It has its own 20% breaker: if more than 20% of the nodes in a NodePool (or in the cluster, for NodeClaims without a NodePool) report one of these conditions, it stops repairing them and retries every 5 minutes. It emits `karpenter_nodeclaims_unhealthy_disrupted_total` and `karpenter_nodeclaims_disrupted_total` with the `unhealthy` reason.
-
-The legacy controller does not support:
-* [Terminate-First Disruption]({{<ref "#terminate-first-disruption" >}}) (`TerminateFirstRepair`)
-* The `RebootNode` action, or reason granularity for policies. For example, an `AcceleratedHardwareReady` GPU fault is replaced after 10 minutes regardless of the reason, including reasons the default policies would reboot.
-* Repair policy priority
-* Per-condition termination grace periods
-* NodePool Disruption Budgets
-* The `karpenter.sh/do-not-repair` annotation
-
 ## Automated Forceful Methods
 
 Automated forceful methods will begin draining nodes as soon as the condition is met.
@@ -399,7 +369,7 @@ If interruption-handling is enabled, Karpenter will watch for upcoming involunta
 * Scheduled Change Health Events (Maintenance Events) 
 * Instance Terminating Events 
 * Instance Stopping Events 
-* Instance Status Check Failures (unless `NodeRepair=true` and `--legacy-node-repair` is not set in which case [Node Auto Repair](#node-auto-repair) handles these).
+* Instance Status Check Failures (unless `NodeRepair=true`, in which case [Node Auto Repair](#node-auto-repair) handles these).
 
 When Karpenter detects one of these events will occur to your nodes, it automatically taints, drains, and terminates the node(s) ahead of the interruption event to give the maximum amount of time for workload cleanup prior to compute disruption. This enables scenarios where the `terminationGracePeriod` for your workloads may be long or cleanup for your workloads is critical, and you want enough time to be able to gracefully clean-up your pods.
 
@@ -423,7 +393,7 @@ Additionally, Karpenter utilizes the [EC2 DescribeInstanceStatus](https://docs.a
 
 These status checks do not require the `--interruption-queue` to be configured, just EC2 DescribeInstanceStatus IAM permissions.
 
-When `NodeRepair=true` and `--legacy-node-repair` is not set, [Node Auto Repair](#node-auto-repair) (rather than interruption handling) handles System Status and Instance Status failures. Karpenter sets the `EC2StatusReady` condition to:
+When `NodeRepair=true`, [Node Auto Repair](#node-auto-repair) (rather than interruption handling) handles System Status and Instance Status failures. Karpenter sets the `EC2StatusReady` condition to:
 * `False` with reason `SystemReachabilityFailed` when the System Status check fails.
 * `False` with reason `InstanceReachabilityFailed` when only the Instance Status check fails.
 * `True` with reason `NoImpairmentReported` when neither check fails.

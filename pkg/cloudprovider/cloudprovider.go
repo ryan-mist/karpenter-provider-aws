@@ -76,7 +76,6 @@ type CloudProvider struct {
 	instanceTypeStore           *nodeoverlay.InstanceTypeStore
 	nvidiaDRAProvider           nvidiadra.Provider
 	efaDRAProvider              efadra.Provider
-	legacyRepairPolicies        bool
 	rebootForRepair             bool
 	caBundle                    *string
 }
@@ -116,13 +115,6 @@ func New(
 
 // Option configures a CloudProvider.
 type Option func(*CloudProvider)
-
-// WithLegacyRepairPolicies makes RepairPolicies return the policies the legacy node repair controller used before node
-// repair became a disruption method. Set it with --legacy-node-repair so the legacy controller repairs on the same
-// conditions and timing as before.
-func WithLegacyRepairPolicies(enabled bool) Option {
-	return func(c *CloudProvider) { c.legacyRepairPolicies = enabled }
-}
 
 // WithRebootForRepair makes the reboot-clearable repair policies reboot the node in place instead of replacing it.
 func WithRebootForRepair(enabled bool) Option {
@@ -361,9 +353,6 @@ func (c *CloudProvider) GetSupportedNodeClasses() []status.Object {
 }
 
 func (c *CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
-	if c.legacyRepairPolicies {
-		return legacyRepairPolicies
-	}
 	return []cloudprovider.RepairPolicy{
 		// EC2 DescribeInstanceStatus reachability failures, published by the instancestatus controller
 		{
@@ -715,54 +704,4 @@ func newTerminatingNodeClassError(name string) *errors.StatusError {
 	err := errors.NewNotFound(qualifiedResource, name)
 	err.ErrStatus.Message = fmt.Sprintf("%s %q is terminating, treating as not found", qualifiedResource.String(), name)
 	return err
-}
-
-// legacyRepairPolicies are the repair policies from before node repair became a disruption method (1.14), for the
-// legacy node repair controller. They replace on every reason of each condition, and leave the drain to the legacy
-// controller, which terminates forcefully.
-var legacyRepairPolicies = []cloudprovider.RepairPolicy{
-	// Supported Kubelet Node Conditions
-	{
-		ConditionType:      corev1.NodeReady,
-		ConditionStatus:    corev1.ConditionFalse,
-		TolerationDuration: 30 * time.Minute,
-		Action:             cloudprovider.ReplaceNode,
-	},
-	{
-		ConditionType:      corev1.NodeReady,
-		ConditionStatus:    corev1.ConditionUnknown,
-		TolerationDuration: 30 * time.Minute,
-		Action:             cloudprovider.ReplaceNode,
-	},
-	// Support Node Monitoring Agent Conditions
-	{
-		ConditionType:      "AcceleratedHardwareReady",
-		ConditionStatus:    corev1.ConditionFalse,
-		TolerationDuration: 10 * time.Minute,
-		Action:             cloudprovider.ReplaceNode,
-	},
-	{
-		ConditionType:      "StorageReady",
-		ConditionStatus:    corev1.ConditionFalse,
-		TolerationDuration: 30 * time.Minute,
-		Action:             cloudprovider.ReplaceNode,
-	},
-	{
-		ConditionType:      "NetworkingReady",
-		ConditionStatus:    corev1.ConditionFalse,
-		TolerationDuration: 30 * time.Minute,
-		Action:             cloudprovider.ReplaceNode,
-	},
-	{
-		ConditionType:      "KernelReady",
-		ConditionStatus:    corev1.ConditionFalse,
-		TolerationDuration: 30 * time.Minute,
-		Action:             cloudprovider.ReplaceNode,
-	},
-	{
-		ConditionType:      "ContainerRuntimeReady",
-		ConditionStatus:    corev1.ConditionFalse,
-		TolerationDuration: 30 * time.Minute,
-		Action:             cloudprovider.ReplaceNode,
-	},
 }

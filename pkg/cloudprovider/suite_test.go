@@ -396,38 +396,11 @@ var _ = Describe("CloudProvider", func() {
 			Expect(eventRecorder.Calls("LikelyIncorrectRequirement")).To(Equal(0))
 		})
 	})
-	Context("Legacy RepairPolicies", func() {
-		newCloudProvider := func(opts ...cloudprovider.Option) *cloudprovider.CloudProvider {
-			return cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, recorder, env.Client, awsEnv.AMIProvider,
-				awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore,
-				lo.ToPtr("test-ca-bundle"), opts...)
-		}
-		It("should return the 1.14 repair policies with WithLegacyRepairPolicies", func() {
-			replace := func(conditionType corev1.NodeConditionType, status corev1.ConditionStatus, toleration time.Duration) corecloudprovider.RepairPolicy {
-				return corecloudprovider.RepairPolicy{ConditionType: conditionType, ConditionStatus: status, TolerationDuration: toleration, Action: corecloudprovider.ReplaceNode}
-			}
-			Expect(newCloudProvider(cloudprovider.WithLegacyRepairPolicies(true)).RepairPolicies()).To(Equal([]corecloudprovider.RepairPolicy{
-				replace(corev1.NodeReady, corev1.ConditionFalse, 30*time.Minute),
-				replace(corev1.NodeReady, corev1.ConditionUnknown, 30*time.Minute),
-				replace("AcceleratedHardwareReady", corev1.ConditionFalse, 10*time.Minute),
-				replace("StorageReady", corev1.ConditionFalse, 30*time.Minute),
-				replace("NetworkingReady", corev1.ConditionFalse, 30*time.Minute),
-				replace("KernelReady", corev1.ConditionFalse, 30*time.Minute),
-				replace("ContainerRuntimeReady", corev1.ConditionFalse, 30*time.Minute),
-			}))
-		})
-		It("should return the default repair policies without WithLegacyRepairPolicies", func() {
-			Expect(newCloudProvider(cloudprovider.WithLegacyRepairPolicies(false)).RepairPolicies()).To(Equal(cloudProvider.RepairPolicies()))
-			Expect(newCloudProvider().RepairPolicies()).To(Equal(cloudProvider.RepairPolicies()))
-			Expect(newCloudProvider(cloudprovider.WithRebootForRepair(true)).RepairPolicies()).To(ContainElement(HaveField("Action", corecloudprovider.RebootNode)))
-		})
-	})
 	// Core validates RepairPolicies at startup, so this repeats main.go's wiring to catch a stricter contract before e2e
 	Context("Startup", func() {
 		DescribeTable("should build the core controllers from the AWS repair policies",
-			func(legacyNodeRepair, rebootForRepair bool) {
+			func(rebootForRepair bool) {
 				startupCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{
-					LegacyNodeRepair: lo.ToPtr(legacyNodeRepair),
 					// The e2e install's gates, minus prediction: building the VPA controller mutates the global scheme and races envtest
 					FeatureGates: coretest.FeatureGates{NodeRepair: lo.ToPtr(true), NodeOverlay: lo.ToPtr(true), StaticCapacity: lo.ToPtr(true),
 						CapacityBuffer: lo.ToPtr(true)},
@@ -436,13 +409,13 @@ var _ = Describe("CloudProvider", func() {
 				}))
 				awsCloudProvider := cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, recorder, env.Client, awsEnv.AMIProvider,
 					awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.InstanceTypeStore,
-					testCABundle, cloudprovider.WithLegacyRepairPolicies(legacyNodeRepair), cloudprovider.WithRebootForRepair(rebootForRepair))
+					testCABundle, cloudprovider.WithRebootForRepair(rebootForRepair))
 				overlayUndecoratedCloudProvider := metrics.Decorate(awsCloudProvider)
 				startupCloudProvider := overlay.Decorate(overlayUndecoratedCloudProvider, env.Client, awsEnv.InstanceTypeStore)
 
 				matcher, err := health.NewRepairPolicyMatcher(startupCtx, startupCloudProvider)
 				Expect(err).ToNot(HaveOccurred())
-				Expect(matcher == nil).To(Equal(legacyNodeRepair))
+				Expect(matcher).ToNot(BeNil())
 
 				// Only used for event recorders, never started
 				mgr, err := manager.New(env.Config, manager.Options{Scheme: env.Client.Scheme(), Metrics: metricsserver.Options{BindAddress: "0"}})
@@ -452,10 +425,8 @@ var _ = Describe("CloudProvider", func() {
 					overlayUndecoratedCloudProvider, startupCluster, awsEnv.InstanceTypeStore, prediction.NewStore(env.Client),
 					corecontrollers.WithRegistrationHook(registrationhooks.NewPlacementGroupRegistrationHook(awsEnv.InstanceProvider)))).ToNot(BeEmpty())
 			},
-			Entry("node repair", false, false),
-			Entry("node repair with RebootForRepair", false, true),
-			Entry("legacy node repair", true, false),
-			Entry("legacy node repair with RebootForRepair", true, true),
+			Entry("node repair", false),
+			Entry("node repair with RebootForRepair", true),
 		)
 	})
 	Context("RepairPolicies", func() {

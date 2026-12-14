@@ -167,8 +167,8 @@ func (h *InterruptionHandler) deleteNodeClaim(ctx context.Context, msg messages.
 		metrics.ReasonLabel:       string(msg.Kind()),
 		metrics.NodePoolLabel:     nodeClaim.Labels[karpv1.NodePoolLabelKey],
 		metrics.CapacityTypeLabel: nodeClaim.Labels[karpv1.CapacityTypeLabelKey],
-		// Interruption isn't consolidation, so there's no consolidation policy to report - the same as the
-		// core health controller reports when it deletes an unhealthy node.
+		// Interruption isn't consolidation, so there's no consolidation policy to report - the same as core's
+		// node repair reports when it disrupts an unhealthy node.
 		metrics.ConsolidationPolicyLabel: "",
 		metrics.TerminationModeLabel:     nodeclaimutils.DisruptionTerminationMode(nodeClaim),
 	})
