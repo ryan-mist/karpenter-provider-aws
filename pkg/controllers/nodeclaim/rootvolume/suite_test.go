@@ -314,7 +314,7 @@ var _ = Describe("Controller", func() {
 		Expect(ExpectObjectReconcileFailed(ctx, env.Client, controller, nodeClaim).Error()).To(ContainSubstring("RequestLimitExceeded"))
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(launchImageID))
 	})
-	It("should treat a role that can't describe tasks as having none", func() {
+	It("should leave the NodeClaim alone while the role can't describe tasks", func() {
 		apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
 		fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
 		result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)

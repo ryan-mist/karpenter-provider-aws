@@ -106,7 +106,8 @@ func (t *Task) Detached() bool {
 	return t != nil && (t.State == TaskStateFailingDetached || t.State == ec2types.ReplaceRootVolumeTaskStateFailedDetached)
 }
 
-// Denial is a real CreateReplaceRootVolumeTask that EC2 refused with UnauthorizedOperation.
+// Denial is a real CreateReplaceRootVolumeTask or DescribeReplaceRootVolumeTasks that EC2 refused with
+// UnauthorizedOperation.
 type Denial struct {
 	// Action is the action EC2 named as denied, such as ec2:CreateReplaceRootVolumeTask or ec2:CreateTags.
 	Action string
@@ -129,9 +130,11 @@ type Provider interface {
 	DryRunDescribe(ctx context.Context, instanceID string) error
 	// Latest returns the most recent task Karpenter created on the instance, or nil. The cache answers only when it
 	// read the instance at or after since, so a task another leader created since is found; an unfinished task is read
-	// again after a few seconds. Without describe permission, only tasks this process created are known.
+	// again after a few seconds. While describe is denied it returns ErrDescribeDenied, and Unauthorized refuses
+	// every image for awscache.RootVolumeDescribeDeniedTTL.
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
-	// Unauthorized returns the denial Replace got toward imageID within the last awscache.ValidationTTL, if any.
+	// Unauthorized returns the denial Replace got toward imageID within the last awscache.ValidationTTL, if any, or
+	// a describe denial for any image within the last awscache.RootVolumeDescribeDeniedTTL.
 	Unauthorized(imageID string) (Denial, bool)
 	// UnreadableSnapshot returns when Replace toward imageID last failed with awserrors.SnapshotNotFoundErrorCode, if within the
 	// last awscache.ValidationTTL.

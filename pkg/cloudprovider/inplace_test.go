@@ -779,10 +779,44 @@ var _ = Describe("In-place AMI drift", func() {
 	})
 
 	Context("Tasks read from EC2", func() {
-		It("should treat a role that can't describe tasks as having none instead of holding drift", func() {
-			awsEnv.EC2API.DenyDescribeReplaceRootVolumeTasks(true)
-			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-			expectRebootNode()
+		Context("when the role can't describe tasks", func() {
+			BeforeEach(func() {
+				awsEnv.EC2API.DenyDescribeReplaceRootVolumeTasks(true)
+			})
+			It("should replace AMI drift instead of holding it", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
+			})
+			It("should replace AMI drift instead of waiting on a task this process created, whose outcome it can't read", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				_, err := rootVolumes.Replace(ctx, aws.ToString(instance.InstanceId), newStandardAMI, "operation", nil)
+				Expect(err).ToNot(HaveOccurred())
+				expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
+				for range 3 {
+					clk.Step(10 * time.Minute)
+					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+				}
+			})
+			It("should not hold drift for a node a repair rebooted on a ReplaceNode EC2NodeClass", func() {
+				nodeClass.Spec.AMIDriftAction = nil
+				apply()
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+			})
+			It("should fail the first drift reboot before creating a task and replace AMI drift on every other node", func() {
+				const operationID = "denied-describe"
+				rebooting := drifted(nodeClaim.DeepCopy())
+				rebooting.StatusConditions().SetTrueWithReason(karpv1.ConditionTypeRebooting, karpv1.RebootReasonRequested, karpv1.RebootReasonRequested)
+				err := provider.Reboot(ctx, rebooting, operationID)
+				Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "expected NodeRebootFailedError, got %v", err)
+				Expect(err.Error()).To(ContainSubstring(string(v1.InPlaceUpgradeReasonUnauthorized)))
+				Expect(creates()).To(BeEmpty())
+				Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
+				// A node that never rebooted reads no tasks, and the provider's memo still keeps it from being drained.
+				calls := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
+				expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
+				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
+			})
 		})
 		It("should find a task still running from before a restart long after the reboot ended, and not drain the node again", func() {
 			awsEnv.EC2API.PutReplaceRootVolumeTask(ec2types.ReplaceRootVolumeTask{

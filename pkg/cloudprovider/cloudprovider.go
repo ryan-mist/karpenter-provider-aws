@@ -340,7 +340,12 @@ func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim,
 // that changed since the commit reboots or replaces the instance over this operation's swap.
 func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, instanceID, operationID string) error {
 	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
-	if err != nil {
+	switch {
+	case stderrors.Is(err, rootvolume.ErrDescribeDenied):
+		// No swap can be followed to its outcome, including one this operation started before the permission was
+		// removed. The drained node is replaced.
+		return rebootFailed(string(v1.InPlaceUpgradeReasonUnauthorized), err)
+	case err != nil:
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}
 	switch t := rv.task; {
@@ -378,7 +383,12 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 		return cloudprovider.NotDrifted, err
 	}
 	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
-	if err != nil {
+	switch {
+	case stderrors.Is(err, rootvolume.ErrDescribeDenied):
+		// No task can be read, so drift is judged as if there were none. The in-place gate refuses every AMI while
+		// describe is denied, so AMI drift replaces the node instead of draining it for a swap that can't be followed.
+		rv = rootVolumeTask{}
+	case err != nil:
 		return cloudprovider.DriftStatus{}, err
 	}
 	if rv.task.Detached() {

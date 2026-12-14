@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -48,6 +49,10 @@ func Token(operationID string) string {
 	sum := sha256.Sum256([]byte(operationID))
 	return hex.EncodeToString(sum[:])
 }
+
+// ErrDescribeDenied is returned by Latest while DescribeReplaceRootVolumeTasks is denied. No task's outcome can be read
+// then, so in-place AMI updates are unavailable and nodes are replaced.
+var ErrDescribeDenied = errors.New("not authorized to call ec2:DescribeReplaceRootVolumeTasks")
 
 // SnapshotNotReadableMessage is the status.amis[].inPlaceUpgrade message for an AMI that a real swap found unreadable.
 // The dry run doesn't check the snapshot, so only the real call finds out.
@@ -214,17 +219,16 @@ func (p *DefaultProvider) createInput(instanceID, imageID, token string, tags ma
 }
 
 func (p *DefaultProvider) Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error) {
+	// Without describe permission a cached task's outcome can't be read, so nothing is answered from the cache either.
+	if p.describeDenied() {
+		return nil, fmt.Errorf("getting latest replace root volume task, %w", ErrDescribeDenied)
+	}
 	if task, ok := p.cachedAnswer(instanceID, since); ok {
 		return task, nil
 	}
-	if p.describeDenied() {
-		return p.cachedLatest(instanceID), nil
-	}
 	if err := p.describe(ctx, instanceID); err != nil {
 		if awserrors.IsUnauthorizedOperationError(err) {
-			// The role can't read tasks, so it can't have the permissions a swap needs either. Treat the instance as
-			// having no tasks Karpenter can see, which is what drift and the imageID controller act on.
-			return p.cachedLatest(instanceID), nil
+			return nil, fmt.Errorf("getting latest replace root volume task, %w, %w", ErrDescribeDenied, err)
 		}
 		return nil, fmt.Errorf("getting latest replace root volume task, %w", err)
 	}
@@ -252,9 +256,15 @@ func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Tas
 }
 
 func (p *DefaultProvider) describeDenied() bool {
+	_, ok := p.describeDeniedSince()
+	return ok
+}
+
+// describeDeniedSince returns when a describe was last denied, if within awscache.RootVolumeDescribeDeniedTTL.
+func (p *DefaultProvider) describeDeniedSince() (time.Time, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < awscache.RootVolumeDescribeDeniedTTL
+	return p.describeDeniedAt, !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < awscache.RootVolumeDescribeDeniedTTL
 }
 
 // createError classifies a failed create. A denial or an unreadable snapshot is remembered for imageID, and a terminated
@@ -285,6 +295,10 @@ func (p *DefaultProvider) recordUnauthorized(imageID, action string) {
 }
 
 func (p *DefaultProvider) Unauthorized(imageID string) (Denial, bool) {
+	if at, ok := p.describeDeniedSince(); ok {
+		// No swap can be followed to its outcome, so every image is refused.
+		return Denial{Action: "ec2:DescribeReplaceRootVolumeTasks", At: at}, true
+	}
 	v, ok := p.rejections.Get(imageID)
 	if !ok || p.clk.Since(v.(Denial).At) >= awscache.ValidationTTL {
 		return Denial{}, false
@@ -315,7 +329,7 @@ func (p *DefaultProvider) describe(ctx context.Context, instanceID string) error
 	}
 	p.mu.Unlock()
 	if denied && first {
-		log.FromContext(ctx).Error(err, "not authorized to describe replace root volume tasks, treating instances as having none")
+		log.FromContext(ctx).Error(err, "not authorized to describe replace root volume tasks, replacing nodes instead of their root volumes")
 	}
 	if err != nil {
 		return err
