@@ -708,8 +708,8 @@ spec:
                             type: string
                           message:
                             description: |-
-                              Message describes the failed check or denied call when Reason is Unknown, ChecksIncomplete or Unauthorized, and
-                              names EC2's error when a root volume replacement found the root snapshot unreadable.
+                              Message describes the failed check when Reason is Unknown or ChecksIncomplete, and names EC2's error when a root
+                              volume replacement found the root snapshot unreadable.
                             type: string
                           reason:
                             description: Reason names the check that failed when Supported is false.

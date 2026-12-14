@@ -82,12 +82,9 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	}
 	since, _ := rootvolume.LookupSince(nodeClaim)
 	task, err := c.provider.Latest(ctx, id, since)
-	if errors.Is(err, rootvolume.ErrDescribeDenied) {
-		// Nothing can be learned from the task, and drift replaces the node instead.
-		return reconcile.Result{}, nil
-	}
 	if err != nil {
-		return reconcile.Result{}, err
+		// While describe is denied nothing can be learned from the task, and drift replaces the node instead.
+		return reconcile.Result{}, lo.Ternary(errors.Is(err, rootvolume.ErrDescribeDenied), nil, err)
 	}
 	if task == nil {
 		return reconcile.Result{}, nil

@@ -344,7 +344,7 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	case stderrors.Is(err, rootvolume.ErrDescribeDenied):
 		// No swap can be followed to its outcome, including one this operation started before the permission was
 		// removed. The drained node is replaced.
-		return rebootFailed(string(v1.InPlaceUpgradeReasonUnauthorized), err)
+		return rebootFailed(rootvolume.UnauthorizedReason("ec2:DescribeReplaceRootVolumeTasks"), err)
 	case err != nil:
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}

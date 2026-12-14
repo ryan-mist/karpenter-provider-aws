@@ -112,6 +112,7 @@ func NewController(
 			NewAMIReconciler(clk, amiProvider),
 			// Must run right after the AMI reconciler, which rebuilds status.amis.
 			NewInPlaceUpgradeReconciler(clk, recorder, amiProvider, ec2api, rootVolumeProvider),
+			NewInPlaceUpgradeAuthorizationReconciler(clk, ec2api, rootVolumeProvider, validationCache),
 			NewCapacityReservationReconciler(clk, capacityReservationProvider),
 			NewPlacementGroupReconciler(clk, placementGroupProvider),
 			NewSubnetReconciler(clk, subnetProvider),

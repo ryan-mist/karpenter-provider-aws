@@ -113,7 +113,7 @@ var _ = Describe("Token", func() {
 })
 
 var _ = Describe("Rejection", func() {
-	It("should remember a denied create per image for ValidationTTL", func() {
+	It("should remember a denied create for every image for ValidationTTL", func() {
 		_, ok := provider.Rejection("ami-1")
 		Expect(ok).To(BeFalse())
 		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
@@ -123,12 +123,16 @@ var _ = Describe("Rejection", func() {
 		r, ok := provider.Rejection("ami-1")
 		Expect(ok).To(BeTrue())
 		Expect(r).To(Equal(rootvolume.Rejection{
-			Reason:  v1.InPlaceUpgradeReasonUnauthorized,
+			Reason:  "CreateTagsUnauthorized",
 			Message: "Controller isn't authorized to call ec2:CreateTags to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)",
 			At:      fakeClock.Now(),
 		}))
-		_, ok = provider.Rejection("ami-2")
-		Expect(ok).To(BeFalse())
+		// A denial is the role's, so it refuses every image and is returned for no image too.
+		for _, imageID := range []string{"ami-2", ""} {
+			other, found := provider.Rejection(imageID)
+			Expect(found).To(BeTrue())
+			Expect(other).To(Equal(r))
+		}
 		fakeClock.Step(awscache.ValidationTTL - time.Second)
 		_, ok = provider.Rejection("ami-1")
 		Expect(ok).To(BeTrue())
@@ -167,8 +171,11 @@ var _ = Describe("Rejection", func() {
 		Expect(err.Error()).To(ContainSubstring("replacing root volume, InvalidSnapshot.NotFound"))
 		r, ok := provider.Rejection("ami-1")
 		Expect(ok).To(BeTrue())
-		Expect(r).To(Equal(rootvolume.Rejection{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage, At: fakeClock.Now()}))
+		Expect(r).To(Equal(rootvolume.Rejection{Reason: string(v1.InPlaceUpgradeReasonSnapshotNotReadable), Message: rootvolume.SnapshotNotReadableMessage, At: fakeClock.Now()}))
+		// An unreadable snapshot is the image's alone.
 		_, ok = provider.Rejection("ami-2")
+		Expect(ok).To(BeFalse())
+		_, ok = provider.Rejection("")
 		Expect(ok).To(BeFalse())
 		fakeClock.Step(awscache.ValidationTTL - time.Second)
 		_, ok = provider.Rejection("ami-1")
@@ -184,7 +191,7 @@ var _ = Describe("Rejection", func() {
 		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeFalse())
 		r, ok := provider.Rejection("ami-1")
 		Expect(ok).To(BeTrue())
-		Expect(r.Reason).To(Equal(v1.InPlaceUpgradeReasonUnauthorized))
+		Expect(r.Reason).To(Equal("CreateReplaceRootVolumeTaskUnauthorized"))
 	})
 })
 
@@ -574,7 +581,7 @@ var _ = Describe("Latest", func() {
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 			r, ok := provider.Rejection(imageID)
 			Expect(ok).To(BeTrue())
-			Expect(r).To(Equal(rootvolume.Rejection{Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: "Controller isn't authorized to call ec2:DescribeReplaceRootVolumeTasks", At: fakeClock.Now()}))
+			Expect(r).To(Equal(rootvolume.Rejection{Reason: "DescribeReplaceRootVolumeTasksUnauthorized", Message: "Controller isn't authorized to call ec2:DescribeReplaceRootVolumeTasks", At: fakeClock.Now()}))
 			_, ok = provider.Rejection("ami-other")
 			Expect(ok).To(BeTrue())
 		})

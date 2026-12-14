@@ -21,8 +21,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/samber/lo"
-
-	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 )
 
 // TokenTagKey tags every replace root volume task Karpenter creates with the SHA-256 of its operationID. EC2 does
@@ -111,8 +109,9 @@ func (t *Task) Detached() bool {
 // Rejection is a real call EC2 refused in a way a retry can't fix, remembered so no other node is drained toward the
 // same refusal.
 type Rejection struct {
-	// Reason is the status.amis[].inPlaceUpgrade reason the refusal maps to.
-	Reason v1.InPlaceUpgradeReason
+	// Reason is SnapshotNotReadable for an image whose root snapshot the account can't read, or the denied call
+	// followed by Unauthorized, such as DescribeReplaceRootVolumeTasksUnauthorized.
+	Reason string
 	// Message is fixed per refusal, so a repeated one doesn't rewrite the status.
 	Message string
 	At      time.Time
@@ -133,8 +132,9 @@ type Provider interface {
 	// again after a few seconds. While describe is denied it returns ErrDescribeDenied, and Rejection refuses
 	// every image for awscache.RootVolumeDescribeDeniedTTL.
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
-	// Rejection returns what EC2 last refused toward imageID: a denied create or an unreadable root snapshot within
-	// the last awscache.ValidationTTL, or, for any image, a denied describe within the last
-	// awscache.RootVolumeDescribeDeniedTTL.
+	// Rejection returns what EC2 last refused toward imageID: an unreadable root snapshot within the last
+	// awscache.ValidationTTL. Otherwise it returns a denial, which applies to every image: a denied describe within the
+	// last awscache.RootVolumeDescribeDeniedTTL, or a denied create within the last awscache.ValidationTTL. An empty
+	// imageID returns only the denials.
 	Rejection(imageID string) (Rejection, bool)
 }

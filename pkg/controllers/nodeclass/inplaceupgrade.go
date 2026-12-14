@@ -75,9 +75,9 @@ const snapshotsDeniedKey = "describe-snapshots-denied"
 // errSnapshotsDenied means DescribeSnapshots isn't allowed, so readability is learned from real swaps instead.
 var errSnapshotsDenied = errors.New("not authorized to call ec2:DescribeSnapshots")
 
-// InPlaceUpgrade fills status.amis[].inPlaceUpgrade for ReplaceRootVolume EC2NodeClasses. It never sets a condition or
-// fails the reconcile, so it can't block launches; a check that can't complete reports Unknown. It doesn't run while
-// RebootForDrift is disabled.
+// InPlaceUpgrade fills status.amis[].inPlaceUpgrade for ReplaceRootVolume EC2NodeClasses with what is known about each
+// AMI. It never sets a condition or fails the reconcile, so it can't block launches; a check that can't complete reports
+// Unknown. It doesn't run while RebootForDrift is disabled. Permissions are reported by InPlaceUpgradeAuthorization.
 type InPlaceUpgrade struct {
 	clk                clock.Clock
 	recorder           events.Recorder
@@ -166,7 +166,7 @@ func (u *InPlaceUpgrade) enabled(ctx context.Context, nodeClass *v1.EC2NodeClass
 // evaluate runs the checks on the AMI until one fails.
 func (u *InPlaceUpgrade) evaluate(ctx context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
 	var requeue bool
-	for _, check := range []inPlaceCheck{checkImage, u.checkSnapshotReadable, u.checkKnownRejection} {
+	for _, check := range []inPlaceCheck{checkImage, u.checkSnapshotReadable} {
 		result, retry := check(ctx, s, image)
 		requeue = requeue || retry
 		if result != nil {
@@ -229,7 +229,7 @@ func (u *InPlaceUpgrade) checkSnapshotReadable(_ context.Context, s *inPlaceScop
 func (u *InPlaceUpgrade) learnedSnapshotNotReadable(nodeClass *v1.EC2NodeClass, imageID string) (time.Time, bool) {
 	var at time.Time
 	r, ok := u.rootVolumeProvider.Rejection(imageID)
-	if ok = ok && r.Reason == v1.InPlaceUpgradeReasonSnapshotNotReadable; ok {
+	if ok = ok && r.Reason == string(v1.InPlaceUpgradeReasonSnapshotNotReadable); ok {
 		at = r.At
 	}
 	for _, ami := range nodeClass.Status.AMIs {
@@ -243,15 +243,6 @@ func (u *InPlaceUpgrade) learnedSnapshotNotReadable(nodeClass *v1.EC2NodeClass, 
 
 func snapshotNotReadableLearned() *v1.InPlaceUpgrade {
 	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage}
-}
-
-// checkKnownRejection persists what EC2 refused for a real call toward the AMI while the root volume provider
-// remembers it. The AMI is supported again once it lapses, and the next real swap decides.
-func (u *InPlaceUpgrade) checkKnownRejection(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
-	if r, ok := u.rootVolumeProvider.Rejection(image.AmiID); ok {
-		return &v1.InPlaceUpgrade{Supported: false, Reason: r.Reason, Message: r.Message}, false
-	}
-	return nil, false
 }
 
 func unsupported(reason v1.InPlaceUpgradeReason) *v1.InPlaceUpgrade {

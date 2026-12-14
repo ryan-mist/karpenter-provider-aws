@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,6 +55,9 @@ const (
 	actionDescribeReplaceRootVolumeTasks = "ec2:DescribeReplaceRootVolumeTasks"
 	actionCreateTags                     = "ec2:CreateTags"
 )
+
+// allImages is the rejection cache key for a denied create, which refuses every image.
+const allImages = "*"
 
 // ErrDescribeDenied is returned by Latest while DescribeReplaceRootVolumeTasks is denied. No task's outcome can be read
 // then, so in-place AMI updates are unavailable and nodes are replaced.
@@ -236,21 +240,20 @@ func (p *DefaultProvider) describeDeniedSince() (time.Time, bool) {
 	return p.describeDeniedAt, !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < awscache.RootVolumeDescribeDeniedTTL
 }
 
-// createError classifies a failed create. A denial or an unreadable snapshot is remembered for imageID, and a terminated
-// instance is reported as
-// not found. Everything else is left to the caller's retry with the same token: throttling and server errors,
-// IdempotentParameterMismatch (the operation's task exists toward another image or with other tags, which the next
-// Latest finds), and IncorrectInstanceState (another token's task is active or the instance isn't running; EC2
-// returns our own task before this check).
+// createError classifies a failed create. A denial is remembered for every image and an unreadable snapshot for
+// imageID, and a terminated instance is reported as not found. Everything else is left to the caller's retry with the
+// same token: throttling and server errors, IdempotentParameterMismatch (the operation's task exists toward another
+// image or with other tags, which the next Latest finds), and IncorrectInstanceState (another token's task is active
+// or the instance isn't running; EC2 returns our own task before this check).
 func (p *DefaultProvider) createError(imageID string, err error) error {
 	wrapped := fmt.Errorf("creating replace root volume task, %w", err)
 	if code, ok := awserrors.IsReplaceRootVolumeRejected(err); ok {
 		switch {
 		case awserrors.IsUnauthorizedOperationError(err):
-			p.rejections.SetDefault(imageID, Rejection{Reason: v1.InPlaceUpgradeReasonUnauthorized,
-				Message: UnauthorizedMessage(awserrors.DeniedAction(err, actionCreateReplaceRootVolumeTask)), At: p.clk.Now()})
+			// A denial is the role's, not the image's, so every image is refused.
+			p.rejections.SetDefault(allImages, unauthorized(awserrors.DeniedAction(err, actionCreateReplaceRootVolumeTask), p.clk.Now()))
 		case awserrors.IsSnapshotNotFound(err):
-			p.rejections.SetDefault(imageID, Rejection{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: SnapshotNotReadableMessage, At: p.clk.Now()})
+			p.rejections.SetDefault(imageID, Rejection{Reason: string(v1.InPlaceUpgradeReasonSnapshotNotReadable), Message: SnapshotNotReadableMessage, At: p.clk.Now()})
 		}
 		return &rejectedError{Code: code, err: wrapped}
 	}
@@ -261,15 +264,31 @@ func (p *DefaultProvider) createError(imageID string, err error) error {
 }
 
 func (p *DefaultProvider) Rejection(imageID string) (Rejection, bool) {
-	if at, ok := p.describeDeniedSince(); ok {
-		// No swap can be followed to its outcome, so every image is refused.
-		return Rejection{Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: UnauthorizedMessage(actionDescribeReplaceRootVolumeTasks), At: at}, true
+	if r, ok := p.rejection(imageID); ok && imageID != "" {
+		return r, true
 	}
-	v, ok := p.rejections.Get(imageID)
+	if at, ok := p.describeDeniedSince(); ok {
+		// No swap can be followed to its outcome.
+		return unauthorized(actionDescribeReplaceRootVolumeTasks, at), true
+	}
+	return p.rejection(allImages)
+}
+
+func (p *DefaultProvider) rejection(key string) (Rejection, bool) {
+	v, ok := p.rejections.Get(key)
 	if !ok || p.clk.Since(v.(Rejection).At) >= awscache.ValidationTTL {
 		return Rejection{}, false
 	}
 	return v.(Rejection), true
+}
+
+func unauthorized(action string, at time.Time) Rejection {
+	return Rejection{Reason: UnauthorizedReason(action), Message: UnauthorizedMessage(action), At: at}
+}
+
+// UnauthorizedReason is the denied call followed by Unauthorized, such as CreateReplaceRootVolumeTaskUnauthorized.
+func UnauthorizedReason(action string) string {
+	return strings.TrimPrefix(action, "ec2:") + "Unauthorized"
 }
 
 // UnauthorizedMessage names the denied call, and for ec2:CreateTags the tag-on-create permission the task needs.
