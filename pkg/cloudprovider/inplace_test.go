@@ -508,7 +508,7 @@ var _ = Describe("In-place AMI drift", func() {
 				Entry("product codes", v1.InPlaceUpgradeReasonProductCodes),
 				Entry("snapshot", v1.InPlaceUpgradeReasonSnapshotNotReadable),
 				Entry("family", v1.InPlaceUpgradeReasonUnsupportedAMIFamily),
-				Entry("permission dry run", v1.InPlaceUpgradeReasonUnauthorized),
+				Entry("a denied call", v1.InPlaceUpgradeReasonUnauthorized),
 			)
 			It("should replace as soon as EC2 refused a real swap toward the target, before the EC2NodeClass reports it", func() {
 				refuseSwap(newStandardAMI)

@@ -102,7 +102,6 @@ var _ = BeforeEach(func() {
 		awsEnv.CapacityReservationProvider,
 		awsEnv.PlacementGroupProvider,
 		awsEnv.RootVolumeProvider,
-		awsEnv.ZonalShiftProvider,
 		awsEnv.EC2API,
 		awsEnv.ValidationCache,
 		awsEnv.RecreationCache,

@@ -111,64 +111,6 @@ var _ = Describe("Token", func() {
 	})
 })
 
-var _ = Describe("DryRun", func() {
-	It("should ask with the same parameters as Replace and return nil on DryRunOperation", func() {
-		tags := map[string]string{"karpenter.sh/nodepool": "default", "team": "a"}
-		Expect(provider.DryRun(ctx, "i-dryrun", "ami-target", tags)).To(Succeed())
-		Expect(provider.Replace(ctx, "i-real", "ami-target", "op", tags)).ToNot(BeNil())
-		inputs := []*ec2.CreateReplaceRootVolumeTaskInput{}
-		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.CalledWithInput.ForEach(func(i *ec2.CreateReplaceRootVolumeTaskInput) { inputs = append(inputs, i) })
-		Expect(inputs).To(HaveLen(2))
-		dryRun, real := inputs[0], inputs[1]
-		Expect(aws.ToBool(dryRun.DryRun)).To(BeTrue())
-		Expect(aws.ToString(dryRun.ImageId)).To(Equal(aws.ToString(real.ImageId)))
-		Expect(dryRun.DeleteReplacedRootVolume).To(Equal(real.DeleteReplacedRootVolume))
-		Expect(dryRun.ClientToken).To(BeNil())
-		Expect(dryRun.TagSpecifications).To(HaveLen(1))
-		Expect(dryRun.TagSpecifications[0].ResourceType).To(Equal(real.TagSpecifications[0].ResourceType))
-		Expect(lo.Map(dryRun.TagSpecifications[0].Tags, func(t ec2types.Tag, _ int) string { return aws.ToString(t.Key) })).
-			To(Equal(lo.Map(real.TagSpecifications[0].Tags, func(t ec2types.Tag, _ int) string { return aws.ToString(t.Key) })))
-		// No task is created by the dry run.
-		Expect(provider.Latest(ctx, "i-dryrun", time.Time{})).To(BeNil())
-	})
-	It("should return UnauthorizedOperation when the role is missing a permission", func() {
-		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
-		err := provider.DryRun(ctx, "i-dryrun", "ami-target", nil)
-		Expect(err).To(HaveOccurred())
-		apiErr, ok := lo.ErrorsAs[smithy.APIError](err)
-		Expect(ok).To(BeTrue())
-		Expect(apiErr.ErrorCode()).To(Equal("UnauthorizedOperation"))
-		Expect(apiErr.ErrorMessage()).To(ContainSubstring("ec2:CreateTags"))
-	})
-	It("should return other errors as they are", func() {
-		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
-		err := provider.DryRun(ctx, "i-dryrun", "ami-target", nil)
-		apiErr, ok := lo.ErrorsAs[smithy.APIError](err)
-		Expect(ok).To(BeTrue())
-		Expect(apiErr.ErrorCode()).To(Equal("RequestLimitExceeded"))
-	})
-})
-
-var _ = Describe("DryRunDescribe", func() {
-	It("should dry run DescribeReplaceRootVolumeTasks for the instance", func() {
-		Expect(provider.DryRunDescribe(ctx, "i-dryrun")).To(Succeed())
-		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Len()).To(Equal(1))
-		input := fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Pop()
-		Expect(aws.ToBool(input.DryRun)).To(BeTrue())
-		Expect(input.Filters).To(HaveLen(1))
-		Expect(input.Filters[0].Values).To(Equal([]string{"i-dryrun"}))
-	})
-	It("should return UnauthorizedOperation when the role can't describe tasks", func() {
-		fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
-		err := provider.DryRunDescribe(ctx, "i-dryrun")
-		Expect(err).To(HaveOccurred())
-		apiErr, ok := lo.ErrorsAs[smithy.APIError](err)
-		Expect(ok).To(BeTrue())
-		Expect(apiErr.ErrorCode()).To(Equal("UnauthorizedOperation"))
-		Expect(awserrors.DeniedAction(err, "")).To(Equal("ec2:DescribeReplaceRootVolumeTasks"))
-	})
-})
-
 var _ = Describe("Unauthorized", func() {
 	It("should remember a denied create per image for ValidationTTL", func() {
 		_, ok := provider.Unauthorized("ami-1")
@@ -209,8 +151,6 @@ var _ = Describe("UnreadableSnapshot", func() {
 	})
 	It("should remember a create that couldn't read the root snapshot per image for ValidationTTL", func() {
 		fakeEC2API.SetReplaceRootVolumeTaskSnapshotUnreadable("ami-1")
-		// The dry run doesn't check the snapshot.
-		Expect(provider.DryRun(ctx, "i-dryrun", "ami-1", nil)).To(Succeed())
 		_, ok := provider.UnreadableSnapshot("ami-1")
 		Expect(ok).To(BeFalse())
 		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
@@ -245,7 +185,7 @@ var _ = Describe("UnreadableSnapshot", func() {
 var _ = Describe("DeniedAction", func() {
 	It("should name the action from EC2's message or fall back", func() {
 		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
-		err := provider.DryRun(ctx, "i-dryrun", "ami-target", nil)
+		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-target", "op", nil)
 		Expect(awserrors.DeniedAction(err, "fallback")).To(Equal("ec2:CreateTags"))
 		Expect(awserrors.DeniedAction(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "nope"}, "fallback")).To(Equal("fallback"))
 		Expect(awserrors.DeniedAction(fmt.Errorf("not an API error"), "fallback")).To(Equal("fallback"))

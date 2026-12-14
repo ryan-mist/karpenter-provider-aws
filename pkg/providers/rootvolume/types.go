@@ -124,10 +124,6 @@ type Provider interface {
 	// operation's task exists with another image or other tags, and IncorrectInstanceState are retryable, and make the
 	// next Latest describe the instance.
 	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)
-	// DryRun dry runs Replace's exact request; nil means allowed.
-	DryRun(ctx context.Context, instanceID, imageID string, tags map[string]string) error
-	// DryRunDescribe dry runs DescribeReplaceRootVolumeTasks for the instance; nil means allowed.
-	DryRunDescribe(ctx context.Context, instanceID string) error
 	// Latest returns the most recent task Karpenter created on the instance, or nil. The cache answers only when it
 	// read the instance at or after since, so a task another leader created since is found; an unfinished task is read
 	// again after a few seconds. While describe is denied it returns ErrDescribeDenied, and Unauthorized refuses

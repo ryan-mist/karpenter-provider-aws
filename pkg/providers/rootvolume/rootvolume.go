@@ -40,9 +40,6 @@ import (
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 )
 
-// dryRunToken is the TokenTagKey value a dry run requests, so its tags have the same shape as a real create's.
-var dryRunToken = Token("dry-run")
-
 // Token returns the client token and TokenTagKey value for an operation. EC2 caps client tokens at 64 characters and
 // operation IDs are longer, so the token is the hex SHA-256 of the operation ID.
 func Token(operationID string) string {
@@ -55,7 +52,6 @@ func Token(operationID string) string {
 var ErrDescribeDenied = errors.New("not authorized to call ec2:DescribeReplaceRootVolumeTasks")
 
 // SnapshotNotReadableMessage is the status.amis[].inPlaceUpgrade message for an AMI that a real swap found unreadable.
-// The dry run doesn't check the snapshot, so only the real call finds out.
 const SnapshotNotReadableMessage = "CreateReplaceRootVolumeTask returned " + awserrors.SnapshotNotFoundErrorCode + " for the root snapshot"
 
 // rejectedError is an EC2 error a retry can't fix. Code is EC2's error code.
@@ -163,39 +159,8 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 	return &task, nil
 }
 
-func (p *DefaultProvider) DryRun(ctx context.Context, instanceID, imageID string, tags map[string]string) error {
-	input := p.createInput(instanceID, imageID, dryRunToken, tags)
-	// A dry run never creates a task, so it carries no client token that a later create could collide with.
-	input.ClientToken = nil
-	input.DryRun = aws.Bool(true)
-	_, err := p.ec2api.CreateReplaceRootVolumeTask(ctx, input)
-	switch {
-	case awserrors.IsDryRunError(err):
-		return nil
-	case err != nil:
-		return fmt.Errorf("dry run of replace root volume task, %w", err)
-	default:
-		return fmt.Errorf("dry run of replace root volume task, EC2 didn't answer DryRunOperation")
-	}
-}
-
-func (p *DefaultProvider) DryRunDescribe(ctx context.Context, instanceID string) error {
-	_, err := p.ec2api.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{
-		Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{instanceID}}},
-		DryRun:  aws.Bool(true),
-	})
-	switch {
-	case awserrors.IsDryRunError(err):
-		return nil
-	case err != nil:
-		return fmt.Errorf("dry run of describe replace root volume tasks, %w", err)
-	default:
-		return fmt.Errorf("dry run of describe replace root volume tasks, EC2 didn't answer DryRunOperation")
-	}
-}
-
-// createInput is the request Create and DryRun share, so the dry run asks for exactly the real call's permissions. The
-// task carries the instance's tags, so IAM policies can scope it like the resources Karpenter launches.
+// createInput is Replace's request. The task carries the instance's tags, so IAM policies can scope it like the
+// resources Karpenter launches.
 func (p *DefaultProvider) createInput(instanceID, imageID, token string, tags map[string]string) *ec2.CreateReplaceRootVolumeTaskInput {
 	tags = lo.Assign(tags, map[string]string{
 		fmt.Sprintf("kubernetes.io/cluster/%s", p.clusterName): "owned",

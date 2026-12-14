@@ -224,8 +224,8 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2No
 		return string(v1.InPlaceUpgradeReasonUnauthorized), nil
 	}
 	if _, ok := c.rootVolumeProvider.UnreadableSnapshot(target.ID); ok {
-		// EC2 just failed a real swap toward the AMI because the account can't read its root snapshot, which the dry
-		// run doesn't check. The EC2NodeClass persists it on its next reconcile.
+		// EC2 just failed a real swap toward the AMI because the account can't read its root snapshot. The
+		// EC2NodeClass persists it on its next reconcile.
 		return string(v1.InPlaceUpgradeReasonSnapshotNotReadable), nil
 	}
 	switch {
