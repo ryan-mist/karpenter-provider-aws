@@ -71,7 +71,7 @@ func parseTime(s *string) time.Time {
 	return time.Time{}
 }
 
-// EC2 task states the SDK enum doesn't declare.
+// EC2 task states the SDK enum doesn't declare (https://github.com/aws/aws-sdk-go-v2/issues/3691).
 const (
 	// TaskStateFailingDetached is a task that is failing after EC2 detached the original root volume. EC2 takes about
 	// 30 minutes to mark it failed, and the instance is unreachable from this state until it does.
