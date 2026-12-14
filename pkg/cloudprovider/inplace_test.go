@@ -214,6 +214,11 @@ var _ = Describe("In-place AMI drift", func() {
 	}
 
 	// addTask stores the task in EC2 as DescribeReplaceRootVolumeTasks returns it.
+	// poll reads the instance's tasks as the nodeclaim rootvolume controller's poll does, refreshing the cache.
+	poll := func() error {
+		_, err := rootVolumes.Get(ctx, aws.ToString(instance.InstanceId), rootvolume.SkipCache)
+		return err
+	}
 	addTask := func(t *rootvolume.Task) {
 		tags := []ec2types.Tag{{Key: aws.String("kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName), Value: aws.String("owned")}}
 		if t.Token != "" {
@@ -615,8 +620,7 @@ var _ = Describe("In-place AMI drift", func() {
 				expectInProgress("is failing")
 				// Once it fails, the node is replaced rather than swapped again.
 				awsEnv.EC2API.SetReplaceRootVolumeTaskState(t.ID, ec2types.ReplaceRootVolumeTaskStateFailed)
-				// An unfinished task is read again after a few seconds.
-				clk.Step(time.Minute)
+				Expect(poll()).To(Succeed())
 				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
 				// The failure isn't forgotten, for example while disruption budgets hold the node.
 				clk.Step(2 * time.Hour)
@@ -678,8 +682,7 @@ var _ = Describe("In-place AMI drift", func() {
 				expectInProgress("is in-progress")
 				// Once the task ends, the static drift replaces the node.
 				awsEnv.EC2API.SetReplaceRootVolumeTaskState(t.ID, ec2types.ReplaceRootVolumeTaskStateSucceeded)
-				// An unfinished task is read again after a few seconds.
-				clk.Step(time.Minute)
+				Expect(poll()).To(Succeed())
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.NodeClassDrift}))
 			})
 			It("should report the swap in progress instead of replacing on static drift while rebooting before the task exists", func() {
@@ -787,6 +790,7 @@ var _ = Describe("In-place AMI drift", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 				_, err := rootVolumes.Replace(ctx, aws.ToString(instance.InstanceId), newStandardAMI, "operation", nil)
 				Expect(err).ToNot(HaveOccurred())
+				Expect(poll()).To(MatchError(rootvolume.ErrDescribeDenied))
 				for range 3 {
 					clk.Step(10 * time.Minute)
 					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
@@ -871,6 +875,7 @@ var _ = Describe("In-place AMI drift", func() {
 			// While the task runs, the drift answer waits.
 			expectInProgress("is pending")
 			awsEnv.EC2API.SetReplaceRootVolumeTaskState(aws.ToString(created.ReplaceRootVolumeTaskId), ec2types.ReplaceRootVolumeTaskStateSucceeded)
+			Expect(poll()).To(Succeed())
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 			Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 		})
@@ -925,7 +930,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			// The retry joins the task the first call created.
 			Expect(creates()).To(HaveLen(1))
-			latest, err := rootVolumes.Latest(ctx, aws.ToString(instance.InstanceId), time.Time{})
+			latest, err := rootVolumes.Get(ctx, aws.ToString(instance.InstanceId))
 			Expect(err).ToNot(HaveOccurred())
 			Expect(latest.Token).To(Equal(token))
 		})

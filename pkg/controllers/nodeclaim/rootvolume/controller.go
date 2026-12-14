@@ -81,7 +81,7 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 		return reconcile.Result{}, nil
 	}
 	since, _ := rootvolume.LookupSince(nodeClaim)
-	task, err := c.provider.Latest(ctx, id, since)
+	task, err := c.task(ctx, id)
 	if err != nil {
 		// While describe is denied nothing can be learned from the task, and drift replaces the node instead.
 		return reconcile.Result{}, lo.Ternary(errors.Is(err, rootvolume.ErrDescribeDenied), nil, err)
@@ -107,6 +107,16 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	}
 	log.FromContext(ctx).WithValues("task-id", task.ID, "from-image-id", stored.Status.ImageID, "image-id", task.ImageID).Info("updated nodeclaim image from root volume replacement")
 	return reconcile.Result{}, nil
+}
+
+// task returns the instance's latest task. An unfinished one is described again, and this poll is what refreshes it
+// for every reader of the cache.
+func (c *Controller) task(ctx context.Context, id string) (*rootvolume.Task, error) {
+	task, err := c.provider.Get(ctx, id)
+	if err != nil || task == nil || task.Terminal() {
+		return task, err
+	}
+	return c.provider.Get(ctx, id, rootvolume.SkipCache)
 }
 
 // detachedThisReboot reports whether the reboot in progress created the task and it detached the root volume.

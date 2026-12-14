@@ -111,13 +111,12 @@ type Provider interface {
 	// Replace replaces the instance's root volume from imageID for the operation. EC2's client token is the operation's
 	// Token, so a retry returns the operation's task in its current state instead of starting another; a failed one
 	// comes with a NodeRebootFailedError. The task carries tags plus the cluster tag and TokenTagKey. An EC2 rejection
-	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code. A terminated instance returns a NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the
-	// operation's task exists with another image or other tags, and IncorrectInstanceState are retryable, and make the
-	// next Latest describe the instance.
+	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code, and a terminated instance returns a
+	// NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the operation's task exists with another image or
+	// other tags, and IncorrectInstanceState are retryable, and make the next Get describe the instance.
 	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)
-	// Latest returns the most recent task Karpenter created on the instance, or nil. The cache answers only when it
-	// read the instance at or after since, so a task another leader created since is found; an unfinished task is read
-	// again after a few seconds. While describe is denied it returns ErrDescribeDenied for
-	// awscache.RootVolumeDescribeDeniedTTL.
-	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
+	// Get returns the most recent task Karpenter created on the instance, or nil. It answers from the cache, which Get
+	// and Replace fill, unless SkipCache is passed. While describe is denied it returns ErrDescribeDenied for
+	// awscache.RootVolumeDescribeDeniedTTL, even for a cached task.
+	Get(ctx context.Context, instanceID string, opts ...Options) (*Task, error)
 }

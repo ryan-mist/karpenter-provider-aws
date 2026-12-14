@@ -300,7 +300,7 @@ var _ = Describe("Controller", func() {
 	It("should not look up tasks for a NodeClaim out of scope", func() {
 		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-time.Hour))
 		// This process already read the instance and found no task
-		_, err := provider.Latest(ctx, instanceID, time.Time{})
+		_, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		calls := fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
 		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
@@ -321,16 +321,6 @@ var _ = Describe("Controller", func() {
 		Expect(result.RequeueAfter).To(BeZero())
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(launchImageID))
 	})
-	It("should read the tasks again when a reboot started after the cached answer", func() {
-		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-10*time.Minute))
-		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
-		// Another leader ran a swap while this process wasn't leading.
-		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
-		fakeClock.Step(time.Minute)
-		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now())
-		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
-		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
-	})
 	Context("detached", func() {
 		It("should count the failing-detached failure it acts on", func() {
 			count := func() float64 {
@@ -350,7 +340,9 @@ var _ = Describe("Controller", func() {
 			nodeClaim.Finalizers = []string{karpv1.TerminationFinalizer}
 			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{karpv1.RebootTerminationGracePeriodAnnotationKey: "1m"})
 			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now().Add(-10*time.Minute))
-			putTask(targetImageID, token, rootvolumeprovider.TaskStateFailingDetached)
+			id := putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateInProgress)
+			ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+			fakeEC2API.SetReplaceRootVolumeTaskState(id, rootvolumeprovider.TaskStateFailingDetached)
 			ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 			deleted := ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(deleted.DeletionTimestamp.IsZero()).To(BeFalse())

@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/awslabs/operatorpkg/option"
 	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
 	"k8s.io/utils/clock"
@@ -48,40 +50,24 @@ func Token(operationID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Actions EC2 names when it denies a call.
-const (
-	actionCreateReplaceRootVolumeTask    = "ec2:CreateReplaceRootVolumeTask"
-	actionDescribeReplaceRootVolumeTasks = "ec2:DescribeReplaceRootVolumeTasks"
-	actionCreateTags                     = "ec2:CreateTags"
-)
+const actionCreateTags = "ec2:CreateTags"
 
-// ErrDescribeDenied is returned by Latest while DescribeReplaceRootVolumeTasks is denied. No task's outcome can be read
+// describeDeniedKey holds, in the task cache, when DescribeReplaceRootVolumeTasks was last denied. Instance IDs can't
+// collide with it.
+const describeDeniedKey = "describe-denied"
+
+// ErrDescribeDenied is returned by Get while DescribeReplaceRootVolumeTasks is denied. No task's outcome can be read
 // then, so in-place AMI updates are unavailable and nodes are replaced.
 var ErrDescribeDenied = errors.New("not authorized to call ec2:DescribeReplaceRootVolumeTasks")
 
-// rejectedError is an EC2 error a retry can't fix. Code is EC2's error code.
-type rejectedError struct {
-	Code string
-	err  error
+type options struct {
+	SkipCache bool
 }
 
-func (e *rejectedError) Error() string { return e.err.Error() }
+type Options = option.Function[options]
 
-func (e *rejectedError) Unwrap() error { return e.err }
-
-// IsSnapshotNotReadableError reports whether Replace failed because the account can't read the image's root snapshot.
-func IsSnapshotNotReadableError(err error) bool {
-	rejected, ok := lo.ErrorsAs[*rejectedError](err)
-	return ok && rejected.Code == awserrors.SnapshotNotFoundErrorCode
-}
-
-// entry is an instance's cache entry: Karpenter's tasks on it, keyed by task ID.
-type entry struct {
-	tasks map[string]Task
-	// checkedAt is when the instance was last described, zero if only Replace has written it or a failed create
-	// marked it stale
-	checkedAt time.Time
-	readAt    time.Time
+var SkipCache = func(opts *options) {
+	opts.SkipCache = true
 }
 
 var _ Provider = (*DefaultProvider)(nil)
@@ -92,48 +78,39 @@ type DefaultProvider struct {
 	clk         clock.Clock
 	clusterName string
 
-	// mu guards every read-modify-write of an instance's entry, which the cache's own lock doesn't make atomic
-	mu               sync.Mutex
-	instances        *cache.Cache
-	describeDeniedAt time.Time
+	// mu serializes writes to an instance's entry. Entries are replaced, never modified, so reads don't take it.
+	mu sync.Mutex
+	// taskCache maps an instance ID to its Karpenter tasks, a map[string]Task keyed by task ID
+	taskCache *cache.Cache
 }
 
-// NewDefaultProvider returns a provider caching tasks in instanceCache. Entries expire on clk after
-// awscache.RootVolumeTasksTTL; the cache's own expiry only cleans up.
-func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string, instanceCache *cache.Cache) *DefaultProvider {
+// NewDefaultProvider returns a provider caching each instance's tasks in taskCache, whose default expiration applies to
+// instances without an unfinished task.
+func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string, taskCache *cache.Cache) *DefaultProvider {
 	return &DefaultProvider{
 		ec2api:      ec2api,
 		batcher:     batcher.NewDescribeReplaceRootVolumeTasksBatcher(ctx, ec2api),
 		clk:         clk,
 		clusterName: clusterName,
-		instances:   instanceCache,
+		taskCache:   taskCache,
 	}
-}
-
-// Reset drops everything the provider has cached. It is for tests.
-func (p *DefaultProvider) Reset() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.instances.Flush()
-	p.describeDeniedAt = time.Time{}
 }
 
 // Replace makes one create with the operation's client token. EC2 answers a retry with the operation's task in its
 // current state, finished or not, so nothing is described first; CloudProvider reads the task before calling.
 func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error) {
-	if operationID == "" {
-		return nil, fmt.Errorf("replacing root volume, operation ID is empty")
-	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("image-id", imageID, "operation-id", operationID))
 	token := Token(operationID)
 	out, err := p.ec2api.CreateReplaceRootVolumeTask(ctx, p.createInput(instanceID, imageID, token, tags))
 	if err != nil {
-		// The outcome may be a task the cache doesn't hold, so the next Latest describes instead of trusting it.
-		p.markStale(instanceID)
-		err = p.createError(err)
-		if rejected, ok := lo.ErrorsAs[*rejectedError](err); ok {
+		// The outcome may be a task the cache doesn't hold, so the next Get describes instead of trusting it.
+		p.taskCache.Delete(instanceID)
+		if code, ok := awserrors.IsReplaceRootVolumeRejected(err); ok {
 			log.FromContext(ctx).Error(err, "failed replacing root volume")
-			return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %s, %w", rejected.Code, err))
+			return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %s, %w", code, err))
+		}
+		if awserrors.IsNotFound(err) {
+			return nil, cloudprovider.NewNodeClaimNotFoundError(fmt.Errorf("replacing root volume, %w", err))
 		}
 		return nil, fmt.Errorf("replacing root volume, %w", err)
 	}
@@ -144,11 +121,8 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 	if task.ID == "" {
 		return nil, fmt.Errorf("replacing root volume, response has no task ID")
 	}
-	// The response is ours by construction even if EC2 omits the tags or IDs from it
-	task.Token = token
-	task.InstanceID = lo.CoalesceOrEmpty(task.InstanceID, instanceID)
-	task.ImageID = lo.CoalesceOrEmpty(task.ImageID, imageID)
-	p.store(instanceID, []Task{task}, time.Time{})
+	task.Token, task.InstanceID, task.ImageID = token, instanceID, imageID
+	p.update(instanceID, []Task{task})
 	if task.Failed() || task.Detached() {
 		// A retry got back the operation's task, which has failed.
 		return &task, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, task %s %s", task.ID, task.State))
@@ -181,68 +155,32 @@ func (p *DefaultProvider) createInput(instanceID, imageID, token string, tags ma
 	}
 }
 
-func (p *DefaultProvider) Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error) {
+func (p *DefaultProvider) Get(ctx context.Context, instanceID string, opts ...Options) (*Task, error) {
 	// Without describe permission a cached task's outcome can't be read, so nothing is answered from the cache either.
-	if p.describeDenied() {
-		return nil, fmt.Errorf("getting latest replace root volume task, %w", ErrDescribeDenied)
+	if v, ok := p.taskCache.Get(describeDeniedKey); ok && p.clk.Since(v.(time.Time)) < awscache.RootVolumeDescribeDeniedTTL {
+		return nil, fmt.Errorf("getting replace root volume task, %w", ErrDescribeDenied)
 	}
-	if task, ok := p.cachedAnswer(instanceID, since); ok {
-		return task, nil
+	if v, ok := p.taskCache.Get(instanceID); ok && !option.Resolve(opts...).SkipCache {
+		return latest(v.(map[string]Task)), nil
 	}
-	if err := p.describe(ctx, instanceID); err != nil {
-		if awserrors.IsUnauthorizedOperationError(err) {
-			return nil, fmt.Errorf("getting latest replace root volume task, %w, %w", ErrDescribeDenied, err)
-		}
-		return nil, fmt.Errorf("getting latest replace root volume task, %w", err)
+	out, err := p.batcher.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{
+		Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{instanceID}}},
+	})
+	if awserrors.IsUnauthorizedOperationError(err) {
+		log.FromContext(ctx).Error(err, "not authorized to describe replace root volume tasks, replacing nodes instead of their root volumes")
+		// A cached task's outcome can't be confirmed, so every instance is described again once the denial lapses.
+		p.taskCache.Flush()
+		p.taskCache.Set(describeDeniedKey, p.clk.Now(), awscache.RootVolumeDescribeDeniedTTL)
+		return nil, fmt.Errorf("getting replace root volume task, %w, %w", ErrDescribeDenied, err)
 	}
-	// Reading back from the cache keeps a just-created task visible if EC2 has not listed it yet
-	return p.cachedLatest(instanceID), nil
-}
-
-// cachedAnswer returns the instance's latest task without calling EC2 when the cache can answer: the instance was
-// described at or after since, and its latest task is terminal, unfinished within awscache.RootVolumeUnfinishedTaskTTL,
-// or absent within awscache.RootVolumeTasksTTL.
-func (p *DefaultProvider) cachedAnswer(instanceID string, since time.Time) (*Task, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	e := p.get(instanceID)
-	if e == nil || e.checkedAt.IsZero() || e.checkedAt.Before(since) {
-		return nil, false
+	if err != nil {
+		return nil, fmt.Errorf("getting replace root volume task, %w", err)
 	}
-	switch task := e.latest(); {
-	case task == nil:
-		return nil, p.clk.Since(e.checkedAt) < awscache.RootVolumeTasksTTL
-	case task.Terminal() || p.clk.Since(e.checkedAt) < awscache.RootVolumeUnfinishedTaskTTL:
-		return task, true
-	}
-	return nil, false
-}
-
-func (p *DefaultProvider) describeDenied() bool {
-	_, ok := p.describeDeniedSince()
-	return ok
-}
-
-// describeDeniedSince returns when a describe was last denied, if within awscache.RootVolumeDescribeDeniedTTL.
-func (p *DefaultProvider) describeDeniedSince() (time.Time, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.describeDeniedAt, !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < awscache.RootVolumeDescribeDeniedTTL
-}
-
-// createError classifies a failed create. A terminated instance is reported as not found. Everything else is left to the caller's retry with the
-// same token: throttling and server errors, IdempotentParameterMismatch (the operation's task exists toward another
-// image or with other tags, which the next Latest finds), and IncorrectInstanceState (another token's task is active
-// or the instance isn't running; EC2 returns our own task before this check).
-func (p *DefaultProvider) createError(err error) error {
-	wrapped := fmt.Errorf("creating replace root volume task, %w", err)
-	if code, ok := awserrors.IsReplaceRootVolumeRejected(err); ok {
-		return &rejectedError{Code: code, err: wrapped}
-	}
-	if awserrors.IsNotFound(err) {
-		return cloudprovider.NewNodeClaimNotFoundError(wrapped)
-	}
-	return wrapped
+	p.taskCache.Delete(describeDeniedKey)
+	return p.update(instanceID, lo.FilterMap(out.ReplaceRootVolumeTasks, func(t ec2types.ReplaceRootVolumeTask, _ int) (Task, bool) {
+		task := newTask(t)
+		return task, task.Ours() && task.ID != ""
+	})), nil
 }
 
 // UnauthorizedReason is the denied call followed by Unauthorized, such as CreateReplaceRootVolumeTaskUnauthorized.
@@ -258,95 +196,43 @@ func UnauthorizedMessage(action string) string {
 	return fmt.Sprintf("Controller isn't authorized to call %s", action)
 }
 
-// describe stores the instance's Karpenter tasks and when it was checked. An UnauthorizedOperation is logged once
-// until a describe succeeds again.
-func (p *DefaultProvider) describe(ctx context.Context, instanceID string) error {
-	checkedAt := p.clk.Now()
-	out, err := p.batcher.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{
-		Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{instanceID}}},
-	})
-	denied := awserrors.IsUnauthorizedOperationError(err)
-	p.mu.Lock()
-	first := p.describeDeniedAt.IsZero()
-	if denied || err == nil {
-		p.describeDeniedAt = lo.Ternary(denied, p.clk.Now(), time.Time{})
-	}
-	p.mu.Unlock()
-	if denied && first {
-		log.FromContext(ctx).Error(err, "not authorized to describe replace root volume tasks, replacing nodes instead of their root volumes")
-	}
-	if err != nil {
-		return err
-	}
-	p.store(instanceID, lo.FilterMap(out.ReplaceRootVolumeTasks, func(t ec2types.ReplaceRootVolumeTask, _ int) (Task, bool) {
-		task := newTask(t)
-		return task, task.Ours() && task.ID != ""
-	}), checkedAt)
-	return nil
-}
-
-// markStale makes the next Latest for the instance describe it.
-func (p *DefaultProvider) markStale(instanceID string) {
+// update merges tasks into the instance's entry and returns its latest task. A task missing from tasks is kept, since a
+// describe can start before a create or EC2 may not list a new task yet, and a cached terminal task never goes back to
+// unfinished. Every write restarts the entry's expiration: awscache.DefaultTTL while the latest task is unfinished, so a
+// task nobody polls is described again soon, and the cache's default otherwise.
+func (p *DefaultProvider) update(instanceID string, tasks []Task) *Task {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e := p.get(instanceID); e != nil {
-		e.checkedAt = time.Time{}
+	merged := map[string]Task{}
+	if v, ok := p.taskCache.Get(instanceID); ok {
+		maps.Copy(merged, v.(map[string]Task))
 	}
-}
-
-// get returns the instance's entry, or nil if it went unread for awscache.RootVolumeTasksTTL, and marks it read. It
-// must be called with p.mu held.
-func (p *DefaultProvider) get(instanceID string) *entry {
-	v, ok := p.instances.Get(instanceID)
-	if !ok || p.clk.Since(v.(*entry).readAt) >= awscache.RootVolumeTasksTTL {
-		return nil
-	}
-	e := v.(*entry)
-	e.readAt = p.clk.Now()
-	return e
-}
-
-// store upserts tasks into the instance's entry and observes each the first time it is seen finished. A task missing
-// from tasks is kept, since a describe can start before a create or EC2 may not list a new task yet, and a cached
-// terminal task never goes back to unfinished. checkedAt only moves forward; Replace passes the zero time.
-func (p *DefaultProvider) store(instanceID string, tasks []Task, checkedAt time.Time) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	e := p.get(instanceID)
-	if e == nil {
-		e = &entry{tasks: map[string]Task{}, readAt: p.clk.Now()}
-		p.instances.SetDefault(instanceID, e)
-	}
-	e.checkedAt = lo.Latest(e.checkedAt, checkedAt)
 	for _, task := range tasks {
-		old, seen := e.tasks[task.ID]
+		old, seen := merged[task.ID]
 		if seen && old.Terminal() && !task.Terminal() {
 			continue
 		}
-		e.tasks[task.ID] = task
-		// A task first seen finished long ago, as after a restart, is not observed.
-		if finished(task) && (!seen || !finished(old)) && (seen || p.clk.Since(completed(task)) <= awscache.RootVolumeTaskMetricsMaxAge) {
+		merged[task.ID] = task
+		// Only a transition this entry saw is counted, so a task described again after its entry expired isn't.
+		if seen && !finished(old) && finished(task) {
 			observe(task)
 		}
 	}
+	task := latest(merged)
+	p.taskCache.Set(instanceID, merged, lo.Ternary(task != nil && !task.Terminal(), awscache.DefaultTTL, cache.DefaultExpiration))
+	return task
 }
 
 // finished reports whether the task's outcome is known: it is terminal, or failing-detached, which Karpenter acts on
 // before EC2 fails it.
 func finished(t Task) bool { return t.Terminal() || t.Detached() }
 
-func (p *DefaultProvider) cachedLatest(instanceID string) *Task {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.get(instanceID).latest()
-}
-
 // latest returns a copy of the task with the latest start time, or nil.
-func (e *entry) latest() *Task {
-	if e == nil || len(e.tasks) == 0 {
+func latest(tasks map[string]Task) *Task {
+	if len(tasks) == 0 {
 		return nil
 	}
-	return lo.ToPtr(lo.MaxBy(lo.Values(e.tasks), func(a, b Task) bool {
+	return lo.ToPtr(lo.MaxBy(lo.Values(tasks), func(a, b Task) bool {
 		return a.StartTime.After(b.StartTime) || (a.StartTime.Equal(b.StartTime) && a.ID > b.ID)
 	}))
 }
@@ -364,9 +250,4 @@ func observe(task Task) {
 	if !task.StartTime.IsZero() && !task.CompleteTime.IsZero() && !task.CompleteTime.Before(task.StartTime) {
 		TaskDurationSeconds.Observe(task.CompleteTime.Sub(task.StartTime).Seconds(), labels)
 	}
-}
-
-// completed returns when the task completed, falling back to its start time if EC2 did not report a completion time.
-func completed(task Task) time.Time {
-	return lo.Ternary(task.CompleteTime.IsZero(), task.StartTime, task.CompleteTime)
 }

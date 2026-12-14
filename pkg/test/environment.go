@@ -97,6 +97,7 @@ type Environment struct {
 	ValidationCache                      *cache.Cache
 	RecreationCache                      *cache.Cache
 	ProtectedProfilesCache               *cache.Cache
+	RootVolumeTaskCache                  *cache.Cache
 
 	// Providers
 	CapacityReservationProvider *capacityreservation.DefaultProvider
@@ -147,6 +148,7 @@ func NewEnvironment(ctx context.Context, env *coretest.Environment) *Environment
 	instanceProfileCache := cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval)
 	roleCache := cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval)
 	protectedProfilesCache := cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval)
+	rootVolumeTaskCache := cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval)
 	ssmCache := cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval)
 	capacityReservationCache := cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval)
 	capacityReservationAvailabilityCache := cache.New(24*time.Hour, awscache.DefaultCleanupInterval)
@@ -192,7 +194,7 @@ func NewEnvironment(ctx context.Context, env *coretest.Environment) *Environment
 	lo.Must0(instanceTypesProvider.UpdateInstanceTypes(ctx))
 	lo.Must0(instanceTypesProvider.UpdateInstanceTypeOfferings(ctx))
 	instanceStatusProvider := instancestatus.NewDefaultProvider(ec2api, clock)
-	rootVolumeProvider := rootvolume.NewDefaultProvider(ctx, ec2api, clock, lo.FromPtr(options.FromContext(ctx)).ClusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval))
+	rootVolumeProvider := rootvolume.NewDefaultProvider(ctx, ec2api, clock, lo.FromPtr(options.FromContext(ctx)).ClusterName, rootVolumeTaskCache)
 	launchTemplateProvider := launchtemplate.NewDefaultProvider(
 		ctx,
 		launchTemplateCache,
@@ -259,6 +261,7 @@ func NewEnvironment(ctx context.Context, env *coretest.Environment) *Environment
 		ValidationCache:                      validationCache,
 		RecreationCache:                      recreationCache,
 		ProtectedProfilesCache:               protectedProfilesCache,
+		RootVolumeTaskCache:                  rootVolumeTaskCache,
 
 		CapacityReservationProvider: capacityReservationProvider,
 		PlacementGroupProvider:      placementGroupProvider,
@@ -292,7 +295,6 @@ func (env *Environment) Reset() {
 	env.ZonalShiftProvider.Reset()
 	env.PricingProvider.Reset()
 	env.InstanceTypesProvider.Reset()
-	env.RootVolumeProvider.Reset()
 
 	env.AMICache.Flush()
 	env.EC2Cache.Flush()
@@ -311,6 +313,7 @@ func (env *Environment) Reset() {
 	env.ValidationCache.Flush()
 	env.RecreationCache.Flush()
 	env.ProtectedProfilesCache.Flush()
+	env.RootVolumeTaskCache.Flush()
 	mfs, err := crmetrics.Registry.Gather()
 	if err != nil {
 		for _, mf := range mfs {

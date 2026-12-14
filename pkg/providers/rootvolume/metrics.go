@@ -42,8 +42,9 @@ var Outcome = opmetrics.Label{
 }
 
 var (
-	// TasksTotal and TaskDurationSeconds are observed once per task, when first seen terminal or failing-detached,
-	// skipping tasks that finished long before, as after a restart. failing-detached adds no duration sample.
+	// TasksTotal and TaskDurationSeconds are observed once per task, when the provider sees it go from unfinished to
+	// terminal or failing-detached. A task first seen finished, as after a restart, isn't counted. failing-detached adds
+	// no duration sample.
 	TasksTotal = opmetrics.NewPrometheusCounter(
 		crmetrics.Registry,
 		prometheus.CounterOpts{

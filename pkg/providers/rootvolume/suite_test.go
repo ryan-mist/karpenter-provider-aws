@@ -50,6 +50,7 @@ var stop context.CancelFunc
 var fakeEC2API *fake.EC2API
 var fakeClock *clock.FakeClock
 var provider *rootvolume.DefaultProvider
+var taskCache *cache.Cache
 
 func TestRootVolume(t *testing.T) {
 	ctx = TestContextWithLogger(t)
@@ -69,7 +70,8 @@ var _ = AfterSuite(func() {
 var _ = BeforeEach(func() {
 	fakeEC2API.Reset()
 	fakeClock = clock.NewFakeClock(time.Now())
-	provider = rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval))
+	taskCache = cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval)
+	provider = rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, taskCache)
 	rootvolume.TasksTotal.Reset()
 	rootvolume.TaskDurationSeconds.Reset()
 })
@@ -93,6 +95,17 @@ func putTask(instanceID, imageID, token string, state ec2types.ReplaceRootVolume
 	}
 	fakeEC2API.PutReplaceRootVolumeTask(task)
 	return id
+}
+
+// finish moves a stored task to state, completing it five minutes after it started.
+func finish(id string, state ec2types.ReplaceRootVolumeTaskState) {
+	task, ok := fakeEC2API.GetReplaceRootVolumeTask(id)
+	Expect(ok).To(BeTrue())
+	start, err := time.Parse(time.RFC3339, aws.ToString(task.StartTime))
+	Expect(err).ToNot(HaveOccurred())
+	task.TaskState = state
+	task.CompleteTime = aws.String(start.Add(5 * time.Minute).UTC().Format(time.RFC3339))
+	fakeEC2API.PutReplaceRootVolumeTask(task)
 }
 
 func describeCalls() int { return fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls() }
@@ -123,20 +136,20 @@ var _ = Describe("Replace rejections", func() {
 		Expect(retried.ID).To(Equal(created.ID))
 		// A new operation's create checks the snapshot.
 		_, err = provider.Replace(ctx, fake.InstanceID(), "ami-1", "other", nil)
-		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeTrue())
+		Expect(awserrors.IsSnapshotNotFound(err)).To(BeTrue())
 	})
 	It("should fail the reboot when the root snapshot isn't readable, naming EC2's code", func() {
 		fakeEC2API.SetReplaceRootVolumeTaskSnapshotUnreadable("ami-1")
 		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
 		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
-		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeTrue())
+		Expect(awserrors.IsSnapshotNotFound(err)).To(BeTrue())
 		Expect(err.Error()).To(ContainSubstring("replacing root volume, InvalidSnapshot.NotFound"))
 	})
 	It("should not report other deterministic rejections as an unreadable snapshot", func() {
 		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
 		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
 		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
-		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeFalse())
+		Expect(awserrors.IsSnapshotNotFound(err)).To(BeFalse())
 	})
 })
 
@@ -266,11 +279,11 @@ var _ = Describe("Replace", func() {
 		Expect(corecloudprovider.IsNodeClaimNotFoundError(err)).To(BeFalse())
 		Expect(describeCalls()).To(Equal(0))
 	})
-	DescribeTable("should return a retryable error and describe on the next Latest when the operation's task has other parameters",
+	DescribeTable("should return a retryable error and describe on the next Get when the operation's task has other parameters",
 		func(otherImage bool, otherTags map[string]string) {
 			// Another leader read the instance before the task existed, so its cache says there is no task.
 			other := rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval))
-			Expect(other.Latest(ctx, instanceID, time.Time{})).To(BeNil())
+			Expect(other.Get(ctx, instanceID)).To(BeNil())
 			created, err := provider.Replace(ctx, instanceID, imageID, operationID, map[string]string{"team": "a"})
 			Expect(err).ToNot(HaveOccurred())
 
@@ -279,7 +292,7 @@ var _ = Describe("Replace", func() {
 			Expect(err.Error()).To(ContainSubstring("IdempotentParameterMismatch"))
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeFalse())
 			calls := describeCalls()
-			latest, err := other.Latest(ctx, instanceID, time.Time{})
+			latest, err := other.Get(ctx, instanceID)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(describeCalls()).To(Equal(calls + 1))
 			Expect(latest.ID).To(Equal(created.ID))
@@ -336,24 +349,18 @@ var _ = Describe("Replace", func() {
 		Expect(again.ID).To(Equal(task.ID))
 		Expect(describeCalls()).To(Equal(0))
 	})
-	It("should reject an empty operation ID", func() {
-		_, err := provider.Replace(ctx, instanceID, imageID, "", nil)
-		Expect(err).To(HaveOccurred())
-		Expect(describeCalls()).To(Equal(0))
-		Expect(createCalls()).To(Equal(0))
-	})
-	It("should cache the created task so Latest returns it before EC2 lists it", func() {
+	It("should cache the created task so Get returns it before EC2 lists it", func() {
 		created, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{})
-		latest, err := provider.Latest(ctx, instanceID, time.Time{})
+		latest, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(latest).ToNot(BeNil())
 		Expect(latest.ID).To(Equal(created.ID))
 	})
 })
 
-var _ = Describe("Latest", func() {
+var _ = Describe("Get", func() {
 	var instanceID, imageID string
 	BeforeEach(func() {
 		instanceID = fake.InstanceID()
@@ -361,20 +368,20 @@ var _ = Describe("Latest", func() {
 	})
 
 	It("should return nil when the instance has no task", func() {
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
+		task, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task).To(BeNil())
 	})
 	It("should ignore tasks Karpenter did not create", func() {
 		putTask(instanceID, imageID, "", ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
+		task, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task).To(BeNil())
 	})
 	It("should return Karpenter's task even when a newer untagged task exists", func() {
 		ours := putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
 		putTask(instanceID, fake.ImageID(), "", ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
+		task, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.ID).To(Equal(ours))
 	})
@@ -382,7 +389,7 @@ var _ = Describe("Latest", func() {
 		putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now().Add(-2*time.Hour))
 		latest := putTask(instanceID, imageID, rootvolume.Token("b"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
 		putTask(instanceID, imageID, rootvolume.Token("c"), ec2types.ReplaceRootVolumeTaskStateFailed, fakeClock.Now().Add(-3*time.Hour))
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
+		task, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.ID).To(Equal(latest))
 	})
@@ -398,7 +405,7 @@ var _ = Describe("Latest", func() {
 			CompleteTime:            aws.String(fakeClock.Now().Add(time.Minute).UTC().Format("2006-01-02 15:04:05")),
 			Tags:                    []ec2types.Tag{{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(rootvolume.Token("b"))}},
 		})
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
+		task, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.ID).To(Equal(newer))
 		Expect(task.ID).ToNot(Equal(older))
@@ -406,109 +413,89 @@ var _ = Describe("Latest", func() {
 	})
 	It("should serve a terminal task from the cache", func() {
 		putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
-		first, err := provider.Latest(ctx, instanceID, time.Time{})
+		first, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(describeCalls()).To(Equal(1))
-		second, err := provider.Latest(ctx, instanceID, time.Time{})
+		second, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(second).To(Equal(first))
 		Expect(describeCalls()).To(Equal(1))
 	})
-	It("should re-read a non-terminal task until it finishes, at most every five seconds", func() {
+	It("should serve an unfinished task from the cache until SkipCache describes it again", func() {
 		id := putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
-		for i := 1; i <= 3; i++ {
-			task, err := provider.Latest(ctx, instanceID, time.Time{})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(task.State).To(Equal(ec2types.ReplaceRootVolumeTaskStateInProgress))
-			Expect(describeCalls()).To(Equal(i))
-			fakeClock.Step(4 * time.Second)
-			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(HaveField("State", ec2types.ReplaceRootVolumeTaskStateInProgress))
-			Expect(describeCalls()).To(Equal(i))
-			fakeClock.Step(time.Second)
-		}
+		Expect(provider.Get(ctx, instanceID)).To(HaveField("State", ec2types.ReplaceRootVolumeTaskStateInProgress))
 		fakeEC2API.SetReplaceRootVolumeTaskState(id, ec2types.ReplaceRootVolumeTaskStateSucceeded)
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
+		Expect(provider.Get(ctx, instanceID)).To(HaveField("State", ec2types.ReplaceRootVolumeTaskStateInProgress))
+		Expect(describeCalls()).To(Equal(1))
+		task, err := provider.Get(ctx, instanceID, rootvolume.SkipCache)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.Succeeded()).To(BeTrue())
 		Expect(task.CompleteTime.IsZero()).To(BeFalse())
-		_, err = provider.Latest(ctx, instanceID, time.Time{})
-		Expect(err).ToNot(HaveOccurred())
-		Expect(describeCalls()).To(Equal(4))
+		// The poll refreshed the entry every reader shares.
+		Expect(provider.Get(ctx, instanceID)).To(HaveField("State", ec2types.ReplaceRootVolumeTaskStateSucceeded))
+		Expect(describeCalls()).To(Equal(2))
 	})
 	It("should treat unknown states as not terminal", func() {
 		putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskState("failing-detached"), fakeClock.Now())
 		putTask(instanceID, imageID, rootvolume.Token("b"), ec2types.ReplaceRootVolumeTaskState("some-future-state"), fakeClock.Now().Add(-time.Minute))
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
+		task, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.Terminal()).To(BeFalse())
-		fakeClock.Step(5 * time.Second)
-		_, err = provider.Latest(ctx, instanceID, time.Time{})
-		Expect(err).ToNot(HaveOccurred())
-		Expect(describeCalls()).To(Equal(2))
 	})
 	It("should return describe errors", func() {
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
+		task, err := provider.Get(ctx, instanceID)
 		Expect(err).To(HaveOccurred())
 		Expect(task).To(BeNil())
 	})
 	Context("cache", func() {
 		It("should not describe again while the instance had no task", func() {
-			Expect(provider.Latest(ctx, instanceID, fakeClock.Now())).To(BeNil())
-			Expect(provider.Latest(ctx, instanceID, fakeClock.Now().Add(-time.Minute))).To(BeNil())
+			Expect(provider.Get(ctx, instanceID)).To(BeNil())
+			Expect(provider.Get(ctx, instanceID)).To(BeNil())
 			Expect(describeCalls()).To(Equal(1))
 		})
-		It("should describe again once the cached absence of a task is older than since", func() {
-			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(BeNil())
-			fakeClock.Step(time.Minute)
-			putTask(instanceID, imageID, rootvolume.Token("other-leader"), ec2types.ReplaceRootVolumeTaskStatePending, fakeClock.Now())
-			// The Rebooting condition changed after the cached answer, for example because another leader issued a
-			// reboot.
-			task, err := provider.Latest(ctx, instanceID, fakeClock.Now())
+		It("should describe with SkipCache even when the cache holds the instance", func() {
+			Expect(provider.Get(ctx, instanceID)).To(BeNil())
+			putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStatePending, fakeClock.Now())
+			task, err := provider.Get(ctx, instanceID, rootvolume.SkipCache)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(task).ToNot(BeNil())
 			Expect(describeCalls()).To(Equal(2))
 		})
-		It("should describe again once the cached absence of a task expires", func() {
-			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(BeNil())
-			fakeClock.Step(awscache.RootVolumeTasksTTL)
-			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(BeNil())
-			Expect(describeCalls()).To(Equal(2))
-		})
+		DescribeTable("should expire an instance's entry after DefaultTTL while its task is unfinished, and after the cache's default otherwise",
+			func(state ec2types.ReplaceRootVolumeTaskState, ttl time.Duration) {
+				if state != "" {
+					putTask(instanceID, imageID, rootvolume.Token("a"), state, fakeClock.Now())
+				}
+				_, err := provider.Get(ctx, instanceID)
+				Expect(err).ToNot(HaveOccurred())
+				item, ok := taskCache.Items()[instanceID]
+				Expect(ok).To(BeTrue())
+				// go-cache expires entries on wall-clock time.
+				Expect(item.Expiration).To(BeNumerically("~", time.Now().Add(ttl).UnixNano(), float64(10*time.Second)))
+			},
+			Entry("no task", ec2types.ReplaceRootVolumeTaskState(""), awscache.RootVolumeTasksTTL),
+			Entry("pending", ec2types.ReplaceRootVolumeTaskStatePending, awscache.DefaultTTL),
+			Entry("failing-detached", rootvolume.TaskStateFailingDetached, awscache.DefaultTTL),
+			Entry("succeeded", ec2types.ReplaceRootVolumeTaskStateSucceeded, awscache.RootVolumeTasksTTL),
+			Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed, awscache.RootVolumeTasksTTL),
+		)
 		It("should replace the cached absence of a task with the task Karpenter creates", func() {
-			Expect(provider.Latest(ctx, instanceID, time.Time{})).To(BeNil())
+			Expect(provider.Get(ctx, instanceID)).To(BeNil())
 			created, err := provider.Replace(ctx, instanceID, imageID, "op", nil)
 			Expect(err).ToNot(HaveOccurred())
-			task, err := provider.Latest(ctx, instanceID, time.Time{})
+			task, err := provider.Get(ctx, instanceID)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(task.ID).To(Equal(created.ID))
 		})
-		It("should describe again when a newer reboot started after a terminal task was cached", func() {
-			old := putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
-			task, err := provider.Latest(ctx, instanceID, time.Time{})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(task.ID).To(Equal(old))
-			// Another leader created a newer task while this process wasn't leading.
-			fakeClock.Step(time.Minute)
-			newer := putTask(instanceID, fake.ImageID(), rootvolume.Token("b"), ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
-			task, err = provider.Latest(ctx, instanceID, fakeClock.Now().Add(-2*time.Minute))
-			Expect(err).ToNot(HaveOccurred())
-			Expect(task.ID).To(Equal(old))
-			Expect(describeCalls()).To(Equal(1))
-			task, err = provider.Latest(ctx, instanceID, fakeClock.Now())
-			Expect(err).ToNot(HaveOccurred())
-			Expect(task.ID).To(Equal(newer))
-			Expect(describeCalls()).To(Equal(2))
-		})
 		It("should keep a cached terminal task when a later describe returns it as still running", func() {
 			id := putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
-			Expect(provider.Latest(ctx, instanceID, time.Time{})).ToNot(BeNil())
+			Expect(provider.Get(ctx, instanceID)).ToNot(BeNil())
 			stale, _ := fakeEC2API.GetReplaceRootVolumeTask(id)
 			stale.TaskState = ec2types.ReplaceRootVolumeTaskStateInProgress
 			stale.CompleteTime = nil
 			fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{ReplaceRootVolumeTasks: []ec2types.ReplaceRootVolumeTask{stale}})
-			fakeClock.Step(time.Minute)
-			task, err := provider.Latest(ctx, instanceID, fakeClock.Now())
+			task, err := provider.Get(ctx, instanceID, rootvolume.SkipCache)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(describeCalls()).To(Equal(2))
 			Expect(task.ID).To(Equal(id))
@@ -520,17 +507,17 @@ var _ = Describe("Latest", func() {
 			fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
 		})
 		It("should return ErrDescribeDenied", func() {
-			_, err := provider.Latest(ctx, instanceID, time.Time{})
+			_, err := provider.Get(ctx, instanceID)
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 		})
 		It("should back off before describing again", func() {
-			_, err := provider.Latest(ctx, instanceID, time.Time{})
+			_, err := provider.Get(ctx, instanceID)
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
-			_, err = provider.Latest(ctx, fake.InstanceID(), time.Time{})
+			_, err = provider.Get(ctx, fake.InstanceID())
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 			Expect(describeCalls()).To(Equal(1))
 			fakeClock.Step(5 * time.Minute)
-			_, err = provider.Latest(ctx, instanceID, time.Time{})
+			_, err = provider.Get(ctx, instanceID)
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 			Expect(describeCalls()).To(Equal(2))
 		})
@@ -538,29 +525,31 @@ var _ = Describe("Latest", func() {
 			created, err := provider.Replace(ctx, instanceID, imageID, "op", nil)
 			Expect(err).ToNot(HaveOccurred())
 			fakeEC2API.SetReplaceRootVolumeTaskState(created.ID, ec2types.ReplaceRootVolumeTaskStateSucceeded)
-			// Polling while denied never returns the task as still unfinished.
+			_, err = provider.Get(ctx, instanceID, rootvolume.SkipCache)
+			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
+			// Once the denial is seen, reads never return the task as still unfinished.
 			for range 20 {
 				fakeClock.Step(10 * time.Minute)
-				_, err := provider.Latest(ctx, instanceID, time.Time{})
+				_, err := provider.Get(ctx, instanceID)
 				Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 			}
 			fakeEC2API.DenyDescribeReplaceRootVolumeTasks(false)
 			fakeClock.Step(5 * time.Minute)
-			task, err := provider.Latest(ctx, instanceID, time.Time{})
+			task, err := provider.Get(ctx, instanceID)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(task.ID).To(Equal(created.ID))
 			Expect(task.Succeeded()).To(BeTrue())
 		})
 		It("should describe normally once the permission is back", func() {
-			_, err := provider.Latest(ctx, instanceID, time.Time{})
+			_, err := provider.Get(ctx, instanceID)
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 			fakeEC2API.DenyDescribeReplaceRootVolumeTasks(false)
 			putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
 			fakeClock.Step(5 * time.Minute)
-			task, err := provider.Latest(ctx, instanceID, time.Time{})
+			task, err := provider.Get(ctx, instanceID)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(task).ToNot(BeNil())
-			_, err = provider.Latest(ctx, fake.InstanceID(), time.Time{})
+			_, err = provider.Get(ctx, fake.InstanceID())
 			Expect(err).ToNot(HaveOccurred())
 		})
 	})
@@ -573,32 +562,13 @@ var _ = Describe("Latest", func() {
 		for _, id := range instanceIDs {
 			wg.Go(func() {
 				defer GinkgoRecover()
-				task, err := provider.Latest(ctx, id, time.Time{})
+				task, err := provider.Get(ctx, id)
 				Expect(err).ToNot(HaveOccurred())
 				Expect(task.InstanceID).To(Equal(id))
 			})
 		}
 		wg.Wait()
 		Expect(describeCalls()).To(Equal(1))
-	})
-	It("should drop instances from the cache after they go unread for RootVolumeTasksTTL", func() {
-		putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
-		_, err := provider.Latest(ctx, instanceID, time.Time{})
-		Expect(err).ToNot(HaveOccurred())
-		fakeClock.Step(awscache.RootVolumeTasksTTL - time.Minute)
-		_, err = provider.Latest(ctx, instanceID, time.Time{})
-		Expect(err).ToNot(HaveOccurred())
-		Expect(describeCalls()).To(Equal(1))
-		// the read above refreshed the entry, so it lives another RootVolumeTasksTTL from there
-		fakeClock.Step(awscache.RootVolumeTasksTTL - time.Minute)
-		_, err = provider.Latest(ctx, instanceID, time.Time{})
-		Expect(err).ToNot(HaveOccurred())
-		Expect(describeCalls()).To(Equal(1))
-		fakeClock.Step(awscache.RootVolumeTasksTTL)
-		task, err := provider.Latest(ctx, instanceID, time.Time{})
-		Expect(err).ToNot(HaveOccurred())
-		Expect(task).ToNot(BeNil())
-		Expect(describeCalls()).To(Equal(2))
 	})
 })
 
@@ -614,14 +584,14 @@ var _ = Describe("Metrics", func() {
 	It("should observe a task once when it finishes", func() {
 		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
-		_, err = provider.Latest(ctx, instanceID, time.Time{})
+		_, err = provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		_, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
 		Expect(found).To(BeFalse())
 
 		fakeEC2API.SetReplaceRootVolumeTaskState(task.ID, ec2types.ReplaceRootVolumeTaskStateSucceeded)
 		for range 3 {
-			_, err = provider.Latest(ctx, instanceID, time.Time{})
+			_, err = provider.Get(ctx, instanceID, rootvolume.SkipCache)
 			Expect(err).ToNot(HaveOccurred())
 		}
 		// a retried Replace gets the finished task back and must not observe it again
@@ -632,8 +602,11 @@ var _ = Describe("Metrics", func() {
 	})
 	DescribeTable("should label the outcome",
 		func(state ec2types.ReplaceRootVolumeTaskState, outcome string) {
-			putTask(instanceID, imageID, token, state, fakeClock.Now().Add(-10*time.Minute))
-			_, err := provider.Latest(ctx, instanceID, time.Time{})
+			id := putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now().Add(-10*time.Minute))
+			_, err := provider.Get(ctx, instanceID)
+			Expect(err).ToNot(HaveOccurred())
+			finish(id, state)
+			_, err = provider.Get(ctx, instanceID, rootvolume.SkipCache)
 			Expect(err).ToNot(HaveOccurred())
 			ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": outcome})
 			metric, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_task_duration_seconds", map[string]string{"outcome": outcome})
@@ -646,9 +619,12 @@ var _ = Describe("Metrics", func() {
 		Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached, "failed_detached"),
 	)
 	It("should count a failing-detached task once, as failed_detached, when EC2 later fails it", func() {
-		id := putTask(instanceID, imageID, token, rootvolume.TaskStateFailingDetached, fakeClock.Now().Add(-10*time.Minute))
+		id := putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now().Add(-10*time.Minute))
+		_, err := provider.Get(ctx, instanceID)
+		Expect(err).ToNot(HaveOccurred())
+		fakeEC2API.SetReplaceRootVolumeTaskState(id, rootvolume.TaskStateFailingDetached)
 		for range 2 {
-			_, err := provider.Latest(ctx, instanceID, time.Time{})
+			_, err := provider.Get(ctx, instanceID, rootvolume.SkipCache)
 			Expect(err).ToNot(HaveOccurred())
 		}
 		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "failed_detached"})
@@ -657,22 +633,41 @@ var _ = Describe("Metrics", func() {
 		Expect(found).To(BeFalse())
 
 		fakeEC2API.SetReplaceRootVolumeTaskState(id, ec2types.ReplaceRootVolumeTaskStateFailedDetached)
-		_, err := provider.Latest(ctx, instanceID, time.Time{})
+		_, err = provider.Get(ctx, instanceID, rootvolume.SkipCache)
 		Expect(err).ToNot(HaveOccurred())
 		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "failed_detached"})
 		_, found = FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "failed"})
 		Expect(found).To(BeFalse())
 	})
-	It("should not observe tasks that finished long before the provider first saw them", func() {
-		putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-3*time.Hour))
-		_, err := provider.Latest(ctx, instanceID, time.Time{})
+	It("should not observe a task first seen finished, as after a restart", func() {
+		putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
+		_, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		_, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
 		Expect(found).To(BeFalse())
 	})
+	It("should not count a finished task again when its entry expires and the instance is described again", func() {
+		task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+		Expect(err).ToNot(HaveOccurred())
+		fakeEC2API.SetReplaceRootVolumeTaskState(task.ID, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+		_, err = provider.Get(ctx, instanceID, rootvolume.SkipCache)
+		Expect(err).ToNot(HaveOccurred())
+		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "succeeded"})
+		// go-cache expires on wall-clock time, so the expiry is the entry's removal.
+		fakeClock.Step(awscache.RootVolumeTasksTTL)
+		taskCache.Delete(instanceID)
+		for range 2 {
+			again, err := provider.Get(ctx, instanceID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(again.Succeeded()).To(BeTrue())
+		}
+		Expect(describeCalls()).To(Equal(2))
+		ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "succeeded"})
+		ExpectMetricHistogramSampleCountValue("karpenter_cloudprovider_root_volume_replacement_task_duration_seconds", 1, map[string]string{"outcome": "succeeded"})
+	})
 	It("should not observe tasks Karpenter did not create", func() {
 		putTask(instanceID, imageID, "", ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
-		_, err := provider.Latest(ctx, instanceID, time.Time{})
+		_, err := provider.Get(ctx, instanceID)
 		Expect(err).ToNot(HaveOccurred())
 		_, found := FindMetricWithLabelValues("karpenter_cloudprovider_root_volume_replacement_tasks_total", map[string]string{"outcome": "succeeded"})
 		Expect(found).To(BeFalse())

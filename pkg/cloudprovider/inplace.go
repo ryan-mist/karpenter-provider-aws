@@ -86,7 +86,7 @@ func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *kar
 	if err != nil {
 		return rootVolumeTask{}, err
 	}
-	task, err := c.rootVolumeProvider.Latest(ctx, instanceID, since)
+	task, err := c.rootVolumeProvider.Get(ctx, instanceID)
 	if err != nil {
 		return rootVolumeTask{}, fmt.Errorf("getting root volume replacement task, %w", err)
 	}

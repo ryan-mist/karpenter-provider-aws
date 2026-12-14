@@ -21,8 +21,8 @@ import (
 )
 
 // LookupSince reports whether the NodeClaim may have a Karpenter task, and since, when its Rebooting condition last
-// changed, which callers pass to Latest. NodeClaims that never rebooted have never had one. Once a NodeClaim has
-// rebooted its tasks are always read, but a finished task is served from the cache.
+// changed, which tells the reboot in progress's task from earlier ones. NodeClaims that never rebooted have never had
+// one. Once a NodeClaim has rebooted its tasks are always read, mostly from the cache.
 func LookupSince(nodeClaim *karpv1.NodeClaim) (since time.Time, ok bool) {
 	cond := nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting)
 	if cond == nil {
