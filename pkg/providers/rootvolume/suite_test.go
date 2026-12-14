@@ -32,7 +32,6 @@ import (
 
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 
-	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
@@ -70,7 +69,7 @@ var _ = AfterSuite(func() {
 var _ = BeforeEach(func() {
 	fakeEC2API.Reset()
 	fakeClock = clock.NewFakeClock(time.Now())
-	provider = rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval), cache.New(awscache.ValidationTTL, awscache.DefaultCleanupInterval))
+	provider = rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval))
 	rootvolume.TasksTotal.Reset()
 	rootvolume.TaskDurationSeconds.Reset()
 })
@@ -112,42 +111,7 @@ var _ = Describe("Token", func() {
 	})
 })
 
-var _ = Describe("Rejection", func() {
-	It("should remember a denied create for every image for ValidationTTL", func() {
-		_, ok := provider.Rejection("ami-1")
-		Expect(ok).To(BeFalse())
-		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
-		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
-		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring("replacing root volume, UnauthorizedOperation"))
-		r, ok := provider.Rejection("ami-1")
-		Expect(ok).To(BeTrue())
-		Expect(r).To(Equal(rootvolume.Rejection{
-			Reason:  "CreateTagsUnauthorized",
-			Message: "Controller isn't authorized to call ec2:CreateTags to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)",
-			At:      fakeClock.Now(),
-		}))
-		// A denial is the role's, so it refuses every image and is returned for no image too.
-		for _, imageID := range []string{"ami-2", ""} {
-			other, found := provider.Rejection(imageID)
-			Expect(found).To(BeTrue())
-			Expect(other).To(Equal(r))
-		}
-		fakeClock.Step(awscache.ValidationTTL - time.Second)
-		_, ok = provider.Rejection("ami-1")
-		Expect(ok).To(BeTrue())
-		fakeClock.Step(time.Second)
-		_, ok = provider.Rejection("ami-1")
-		Expect(ok).To(BeFalse())
-	})
-	It("should name ec2:CreateReplaceRootVolumeTask when the denial doesn't name an action", func() {
-		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "nope"})
-		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
-		Expect(err).To(HaveOccurred())
-		r, ok := provider.Rejection("ami-1")
-		Expect(ok).To(BeTrue())
-		Expect(r.Message).To(Equal("Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask"))
-	})
+var _ = Describe("Replace rejections", func() {
 	It("should return the operation's task on a retry even after the image's snapshot became unreadable", func() {
 		instanceID := fake.InstanceID()
 		created, err := provider.Replace(ctx, instanceID, "ami-1", "operation", nil)
@@ -157,41 +121,22 @@ var _ = Describe("Rejection", func() {
 		retried, err := provider.Replace(ctx, instanceID, "ami-1", "operation", nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(retried.ID).To(Equal(created.ID))
-		_, ok := provider.Rejection("ami-1")
-		Expect(ok).To(BeFalse())
 		// A new operation's create checks the snapshot.
 		_, err = provider.Replace(ctx, fake.InstanceID(), "ami-1", "other", nil)
 		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeTrue())
 	})
-	It("should remember a create that couldn't read the root snapshot per image for ValidationTTL", func() {
+	It("should fail the reboot when the root snapshot isn't readable, naming EC2's code", func() {
 		fakeEC2API.SetReplaceRootVolumeTaskSnapshotUnreadable("ami-1")
 		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
 		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
 		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeTrue())
 		Expect(err.Error()).To(ContainSubstring("replacing root volume, InvalidSnapshot.NotFound"))
-		r, ok := provider.Rejection("ami-1")
-		Expect(ok).To(BeTrue())
-		Expect(r).To(Equal(rootvolume.Rejection{Reason: string(v1.InPlaceUpgradeReasonSnapshotNotReadable), Message: rootvolume.SnapshotNotReadableMessage, At: fakeClock.Now()}))
-		// An unreadable snapshot is the image's alone.
-		_, ok = provider.Rejection("ami-2")
-		Expect(ok).To(BeFalse())
-		_, ok = provider.Rejection("")
-		Expect(ok).To(BeFalse())
-		fakeClock.Step(awscache.ValidationTTL - time.Second)
-		_, ok = provider.Rejection("ami-1")
-		Expect(ok).To(BeTrue())
-		fakeClock.Step(time.Second)
-		_, ok = provider.Rejection("ami-1")
-		Expect(ok).To(BeFalse())
 	})
 	It("should not report other deterministic rejections as an unreadable snapshot", func() {
 		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
 		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-1", "operation", nil)
 		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
 		Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeFalse())
-		r, ok := provider.Rejection("ami-1")
-		Expect(ok).To(BeTrue())
-		Expect(r.Reason).To(Equal("CreateReplaceRootVolumeTaskUnauthorized"))
 	})
 })
 
@@ -324,7 +269,7 @@ var _ = Describe("Replace", func() {
 	DescribeTable("should return a retryable error and describe on the next Latest when the operation's task has other parameters",
 		func(otherImage bool, otherTags map[string]string) {
 			// Another leader read the instance before the task existed, so its cache says there is no task.
-			other := rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval), cache.New(awscache.ValidationTTL, awscache.DefaultCleanupInterval))
+			other := rootvolume.NewDefaultProvider(ctx, fakeEC2API, fakeClock, clusterName, cache.New(awscache.RootVolumeTasksTTL, awscache.DefaultCleanupInterval))
 			Expect(other.Latest(ctx, instanceID, time.Time{})).To(BeNil())
 			created, err := provider.Replace(ctx, instanceID, imageID, operationID, map[string]string{"team": "a"})
 			Expect(err).ToNot(HaveOccurred())
@@ -349,8 +294,6 @@ var _ = Describe("Replace", func() {
 			_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "expected a NodeRebootFailedError, got %v", err)
 			Expect(err.Error()).To(HavePrefix("replacing root volume, " + code + ", "))
-			_, rejected := provider.Rejection(imageID)
-			Expect(rejected).To(Equal(code == "UnauthorizedOperation" || code == "InvalidSnapshot.NotFound"))
 			Expect(describeCalls()).To(Equal(0))
 		},
 		Entry("UnauthorizedOperation", "UnauthorizedOperation"),
@@ -576,14 +519,9 @@ var _ = Describe("Latest", func() {
 		BeforeEach(func() {
 			fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
 		})
-		It("should return ErrDescribeDenied and refuse every image", func() {
+		It("should return ErrDescribeDenied", func() {
 			_, err := provider.Latest(ctx, instanceID, time.Time{})
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
-			r, ok := provider.Rejection(imageID)
-			Expect(ok).To(BeTrue())
-			Expect(r).To(Equal(rootvolume.Rejection{Reason: "DescribeReplaceRootVolumeTasksUnauthorized", Message: "Controller isn't authorized to call ec2:DescribeReplaceRootVolumeTasks", At: fakeClock.Now()}))
-			_, ok = provider.Rejection("ami-other")
-			Expect(ok).To(BeTrue())
 		})
 		It("should back off before describing again", func() {
 			_, err := provider.Latest(ctx, instanceID, time.Time{})
@@ -592,8 +530,6 @@ var _ = Describe("Latest", func() {
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 			Expect(describeCalls()).To(Equal(1))
 			fakeClock.Step(5 * time.Minute)
-			_, ok := provider.Rejection(imageID)
-			Expect(ok).To(BeFalse())
 			_, err = provider.Latest(ctx, instanceID, time.Time{})
 			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 			Expect(describeCalls()).To(Equal(2))
@@ -624,8 +560,8 @@ var _ = Describe("Latest", func() {
 			task, err := provider.Latest(ctx, instanceID, time.Time{})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(task).ToNot(BeNil())
-			_, ok := provider.Rejection(imageID)
-			Expect(ok).To(BeFalse())
+			_, err = provider.Latest(ctx, fake.InstanceID(), time.Time{})
+			Expect(err).ToNot(HaveOccurred())
 		})
 	})
 	It("should coalesce concurrent lookups for many instances into one describe", func() {

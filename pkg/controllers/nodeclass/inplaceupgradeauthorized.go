@@ -48,19 +48,18 @@ type describeTasksDryRun struct {
 }
 
 // InPlaceUpgradeAuthorization sets the InPlaceUpgradeAuthorized condition on ReplaceRootVolume EC2NodeClasses while
-// the ReplaceRootVolume AWS feature gate is enabled, and clears it otherwise. The condition isn't part of Ready, so a missing permission makes
-// AMI drift replace nodes without blocking launches. It is False while the root volume provider remembers a denied
-// real call, and otherwise follows a DescribeReplaceRootVolumeTasks dry run made once per controller role and cache
-// period. --disable-dry-run leaves it Unknown until a real call is denied.
+// the ReplaceRootVolume AWS feature gate is enabled, and clears it otherwise. The condition isn't part of Ready, so a
+// missing permission makes AMI drift replace nodes without blocking launches. It follows a
+// DescribeReplaceRootVolumeTasks dry run made once per controller role and cache period, and --disable-dry-run leaves it
+// Unknown.
 type InPlaceUpgradeAuthorization struct {
-	clk                clock.Clock
-	ec2api             sdk.EC2API
-	rootVolumeProvider rootvolume.Provider
-	cache              *cache.Cache
+	clk    clock.Clock
+	ec2api sdk.EC2API
+	cache  *cache.Cache
 }
 
-func NewInPlaceUpgradeAuthorizationReconciler(clk clock.Clock, ec2api sdk.EC2API, rootVolumeProvider rootvolume.Provider, validationCache *cache.Cache) *InPlaceUpgradeAuthorization {
-	return &InPlaceUpgradeAuthorization{clk: clk, ec2api: ec2api, rootVolumeProvider: rootVolumeProvider, cache: validationCache}
+func NewInPlaceUpgradeAuthorizationReconciler(clk clock.Clock, ec2api sdk.EC2API, validationCache *cache.Cache) *InPlaceUpgradeAuthorization {
+	return &InPlaceUpgradeAuthorization{clk: clk, ec2api: ec2api, cache: validationCache}
 }
 
 func (a *InPlaceUpgradeAuthorization) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeClass) (reconcile.Result, error) {
@@ -68,14 +67,8 @@ func (a *InPlaceUpgradeAuthorization) Reconcile(ctx context.Context, nodeClass *
 	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume || !nodeClass.ReplacesRootVolumeOnAMIDrift() {
 		return reconcile.Result{}, conditions.Clear(v1.ConditionTypeInPlaceUpgradeAuthorized)
 	}
-	if r, ok := a.rootVolumeProvider.Rejection(""); ok {
-		conditions.SetFalse(v1.ConditionTypeInPlaceUpgradeAuthorized, r.Reason, r.Message)
-		// Checked again soon after the denial lapses.
-		return reconcile.Result{RequeueAfter: inPlaceUpgradeRequeue}, nil
-	}
 	if options.FromContext(ctx).DisableDryRun {
-		conditions.SetUnknownWithReason(v1.ConditionTypeInPlaceUpgradeAuthorized, ConditionReasonDryRunDisabled,
-			"Dry runs are disabled, so only a denied root volume replacement sets this condition")
+		conditions.SetUnknownWithReason(v1.ConditionTypeInPlaceUpgradeAuthorized, ConditionReasonDryRunDisabled, "Dry runs are disabled")
 		return reconcile.Result{}, nil
 	}
 	result, err := a.describeDryRun(ctx, nodeClass)

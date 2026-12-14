@@ -16,7 +16,6 @@ package nodeclass
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -36,7 +35,6 @@ import (
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
-	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
@@ -46,12 +44,6 @@ import (
 const (
 	// snapshotReadableTTL keeps snapshot results for about one AMI reconcile period, so sharing changes are picked up.
 	snapshotReadableTTL = 5 * time.Minute
-	// snapshotsDeniedTTL is how long a denied DescribeSnapshots skips the snapshot check before it is called again.
-	snapshotsDeniedTTL = awscache.ValidationTTL
-	// learnedSnapshotNotReadableTTL is how long SnapshotNotReadable learned from a real swap stands even when
-	// DescribeSnapshots reports the snapshot readable. After it, DescribeSnapshots decides when allowed; without it, the
-	// learned result stays until the AMI leaves status.amis.
-	learnedSnapshotNotReadableTTL = awscache.ValidationTTL
 	// inPlaceUpgradeRequeue is how soon checks that could not complete are retried.
 	inPlaceUpgradeRequeue = time.Minute
 )
@@ -64,38 +56,30 @@ const InPlaceUpgradeUnknownGracePeriod = 15 * time.Minute
 // Messages for an Unknown result, naming the check that couldn't complete. They are fixed strings so a repeated
 // failure doesn't rewrite the status.
 const (
-	inPlaceUpgradeMessageImage       = "describing the AMI failed"
-	inPlaceUpgradeMessageImageAbsent = "the AMI could not be found"
-	inPlaceUpgradeMessageSnapshot    = "checking the root snapshot's permissions failed"
+	inPlaceUpgradeMessageImage          = "describing the AMI failed"
+	inPlaceUpgradeMessageImageAbsent    = "the AMI could not be found"
+	inPlaceUpgradeMessageSnapshot       = "checking the root snapshot's permissions failed"
+	inPlaceUpgradeMessageSnapshotDenied = "not authorized to call ec2:DescribeSnapshots"
 )
-
-// snapshotsDeniedKey is the snapshot cache key holding when DescribeSnapshots was last denied.
-const snapshotsDeniedKey = "describe-snapshots-denied"
-
-// errSnapshotsDenied means DescribeSnapshots isn't allowed, so readability is learned from real swaps instead.
-var errSnapshotsDenied = errors.New("not authorized to call ec2:DescribeSnapshots")
 
 // InPlaceUpgrade fills status.amis[].inPlaceUpgrade for ReplaceRootVolume EC2NodeClasses with what is known about each
 // AMI. It never sets a condition or fails the reconcile, so it can't block launches; a check that can't complete reports
 // Unknown. It doesn't run while the ReplaceRootVolume AWS feature gate is disabled. Permissions are reported by InPlaceUpgradeAuthorization.
 type InPlaceUpgrade struct {
-	clk                clock.Clock
-	recorder           events.Recorder
-	amiProvider        amifamily.Provider
-	ec2api             sdk.EC2API
-	rootVolumeProvider rootvolume.Provider
-	snapshotCache      *cache.Cache
+	clk           clock.Clock
+	recorder      events.Recorder
+	amiProvider   amifamily.Provider
+	ec2api        sdk.EC2API
+	snapshotCache *cache.Cache
 }
 
-func NewInPlaceUpgradeReconciler(clk clock.Clock, recorder events.Recorder, amiProvider amifamily.Provider, ec2api sdk.EC2API,
-	rootVolumeProvider rootvolume.Provider) *InPlaceUpgrade {
+func NewInPlaceUpgradeReconciler(clk clock.Clock, recorder events.Recorder, amiProvider amifamily.Provider, ec2api sdk.EC2API) *InPlaceUpgrade {
 	return &InPlaceUpgrade{
-		clk:                clk,
-		recorder:           recorder,
-		amiProvider:        amiProvider,
-		ec2api:             ec2api,
-		rootVolumeProvider: rootVolumeProvider,
-		snapshotCache:      cache.New(snapshotReadableTTL, time.Minute),
+		clk:           clk,
+		recorder:      recorder,
+		amiProvider:   amiProvider,
+		ec2api:        ec2api,
+		snapshotCache: cache.New(snapshotReadableTTL, time.Minute),
 	}
 }
 
@@ -166,7 +150,7 @@ func (u *InPlaceUpgrade) enabled(ctx context.Context, nodeClass *v1.EC2NodeClass
 // evaluate runs the checks on the AMI until one fails.
 func (u *InPlaceUpgrade) evaluate(ctx context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
 	var requeue bool
-	for _, check := range []inPlaceCheck{checkImage, u.checkSnapshotReadable} {
+	for _, check := range []inPlaceCheck{checkImage, checkSnapshotReadable} {
 		result, retry := check(ctx, s, image)
 		requeue = requeue || retry
 		if result != nil {
@@ -182,7 +166,7 @@ func (u *InPlaceUpgrade) newScope(ctx context.Context, nodeClass *v1.EC2NodeClas
 	s := &inPlaceScope{nodeClass: nodeClass}
 	s.readable = sync.OnceValues(func() (map[string]bool, error) {
 		readable, err := u.readableSnapshots(ctx, snapshotIDs)
-		if err != nil && !errors.Is(err, errSnapshotsDenied) {
+		if err != nil {
 			log.FromContext(ctx).Error(err, "failed checking ami snapshots for in-place upgrade")
 		}
 		return readable, err
@@ -196,53 +180,20 @@ func checkImage(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.In
 	return lo.Ternary(reason != "", unsupported(reason), nil), false
 }
 
-// checkSnapshotReadable reports an AMI whose root snapshot the account can't create a volume from. It is read with
-// DescribeSnapshots, which is optional. Without it the check passes, and the first real swap EC2 fails with InvalidSnapshot.NotFound decides
-// instead: the root volume provider remembers it, and this check persists it in status so it survives restarts.
-//
-// A learned result stands for learnedSnapshotNotReadableTTL. After that, DescribeSnapshots decides when it is allowed,
-// since sharing the snapshot fixes the AMI. Without DescribeSnapshots nothing can tell that without draining another
-// node, so the learned result stays until the AMI leaves status.amis.
-func (u *InPlaceUpgrade) checkSnapshotReadable(_ context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
-	learnedAt, learned := u.learnedSnapshotNotReadable(s.nodeClass, image.AmiID)
-	if learned && u.clk.Since(learnedAt) < learnedSnapshotNotReadableTTL {
-		return snapshotNotReadableLearned(), false
-	}
+// checkSnapshotReadable reports an AMI whose root snapshot the account can't create a volume from, as read with
+// DescribeSnapshots. A snapshot that couldn't be checked, including while DescribeSnapshots is denied, is Unknown.
+func checkSnapshotReadable(_ context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
 	readable, err := s.readable()
 	r, ok := readable[image.RootSnapshotID]
 	switch {
-	case errors.Is(err, errSnapshotsDenied):
-		return lo.Ternary(learned, snapshotNotReadableLearned(), nil), false
-	case !ok && learned:
-		// A transient failure doesn't undo what a real swap showed.
-		return snapshotNotReadableLearned(), true
+	case !ok && awserrors.IsUnauthorizedOperationError(err):
+		return unknown(inPlaceUpgradeMessageSnapshotDenied), true
 	case !ok:
 		return unknown(inPlaceUpgradeMessageSnapshot), true
 	case !r:
 		return unsupported(v1.InPlaceUpgradeReasonSnapshotNotReadable), false
 	}
 	return nil, false
-}
-
-// learnedSnapshotNotReadable returns when a real swap toward the AMI last failed because its root snapshot isn't
-// readable: the root volume provider's memory, or the result persisted in status, whichever is later.
-func (u *InPlaceUpgrade) learnedSnapshotNotReadable(nodeClass *v1.EC2NodeClass, imageID string) (time.Time, bool) {
-	var at time.Time
-	r, ok := u.rootVolumeProvider.Rejection(imageID)
-	if ok = ok && r.Reason == string(v1.InPlaceUpgradeReasonSnapshotNotReadable); ok {
-		at = r.At
-	}
-	for _, ami := range nodeClass.Status.AMIs {
-		if r := ami.InPlaceUpgrade; ami.ID == imageID && r != nil && r.Reason == v1.InPlaceUpgradeReasonSnapshotNotReadable &&
-			r.Message == rootvolume.SnapshotNotReadableMessage {
-			at, ok = lo.Latest(at, lo.FromPtr(r.LastTransitionTime).Time), true
-		}
-	}
-	return at, ok
-}
-
-func snapshotNotReadableLearned() *v1.InPlaceUpgrade {
-	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage}
 }
 
 func unsupported(reason v1.InPlaceUpgradeReason) *v1.InPlaceUpgrade {
@@ -295,12 +246,8 @@ func (u *InPlaceUpgrade) transitionTime(current, result *v1.InPlaceUpgrade) *met
 }
 
 // readableSnapshots reports, for each snapshot it could check, whether the account can create a volume from it.
-// Snapshots missing from the result could not be checked. errSnapshotsDenied means DescribeSnapshots isn't allowed; it
-// isn't called again for snapshotsDeniedTTL.
+// Snapshots missing from the result could not be checked.
 func (u *InPlaceUpgrade) readableSnapshots(ctx context.Context, snapshotIDs []string) (map[string]bool, error) {
-	if v, ok := u.snapshotCache.Get(snapshotsDeniedKey); ok && u.clk.Since(v.(time.Time)) < snapshotsDeniedTTL {
-		return nil, errSnapshotsDenied
-	}
 	out := map[string]bool{}
 	var misses []string
 	for _, id := range snapshotIDs {
@@ -314,11 +261,6 @@ func (u *InPlaceUpgrade) readableSnapshots(ctx context.Context, snapshotIDs []st
 		return out, nil
 	}
 	found, err := u.describeSnapshots(ctx, misses)
-	if awserrors.IsUnauthorizedOperationError(err) {
-		log.FromContext(ctx).V(1).Info("not authorized to describe snapshots, learning root snapshot readability from root volume replacements")
-		u.snapshotCache.Set(snapshotsDeniedKey, u.clk.Now(), snapshotsDeniedTTL)
-		return nil, errSnapshotsDenied
-	}
 	if err != nil {
 		return out, fmt.Errorf("describing snapshots, %w", err)
 	}

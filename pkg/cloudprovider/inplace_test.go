@@ -16,7 +16,6 @@ package cloudprovider_test
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -239,20 +238,6 @@ var _ = Describe("In-place AMI drift", func() {
 			}
 		})
 		return out
-	}
-	denied := func(imageID string) bool {
-		r, ok := rootVolumes.Rejection(imageID)
-		return ok && strings.HasSuffix(r.Reason, "Unauthorized")
-	}
-	// refuseSwap has EC2 refuse a real swap toward the image, as a drift reboot of another node would see it.
-	refuseSwap := func(imageID string) {
-		GinkgoHelper()
-		awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
-		_, err := rootVolumes.Replace(ctx, fake.InstanceID(), imageID, "refused", nil)
-		Expect(err).To(HaveOccurred())
-		awsEnv.EC2API.DenyReplaceRootVolumeTask("")
-		awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Reset()
-		awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Reset()
 	}
 	expectNoTaskReads := func() {
 		DeferCleanup(func() {
@@ -509,13 +494,6 @@ var _ = Describe("In-place AMI drift", func() {
 				Entry("snapshot", v1.InPlaceUpgradeReasonSnapshotNotReadable),
 				Entry("family", v1.InPlaceUpgradeReasonUnsupportedAMIFamily),
 			)
-			It("should replace as soon as EC2 denied a real swap, toward every AMI, before the EC2NodeClass reports it", func() {
-				refuseSwap(newStandardAMI)
-				expectFallback("CreateReplaceRootVolumeTaskUnauthorized")
-				useInstanceType("g4dn.8xlarge", oldNvidiaAMI)
-				apply()
-				expectFallback("CreateReplaceRootVolumeTaskUnauthorized")
-			})
 			It("should replace while the EC2NodeClass reports InPlaceUpgradeAuthorized False, naming its reason", func() {
 				nodeClass.StatusConditions().SetFalse(v1.ConditionTypeInPlaceUpgradeAuthorized, "DescribeReplaceRootVolumeTasksUnauthorized", "denied")
 				apply()
@@ -797,13 +775,18 @@ var _ = Describe("In-place AMI drift", func() {
 			})
 			It("should replace AMI drift instead of holding it", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				expectFallback("DescribeReplaceRootVolumeTasksUnauthorized")
+				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+			})
+			It("should not report drift on a node that hasn't drifted", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				useInstanceType("m5.large", newStandardAMI)
+				apply()
+				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
 			It("should replace AMI drift instead of waiting on a task this process created, whose outcome it can't read", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 				_, err := rootVolumes.Replace(ctx, aws.ToString(instance.InstanceId), newStandardAMI, "operation", nil)
 				Expect(err).ToNot(HaveOccurred())
-				expectFallback("DescribeReplaceRootVolumeTasksUnauthorized")
 				for range 3 {
 					clk.Step(10 * time.Minute)
 					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
@@ -815,7 +798,7 @@ var _ = Describe("In-place AMI drift", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			})
-			It("should fail the first drift reboot before creating a task and replace AMI drift on every other node", func() {
+			It("should fail a drift reboot before creating a task", func() {
 				const operationID = "denied-describe"
 				rebooting := drifted(nodeClaim.DeepCopy())
 				rebooting.StatusConditions().SetTrueWithReason(karpv1.ConditionTypeRebooting, karpv1.RebootReasonRequested, karpv1.RebootReasonRequested)
@@ -824,10 +807,6 @@ var _ = Describe("In-place AMI drift", func() {
 				Expect(err.Error()).To(ContainSubstring("DescribeReplaceRootVolumeTasksUnauthorized"))
 				Expect(creates()).To(BeEmpty())
 				Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
-				// A node that never rebooted reads no tasks, and the provider's memo still keeps it from being drained.
-				calls := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
-				expectFallback("DescribeReplaceRootVolumeTasksUnauthorized")
-				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
 			})
 		})
 		It("should find a task still running from before a restart long after the reboot ended, and not drain the node again", func() {
@@ -895,17 +874,14 @@ var _ = Describe("In-place AMI drift", func() {
 			setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 			Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 		})
-		It("should fail the reboot when EC2 denies the swap and replace other nodes drifting to the AMI", func() {
+		It("should fail the reboot when EC2 denies the swap", func() {
 			awsEnv.EC2API.DenyReplaceRootVolumeTask("ec2:CreateReplaceRootVolumeTask")
-			drifting := nodeClaim.DeepCopy()
 			nodeClaim = drifted(nodeClaim)
 			setRebooting(karpv1.RebootReasonRequested, metav1.ConditionTrue)
 			err := provider.Reboot(ctx, nodeClaim, "operation")
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("UnauthorizedOperation"))
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
-			drainEvents()
-			nodeClaim = drifting
-			expectFallback("CreateReplaceRootVolumeTaskUnauthorized")
 		})
 	})
 
@@ -1094,11 +1070,6 @@ var _ = Describe("In-place AMI drift", func() {
 			expectRebootFailed(string(v1.InPlaceUpgradeReasonChecksIncomplete))
 			Expect(creates()).To(BeEmpty())
 		})
-		It("should fail the reboot when EC2 refused a real swap toward the target since the commit", func() {
-			refuseSwap(newStandardAMI)
-			expectRebootFailed("CreateReplaceRootVolumeTaskUnauthorized")
-			Expect(creates()).To(BeEmpty())
-		})
 		It("should fail the reboot when InPlaceUpgradeAuthorized turned False since the commit", func() {
 			nodeClass.StatusConditions().SetFalse(v1.ConditionTypeInPlaceUpgradeAuthorized, "DescribeReplaceRootVolumeTasksUnauthorized", "denied")
 			apply()
@@ -1127,11 +1098,6 @@ var _ = Describe("In-place AMI drift", func() {
 				awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: code, Message: "nope"})
 				expectRebootFailed(code)
 				Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(1))
-				if code == "UnauthorizedOperation" {
-					Expect(denied(newStandardAMI)).To(BeTrue())
-				} else {
-					Expect(denied(newStandardAMI)).To(BeFalse())
-				}
 			},
 			Entry("UnauthorizedOperation", "UnauthorizedOperation"),
 			Entry("InvalidParameterValue", "InvalidParameterValue"),
@@ -1140,51 +1106,16 @@ var _ = Describe("In-place AMI drift", func() {
 			Entry("InvalidAMIID.Malformed", "InvalidAMIID.Malformed"),
 			Entry("OperationNotPermitted", "OperationNotPermitted"),
 		)
-		It("should record the action EC2 denied so other nodes aren't drained toward the AMI", func() {
-			awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "User is not authorized to perform: ec2:CreateTags on resource: arn"})
-			expectRebootFailed("UnauthorizedOperation")
-			r, _ := rootVolumes.Rejection(newStandardAMI)
-			Expect(r.Message).To(ContainSubstring("ec2:CreateTags"))
-			// Another node drifting to the same AMI is replaced instead of drained.
-			other := nodeClaim.DeepCopy()
-			_ = other.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
-			_ = other.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
-			nodeClaim = other
-			expectFallback("CreateTagsUnauthorized")
-		})
-		It("should fail the reboot when EC2 can't read the target's root snapshot and replace other nodes drifting to the AMI", func() {
+		It("should fail the reboot when EC2 can't read the target's root snapshot", func() {
 			// An AMI shared with launch permission only: the real call fails.
 			awsEnv.EC2API.SetReplaceRootVolumeTaskSnapshotUnreadable(newStandardAMI)
-			drifting := nodeClaim.DeepCopy()
 			drainEvents()
 			err := provider.Reboot(ctx, nodeClaim, operationID)
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "expected NodeRebootFailedError, got %v", err)
 			Expect(err.Error()).To(ContainSubstring("InvalidSnapshot.NotFound"))
 			Expect(creates()).To(HaveLen(1))
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
-			// The fallback event names the cause, since other nodes drifting to the AMI are replaced too.
-			Expect(drainEvents()).To(ConsistOf(And(ContainSubstring("InPlaceUpgradeFallback"), ContainSubstring(newStandardAMI),
-				ContainSubstring(fmt.Sprintf("SnapshotNotReadable (%s)", rootvolume.SnapshotNotReadableMessage)))))
-			r, ok := rootVolumes.Rejection(newStandardAMI)
-			Expect(ok).To(BeTrue())
-			Expect(r.Reason).To(Equal(string(v1.InPlaceUpgradeReasonSnapshotNotReadable)))
-			Expect(r.At).To(Equal(clk.Now()))
-			Expect(denied(newStandardAMI)).To(BeFalse())
-			// Another node drifting to the same AMI is replaced instead of drained, before the EC2NodeClass reconciles.
-			_ = drifting.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
-			_ = drifting.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
-			nodeClaim = drifting
-			expectFallback(string(v1.InPlaceUpgradeReasonSnapshotNotReadable))
-			Expect(creates()).To(HaveLen(1))
-		})
-		It("should replace nodes drifting to an AMI the EC2NodeClass marked SnapshotNotReadable from a real swap", func() {
-			target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage}
-			apply()
-			expectRebootFailed(string(v1.InPlaceUpgradeReasonSnapshotNotReadable))
-			Expect(creates()).To(BeEmpty())
-			_ = nodeClaim.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
-			_ = nodeClaim.StatusConditions().Clear(karpv1.ConditionTypeDisruptionReason)
-			expectFallback(fmt.Sprintf("SnapshotNotReadable (%s)", rootvolume.SnapshotNotReadableMessage))
+			Expect(drainEvents()).To(BeEmpty())
 		})
 		DescribeTable("should retry transient EC2 errors",
 			func(err error) {
@@ -1194,7 +1125,6 @@ var _ = Describe("In-place AMI drift", func() {
 				Expect(corecloudprovider.IsNodeRebootFailedError(out)).To(BeFalse())
 				Expect(corecloudprovider.IsNodeClaimNotFoundError(out)).To(BeFalse())
 				Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
-				Expect(denied(newStandardAMI)).To(BeFalse())
 			},
 			Entry("throttling", &smithy.GenericAPIError{Code: "RequestLimitExceeded"}),
 			// EC2's query protocol errors carry only a code and a message, never a fault, so 5xx codes must be retried

@@ -35,7 +35,6 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 
-	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
 	"github.com/aws/karpenter-provider-aws/pkg/batcher"
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
@@ -56,15 +55,9 @@ const (
 	actionCreateTags                     = "ec2:CreateTags"
 )
 
-// allImages is the rejection cache key for a denied create, which refuses every image.
-const allImages = "*"
-
 // ErrDescribeDenied is returned by Latest while DescribeReplaceRootVolumeTasks is denied. No task's outcome can be read
 // then, so in-place AMI updates are unavailable and nodes are replaced.
 var ErrDescribeDenied = errors.New("not authorized to call ec2:DescribeReplaceRootVolumeTasks")
-
-// SnapshotNotReadableMessage is the status.amis[].inPlaceUpgrade message for an AMI that a real swap found unreadable.
-const SnapshotNotReadableMessage = "CreateReplaceRootVolumeTask returned " + awserrors.SnapshotNotFoundErrorCode + " for the root snapshot"
 
 // rejectedError is an EC2 error a retry can't fix. Code is EC2's error code.
 type rejectedError struct {
@@ -102,20 +95,18 @@ type DefaultProvider struct {
 	// mu guards every read-modify-write of an instance's entry, which the cache's own lock doesn't make atomic
 	mu               sync.Mutex
 	instances        *cache.Cache
-	rejections       *cache.Cache
 	describeDeniedAt time.Time
 }
 
-// NewDefaultProvider returns a provider caching tasks in instanceCache and rejections in rejectionCache. Entries
-// expire on clk after awscache.RootVolumeTasksTTL and awscache.ValidationTTL; the caches' own expiry only cleans up.
-func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string, instanceCache, rejectionCache *cache.Cache) *DefaultProvider {
+// NewDefaultProvider returns a provider caching tasks in instanceCache. Entries expire on clk after
+// awscache.RootVolumeTasksTTL; the cache's own expiry only cleans up.
+func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string, instanceCache *cache.Cache) *DefaultProvider {
 	return &DefaultProvider{
 		ec2api:      ec2api,
 		batcher:     batcher.NewDescribeReplaceRootVolumeTasksBatcher(ctx, ec2api),
 		clk:         clk,
 		clusterName: clusterName,
 		instances:   instanceCache,
-		rejections:  rejectionCache,
 	}
 }
 
@@ -124,7 +115,6 @@ func (p *DefaultProvider) Reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.instances.Flush()
-	p.rejections.Flush()
 	p.describeDeniedAt = time.Time{}
 }
 
@@ -140,7 +130,7 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 	if err != nil {
 		// The outcome may be a task the cache doesn't hold, so the next Latest describes instead of trusting it.
 		p.markStale(instanceID)
-		err = p.createError(imageID, err)
+		err = p.createError(err)
 		if rejected, ok := lo.ErrorsAs[*rejectedError](err); ok {
 			log.FromContext(ctx).Error(err, "failed replacing root volume")
 			return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %s, %w", rejected.Code, err))
@@ -240,50 +230,19 @@ func (p *DefaultProvider) describeDeniedSince() (time.Time, bool) {
 	return p.describeDeniedAt, !p.describeDeniedAt.IsZero() && p.clk.Since(p.describeDeniedAt) < awscache.RootVolumeDescribeDeniedTTL
 }
 
-// createError classifies a failed create. A denial is remembered for every image and an unreadable snapshot for
-// imageID, and a terminated instance is reported as not found. Everything else is left to the caller's retry with the
+// createError classifies a failed create. A terminated instance is reported as not found. Everything else is left to the caller's retry with the
 // same token: throttling and server errors, IdempotentParameterMismatch (the operation's task exists toward another
 // image or with other tags, which the next Latest finds), and IncorrectInstanceState (another token's task is active
 // or the instance isn't running; EC2 returns our own task before this check).
-func (p *DefaultProvider) createError(imageID string, err error) error {
+func (p *DefaultProvider) createError(err error) error {
 	wrapped := fmt.Errorf("creating replace root volume task, %w", err)
 	if code, ok := awserrors.IsReplaceRootVolumeRejected(err); ok {
-		switch {
-		case awserrors.IsUnauthorizedOperationError(err):
-			// A denial is the role's, not the image's, so every image is refused.
-			p.rejections.SetDefault(allImages, unauthorized(awserrors.DeniedAction(err, actionCreateReplaceRootVolumeTask), p.clk.Now()))
-		case awserrors.IsSnapshotNotFound(err):
-			p.rejections.SetDefault(imageID, Rejection{Reason: string(v1.InPlaceUpgradeReasonSnapshotNotReadable), Message: SnapshotNotReadableMessage, At: p.clk.Now()})
-		}
 		return &rejectedError{Code: code, err: wrapped}
 	}
 	if awserrors.IsNotFound(err) {
 		return cloudprovider.NewNodeClaimNotFoundError(wrapped)
 	}
 	return wrapped
-}
-
-func (p *DefaultProvider) Rejection(imageID string) (Rejection, bool) {
-	if r, ok := p.rejection(imageID); ok && imageID != "" {
-		return r, true
-	}
-	if at, ok := p.describeDeniedSince(); ok {
-		// No swap can be followed to its outcome.
-		return unauthorized(actionDescribeReplaceRootVolumeTasks, at), true
-	}
-	return p.rejection(allImages)
-}
-
-func (p *DefaultProvider) rejection(key string) (Rejection, bool) {
-	v, ok := p.rejections.Get(key)
-	if !ok || p.clk.Since(v.(Rejection).At) >= awscache.ValidationTTL {
-		return Rejection{}, false
-	}
-	return v.(Rejection), true
-}
-
-func unauthorized(action string, at time.Time) Rejection {
-	return Rejection{Reason: UnauthorizedReason(action), Message: UnauthorizedMessage(action), At: at}
 }
 
 // UnauthorizedReason is the denied call followed by Unauthorized, such as CreateReplaceRootVolumeTaskUnauthorized.

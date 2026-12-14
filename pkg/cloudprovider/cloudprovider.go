@@ -385,9 +385,8 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
 	switch {
 	case stderrors.Is(err, rootvolume.ErrDescribeDenied):
-		// No task can be read, so drift is judged as if there were none. The in-place gate refuses every AMI while
-		// describe is denied, so AMI drift replaces the node instead of draining it for a swap that can't be followed.
-		rv = rootVolumeTask{}
+		// No swap could be followed, so AMI drift replaces the node.
+		return c.replaceNodeDriftStatus(ctx, nodeClaim, nodeClass, nil)
 	case err != nil:
 		return cloudprovider.DriftStatus{}, err
 	}

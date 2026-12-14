@@ -36,7 +36,6 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/controllers/nodeclass"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
-	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/test"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -77,7 +76,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 	newController := func() *nodeclass.Controller {
 		return nodeclass.NewController(awsEnv.Clock, env.Client, cloudProvider, events.NewRecorder(&record.FakeRecorder{}), fake.DefaultRegion,
 			awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider,
-			awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.RootVolumeProvider, awsEnv.EC2API, awsEnv.ValidationCache,
+			awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.EC2API, awsEnv.ValidationCache,
 			awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
 	}
 
@@ -250,7 +249,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		// The AMI reconciler normally leaves the list cached; drop it so the in-place reconciler's own List fails.
 		awsEnv.AMICache.Flush()
 		awsEnv.EC2API.NextError.Set(fmt.Errorf("throttled"))
-		result, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider).Reconcile(ctx, nodeClass)
+		result, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API).Reconcile(ctx, nodeClass)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(result.RequeueAfter).To(Equal(time.Minute))
 		Expect(nodeClass.Status.AMIs).To(HaveLen(2))
@@ -330,7 +329,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			{ID: "ami-amd64", Requirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelInstanceGPUCount, Operator: corev1.NodeSelectorOpExists}}},
 			{ID: "ami-amd64", Requirements: []corev1.NodeSelectorRequirement{{Key: v1.LabelInstanceAcceleratorCount, Operator: corev1.NodeSelectorOpExists}}},
 		}
-		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider).Reconcile(ctx, nodeClass)
+		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API).Reconcile(ctx, nodeClass)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(withoutTime(nodeClass.Status.AMIs[0].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		Expect(withoutTime(nodeClass.Status.AMIs[1].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
@@ -344,28 +343,32 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 		Expect(snapshotAPI.CallCount()).To(Equal(2))
 	})
-	It("should skip the snapshot check when DescribeSnapshots is denied", func() {
+	It("should report Unknown, naming the permission, and retry when DescribeSnapshots is denied", func() {
+		snapshotAPI.Denied = true
+		ExpectApplied(ctx, env.Client, nodeClass)
+		result := ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+		Expect(result.RequeueAfter).To(BeNumerically("<=", time.Minute))
+		denied := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "not authorized to call ec2:DescribeSnapshots"}
+		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(denied))
+		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(denied))
+		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+		Expect(snapshotAPI.Calls).To(HaveLen(2))
+	})
+	It("should report a denied DescribeSnapshots as ChecksIncomplete after the grace period", func() {
 		snapshotAPI.Denied = true
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+		awsEnv.Clock.Step(nodeclass.InPlaceUpgradeUnknownGracePeriod)
+		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+		incomplete := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonChecksIncomplete, Message: "not authorized to call ec2:DescribeSnapshots"}
+		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(incomplete))
+		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(incomplete))
 	})
 
-	Context("Rejections learned from real calls", func() {
-		var rootVolumes *rootvolume.DefaultProvider
+	Context("with the EC2NodeClass controller", func() {
 		var nodeClassController *nodeclass.Controller
 
-		// refuseSwap has EC2 refuse a real swap toward the image, as a drift reboot would see it.
-		refuseSwap := func(imageID, action string) {
-			GinkgoHelper()
-			awsEnv.EC2API.DenyReplaceRootVolumeTask(action)
-			_, err := rootVolumes.Replace(ctx, "i-0123456789abcdef0", imageID, "refused", nil)
-			Expect(err).To(HaveOccurred())
-			awsEnv.EC2API.DenyReplaceRootVolumeTask("")
-		}
 		BeforeEach(func() {
-			rootVolumes = awsEnv.RootVolumeProvider
 			nodeClassController = newController()
 			nodeClass.Spec.Tags = map[string]string{"team": "a"}
 			ExpectApplied(ctx, env.Client, nodeClass)
@@ -392,7 +395,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 				recorder = record.NewFakeRecorder(100)
 				nodeClassController = nodeclass.NewController(awsEnv.Clock, env.Client, cloudProvider, events.NewRecorder(recorder), fake.DefaultRegion,
 					awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider,
-					awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.RootVolumeProvider, awsEnv.EC2API, awsEnv.ValidationCache,
+					awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.EC2API, awsEnv.ValidationCache,
 					awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
 			})
 			It("should make no in-place EC2 calls and write no inPlaceUpgrade", func() {
@@ -438,85 +441,9 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 				Expect(aws.ToBool(input.DryRun)).To(BeTrue())
 			})
 		})
-		It("should mark AMIs supported when DescribeSnapshots is denied, and not call it again for the cache period", func() {
-			snapshotAPI.Denied = true
-			ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-			Expect(snapshotAPI.Calls).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-			Expect(snapshotAPI.Calls).To(HaveLen(1))
-			awsEnv.Clock.Step(awscache.ValidationTTL)
-			ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-			Expect(snapshotAPI.Calls).To(HaveLen(2))
-			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-		})
-		Context("Snapshot readability learned from a real swap", func() {
-			learned := &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage}
-			// failSwap has a real swap toward the image fail as EC2 fails it for a snapshot the account can't read,
-			// as a drift reboot would see it.
-			failSwap := func(imageID string) {
-				GinkgoHelper()
-				awsEnv.EC2API.SetReplaceRootVolumeTaskSnapshotUnreadable(imageID)
-				_, err := rootVolumes.Replace(ctx, "i-0123456789abcdef0", imageID, "unreadable", nil)
-				Expect(err).To(HaveOccurred())
-				Expect(rootvolume.IsSnapshotNotReadableError(err)).To(BeTrue())
-			}
-			BeforeEach(func() {
-				snapshotAPI.Denied = true
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-				awsEnv.Clock.Step(time.Second)
-				failSwap("ami-amd64")
-			})
-			It("should mark the AMI SnapshotNotReadable on the next reconcile", func() {
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
-				Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-			})
-			It("should keep the result across a restart and after the cache period while DescribeSnapshots is denied", func() {
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				rootVolumes.Reset()
-				restarted := newController()
-				awsEnv.Clock.Step(awscache.ValidationTTL)
-				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
-				awsEnv.Clock.Step(24 * time.Hour)
-				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
-			})
-			It("should keep the result for the cache period, then let an allowed DescribeSnapshots decide", func() {
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				// The role gains ec2:DescribeSnapshots and the snapshot is shared.
-				snapshotAPI.Denied = false
-				restarted := newController()
-				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
-				awsEnv.Clock.Step(awscache.ValidationTTL)
-				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-			})
-			It("should keep the result while DescribeSnapshots fails transiently", func() {
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				snapshotAPI.Denied = false
-				snapshotAPI.Error = fmt.Errorf("throttled")
-				restarted := newController()
-				awsEnv.Clock.Step(awscache.ValidationTTL)
-				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(learned))
-				Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
-			})
-		})
-		It("should never report a denial per AMI", func() {
-			refuseSwap("ami-amd64", "ec2:CreateReplaceRootVolumeTask")
-			ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-		})
 	})
 
 	Context("InPlaceUpgradeAuthorized", func() {
-		var rootVolumes *rootvolume.DefaultProvider
 		var nodeClassController *nodeclass.Controller
 
 		authorized := func() *status.Condition {
@@ -539,16 +466,8 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			})
 			return out
 		}
-		refuseSwap := func(action string) {
-			GinkgoHelper()
-			awsEnv.EC2API.DenyReplaceRootVolumeTask(action)
-			_, err := rootVolumes.Replace(ctx, "i-0123456789abcdef0", "ami-amd64", "refused", nil)
-			Expect(err).To(HaveOccurred())
-			awsEnv.EC2API.DenyReplaceRootVolumeTask("")
-		}
 
 		BeforeEach(func() {
-			rootVolumes = awsEnv.RootVolumeProvider
 			nodeClassController = newController()
 			ExpectApplied(ctx, env.Client, nodeClass)
 		})
@@ -583,39 +502,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
 			Expect(authorized().IsTrue()).To(BeTrue())
 		})
-		DescribeTable("should be False as soon as EC2 denies a real swap, naming the denied action, until the denial lapses",
-			func(action, reason, message string) {
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				Expect(authorized().IsTrue()).To(BeTrue())
-				awsEnv.Clock.Step(time.Second)
-				refuseSwap(action)
-				result := ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				Expect(result.RequeueAfter).To(BeNumerically("<=", time.Minute))
-				expectFalse(reason, message)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-				awsEnv.Clock.Step(awscache.ValidationTTL)
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				Expect(authorized().IsTrue()).To(BeTrue())
-			},
-			Entry("the task itself", "ec2:CreateReplaceRootVolumeTask", "CreateReplaceRootVolumeTaskUnauthorized", "Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask"),
-			Entry("tagging the task on create", "ec2:CreateTags", "CreateTagsUnauthorized", "Controller isn't authorized to call ec2:CreateTags to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)"),
-		)
-		It("should name ec2:CreateReplaceRootVolumeTask when the denial doesn't name an action", func() {
-			awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "You are not authorized to perform this operation."}, fake.MaxCalls(1))
-			_, err := rootVolumes.Replace(ctx, "i-0123456789abcdef0", "ami-amd64", "refused", nil)
-			Expect(err).To(HaveOccurred())
-			ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-			expectFalse("CreateReplaceRootVolumeTaskUnauthorized", "Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask")
-		})
-		It("should be False while a real describe is denied", func() {
-			awsEnv.EC2API.DenyDescribeReplaceRootVolumeTasks(true)
-			_, err := rootVolumes.Latest(ctx, "i-0123456789abcdef0", time.Time{})
-			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
-			calls := awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
-			ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-			expectFalse("DescribeReplaceRootVolumeTasksUnauthorized", "Controller isn't authorized to call ec2:DescribeReplaceRootVolumeTasks")
-			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
-		})
 		Context("with dry runs disabled", func() {
 			BeforeEach(func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{DisableDryRun: lo.ToPtr(true), FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(true)}}))
@@ -625,12 +511,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 				c := authorized()
 				Expect(c.IsUnknown()).To(BeTrue())
 				Expect(c.Reason).To(Equal(nodeclass.ConditionReasonDryRunDisabled))
-				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(0))
-			})
-			It("should be False once EC2 denies a real swap", func() {
-				refuseSwap("ec2:CreateReplaceRootVolumeTask")
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				expectFalse("CreateReplaceRootVolumeTaskUnauthorized", "Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask")
 				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(0))
 			})
 		})
@@ -730,7 +610,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}))
 			first := lastTransition()
 			// The in-place reconciler is driven directly, so its own AMI List can fail while status.amis is kept.
-			reconciler := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API, awsEnv.RootVolumeProvider)
+			reconciler := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, events.NewRecorder(&record.FakeRecorder{}), awsEnv.AMIProvider, awsEnv.EC2API)
 			amd64 := func() *v1.InPlaceUpgrade {
 				GinkgoHelper()
 				ami, ok := lo.Find(nodeClass.Status.AMIs, func(a v1.AMI) bool { return a.ID == "ami-amd64" })

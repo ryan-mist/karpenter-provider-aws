@@ -106,35 +106,18 @@ func (t *Task) Detached() bool {
 	return t != nil && (t.State == TaskStateFailingDetached || t.State == ec2types.ReplaceRootVolumeTaskStateFailedDetached)
 }
 
-// Rejection is a real call EC2 refused in a way a retry can't fix, remembered so no other node is drained toward the
-// same refusal.
-type Rejection struct {
-	// Reason is SnapshotNotReadable for an image whose root snapshot the account can't read, or the denied call
-	// followed by Unauthorized, such as DescribeReplaceRootVolumeTasksUnauthorized.
-	Reason string
-	// Message is fixed per refusal, so a repeated one doesn't rewrite the status.
-	Message string
-	At      time.Time
-}
-
 // Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches what it reads.
 type Provider interface {
 	// Replace replaces the instance's root volume from imageID for the operation. EC2's client token is the operation's
 	// Token, so a retry returns the operation's task in its current state instead of starting another; a failed one
 	// comes with a NodeRebootFailedError. The task carries tags plus the cluster tag and TokenTagKey. An EC2 rejection
-	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code. A denial or an unreadable root
-	// snapshot is remembered for Rejection. A terminated instance returns a NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the
+	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code. A terminated instance returns a NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the
 	// operation's task exists with another image or other tags, and IncorrectInstanceState are retryable, and make the
 	// next Latest describe the instance.
 	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)
 	// Latest returns the most recent task Karpenter created on the instance, or nil. The cache answers only when it
 	// read the instance at or after since, so a task another leader created since is found; an unfinished task is read
-	// again after a few seconds. While describe is denied it returns ErrDescribeDenied, and Rejection refuses
-	// every image for awscache.RootVolumeDescribeDeniedTTL.
+	// again after a few seconds. While describe is denied it returns ErrDescribeDenied for
+	// awscache.RootVolumeDescribeDeniedTTL.
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
-	// Rejection returns what EC2 last refused toward imageID: an unreadable root snapshot within the last
-	// awscache.ValidationTTL. Otherwise it returns a denial, which applies to every image: a denied describe within the
-	// last awscache.RootVolumeDescribeDeniedTTL, or a denied create within the last awscache.ValidationTTL. An empty
-	// imageID returns only the denials.
-	Rejection(imageID string) (Rejection, bool)
 }
