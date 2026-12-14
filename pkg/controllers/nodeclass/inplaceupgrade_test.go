@@ -15,6 +15,7 @@ limitations under the License.
 package nodeclass_test
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/controllers/nodeclass"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
+	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	"github.com/aws/karpenter-provider-aws/pkg/test"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -335,6 +337,42 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		Expect(withoutTime(nodeClass.Status.AMIs[1].InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
 	})
 
+	DescribeTable("should mark only the AMI whose root snapshot ID EC2 doesn't recognize as SnapshotNotReadable, in one call",
+		func(snapshotID string) {
+			arm64Image = image("ami-arm64", "arm64", snapshotID)
+			setImages(amd64Image, arm64Image)
+			ExpectApplied(ctx, env.Client, nodeClass)
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable}))
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+			Expect(snapshotAPI.Calls).To(HaveLen(1))
+			Expect(snapshotAPI.Calls[0].SnapshotIds).To(BeEmpty())
+		},
+		Entry("well formed but unknown", "snap-0123456789abcdef0"),
+		Entry("malformed", "not-a-snap"),
+	)
+	It("should split more than 200 snapshot IDs across calls, filtering by snapshot-id and never listing SnapshotIds", func() {
+		amis := lo.Times(201, func(i int) amifamily.AMI {
+			snapshotAPI.SetReadable(fmt.Sprintf("snap-%03d", i))
+			return amifamily.AMI{AmiID: fmt.Sprintf("ami-%03d", i), RootSnapshotID: fmt.Sprintf("snap-%03d", i)}
+		})
+		nodeClass.Status.AMIs = lo.Map(amis, func(ami amifamily.AMI, _ int) v1.AMI { return v1.AMI{ID: ami.AmiID} })
+		_, err := nodeclass.NewInPlaceUpgradeReconciler(awsEnv.Clock, events.NewRecorder(&record.FakeRecorder{}), listedAMIs{amis: amis}, awsEnv.EC2API).Reconcile(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		for _, ami := range nodeClass.Status.AMIs {
+			Expect(withoutTime(ami.InPlaceUpgrade)).To(Equal(&v1.InPlaceUpgrade{Supported: true}), "ami %s", ami.ID)
+		}
+		Expect(snapshotAPI.Calls).To(HaveLen(2))
+		var values []string
+		for _, call := range snapshotAPI.Calls {
+			Expect(call.SnapshotIds).To(BeEmpty())
+			Expect(call.Filters).To(HaveLen(1))
+			Expect(aws.ToString(call.Filters[0].Name)).To(Equal("snapshot-id"))
+			Expect(len(call.Filters[0].Values)).To(BeNumerically("<=", 200))
+			values = append(values, call.Filters[0].Values...)
+		}
+		Expect(values).To(HaveLen(201))
+	})
 	It("should read every page of the snapshot check", func() {
 		snapshotAPI.PageSize = 1
 		ExpectApplied(ctx, env.Client, nodeClass)
@@ -656,4 +694,13 @@ func withoutTime(u *v1.InPlaceUpgrade) *v1.InPlaceUpgrade {
 	out := u.DeepCopy()
 	out.LastTransitionTime = nil
 	return out
+}
+
+// listedAMIs is an AMI provider whose List returns amis, which can hold more AMIs than an EC2NodeClass resolves.
+type listedAMIs struct {
+	amis amifamily.AMIs
+}
+
+func (l listedAMIs) List(context.Context, *v1.EC2NodeClass) (amifamily.AMIs, error) {
+	return l.amis, nil
 }

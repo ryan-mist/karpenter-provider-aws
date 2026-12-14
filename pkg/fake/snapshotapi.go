@@ -40,6 +40,9 @@ type SnapshotAPI struct {
 	PageSize int
 }
 
+// maxSnapshotValues is the most snapshot IDs and filter values a call can carry, counted across both.
+const maxSnapshotValues = 200
+
 func NewSnapshotAPI() *SnapshotAPI {
 	return &SnapshotAPI{Snapshots: map[string][]string{}}
 }
@@ -87,6 +90,9 @@ func (s *SnapshotAPI) DescribeSnapshots(_ context.Context, input *ec2.DescribeSn
 	}
 	if lo.FromPtr(input.DryRun) {
 		return nil, &smithy.GenericAPIError{Code: "DryRunOperation", Message: "Request would have succeeded, but DryRun flag is set."}
+	}
+	if n := len(input.SnapshotIds) + lo.SumBy(input.Filters, func(f ec2types.Filter) int { return len(f.Values) }); n > maxSnapshotValues {
+		return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: fmt.Sprintf("The request has %d values, more than the limit of %d.", n, maxSnapshotValues)}
 	}
 	for _, id := range input.SnapshotIds {
 		if _, ok := s.Snapshots[id]; !ok {
