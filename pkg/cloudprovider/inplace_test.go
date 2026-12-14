@@ -150,7 +150,7 @@ var _ = Describe("In-place AMI drift", func() {
 	newProvider = func() *cloudprovider.CloudProvider {
 		return cloudprovider.New(awsEnv.InstanceTypesProvider, awsEnv.InstanceProvider, events.NewRecorder(fakeRecorder), env.Client,
 			awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider,
-			awsEnv.InstanceTypeStore, testCABundle, rootVolumes, cloudprovider.WithClock(clk))
+			awsEnv.InstanceTypeStore, testCABundle, rootVolumes)
 	}
 	unknownSince := func(t time.Time) *v1.InPlaceUpgrade {
 		return &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed", LastTransitionTime: lo.ToPtr(metav1.NewTime(t))}

@@ -74,9 +74,6 @@ func NodePoolZonalShiftCleared(nodePool *karpv1.NodePool, zoneName, zoneID strin
 	}
 }
 
-// NodeClaimInPlaceUpgradeFallback is emitted when a NodeClaim with AMI drift on a ReplaceRootVolume EC2NodeClass will
-// be replaced instead of having its root volume replaced. cause names the check that failed. It repeats at most hourly
-// while disruption budgets hold the node.
 func NodeClaimInPlaceUpgradeFallback(nodeClaim *karpv1.NodeClaim, amiID, cause string) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClaim,

@@ -16,6 +16,7 @@ package cloudprovider
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"time"
 
@@ -248,6 +249,58 @@ func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2No
 		return amifamily.AMI{}, fmt.Errorf("getting image attributes, ami %s not found", imageID)
 	}
 	return image, nil
+}
+
+// driftReboot issues a reboot core committed to resolve drift. The task is checked before the EC2NodeClass, so nothing
+// that changed since the commit reboots or replaces the instance over this operation's swap.
+func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, instanceID, operationID string) error {
+	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
+	switch {
+	case stderrors.Is(err, rootvolume.ErrDescribeDenied):
+		// No swap can be followed to its outcome, including one this operation started before the permission was
+		// removed. The drained node is replaced.
+		return rebootFailed(rootvolume.UnauthorizedReason("ec2:DescribeReplaceRootVolumeTasks"), err)
+	case err != nil:
+		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
+	}
+	switch t := rv.task; {
+	case t.Detached():
+		return rebootFailed(InPlaceGateRootVolumeDetached, nil)
+	case t.Of(operationID) && t.Failed():
+		return rebootFailed(InPlaceGatePreviousAttemptFailed, nil)
+	case t.Of(operationID):
+		return nil
+	}
+	nodeClass, err := c.resolveNodePoolNodeClass(ctx, nodeClaim)
+	switch {
+	case err != nil:
+		return err
+	case nodeClass == nil:
+		// The NodePool or EC2NodeClass is gone or terminating, so drift can't be evaluated. The drained node is replaced.
+		return rebootFailed(InPlaceGateNodeClassNotFound, nil)
+	case replacesRootVolume(ctx, nodeClass):
+		return c.replaceRootVolume(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
+	}
+	// Rare: amiDriftAction was changed to ReplaceNode, or the gate turned off across a restart, after core committed this reboot.
+	return c.finishDriftRebootAfterActionChange(ctx, nodeClaim, nodeClass, rv)
+}
+
+// replaceNodeDriftStatus answers drift on a ReplaceNode EC2NodeClass, which may still have a task from before.
+func (c *CloudProvider) replaceNodeDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
+	if task != nil && !task.Terminal() {
+		return cloudprovider.DriftStatus{}, taskInProgressError(task)
+	}
+	if image := imageAfter(nodeClaim.Status.ImageID, task); image != nodeClaim.Status.ImageID {
+		nodeClaim = nodeClaim.DeepCopy()
+		nodeClaim.Status.ImageID = image
+	}
+	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+}
+
+// detachedDriftStatus replaces the node: the instance is unreachable even while EC2 still reports failing-detached.
+func (c *CloudProvider) detachedDriftStatus(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task) cloudprovider.DriftStatus {
+	c.recorder.Publish(cloudproviderevents.NodeClaimRootVolumeReplacementDetached(nodeClaim, task.ID))
+	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: AMIDrift}
 }
 
 // replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. When
