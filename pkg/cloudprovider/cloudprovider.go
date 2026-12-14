@@ -374,9 +374,9 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 }
 
 // GetDriftStatus answers ReplaceNode for drift, except AMI-only drift on a ReplaceRootVolume EC2NodeClass that passes
-// the in-place gates while RebootForDrift is enabled, which answers RebootNode. While a swap Karpenter started is unconfirmed it returns a
-// DriftOperationInProgressError, so core neither reboots again nor clears drift. A succeeded task counts as the node's
-// image before status.imageID catches up, under either action.
+// the in-place gates while the ReplaceRootVolume AWS feature gate is enabled, which answers RebootNode. While a swap
+// Karpenter started is unconfirmed it returns a DriftOperationInProgressError, so core neither reboots again nor clears
+// drift. A succeeded task counts as the node's image before status.imageID catches up, under either action.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
 	nodeClass, err := c.resolveDriftNodeClass(ctx, nodeClaim)
 	if err != nil || nodeClass == nil {

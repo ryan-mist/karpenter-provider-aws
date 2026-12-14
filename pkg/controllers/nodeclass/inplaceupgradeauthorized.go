@@ -28,8 +28,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	karpoptions "sigs.k8s.io/karpenter/pkg/operator/options"
-
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
@@ -50,7 +48,7 @@ type describeTasksDryRun struct {
 }
 
 // InPlaceUpgradeAuthorization sets the InPlaceUpgradeAuthorized condition on ReplaceRootVolume EC2NodeClasses while
-// RebootForDrift is enabled, and clears it otherwise. The condition isn't part of Ready, so a missing permission makes
+// the ReplaceRootVolume AWS feature gate is enabled, and clears it otherwise. The condition isn't part of Ready, so a missing permission makes
 // AMI drift replace nodes without blocking launches. It is False while the root volume provider remembers a denied
 // real call, and otherwise follows a DescribeReplaceRootVolumeTasks dry run made once per controller role and cache
 // period. --disable-dry-run leaves it Unknown until a real call is denied.
@@ -67,7 +65,7 @@ func NewInPlaceUpgradeAuthorizationReconciler(clk clock.Clock, ec2api sdk.EC2API
 
 func (a *InPlaceUpgradeAuthorization) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeClass) (reconcile.Result, error) {
 	conditions := nodeClass.StatusConditions(status.WithClock(a.clk))
-	if !karpoptions.FromContext(ctx).FeatureGates.RebootForDrift || !nodeClass.ReplacesRootVolumeOnAMIDrift() {
+	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume || !nodeClass.ReplacesRootVolumeOnAMIDrift() {
 		return reconcile.Result{}, conditions.Clear(v1.ConditionTypeInPlaceUpgradeAuthorized)
 	}
 	if r, ok := a.rootVolumeProvider.Rejection(""); ok {

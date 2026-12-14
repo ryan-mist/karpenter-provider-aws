@@ -23,7 +23,6 @@ import (
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	karpoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
@@ -66,10 +65,10 @@ func (r rootVolumeTask) ofThisReboot() bool {
 }
 
 // replacesRootVolume reports whether AMI drift on the EC2NodeClass is resolved in place. amiDriftAction
-// ReplaceRootVolume has no effect while core's RebootForDrift feature gate is disabled, so the EC2NodeClass is treated
-// as ReplaceNode.
+// ReplaceRootVolume has no effect while the ReplaceRootVolume AWS feature gate is disabled, so the EC2NodeClass is
+// treated as ReplaceNode.
 func replacesRootVolume(ctx context.Context, nodeClass *v1.EC2NodeClass) bool {
-	return karpoptions.FromContext(ctx).FeatureGates.RebootForDrift && nodeClass.ReplacesRootVolumeOnAMIDrift()
+	return options.FromContext(ctx).FeatureGates.ReplaceRootVolume && nodeClass.ReplacesRootVolumeOnAMIDrift()
 }
 
 // taskInProgressError keeps the NodeClaim's drift state while a Karpenter task is unfinished.
@@ -286,8 +285,8 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 }
 
 // finishDriftRebootAfterActionChange issues a drift reboot that core committed while the EC2NodeClass used
-// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceNode or RebootForDrift was disabled during the
-// drain. The drained node is replaced whether or not it is still drifted.
+// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceNode or the ReplaceRootVolume AWS feature gate was
+// disabled during the drain. The drained node is replaced whether or not it is still drifted.
 func (c *CloudProvider) finishDriftRebootAfterActionChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) error {
 	// Waits on any unfinished task and credits a succeeded one's image, like GetDriftStatus.
 	s, err := c.replaceNodeDriftStatus(ctx, nodeClaim, nodeClass, rv.task)

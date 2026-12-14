@@ -36,13 +36,14 @@ func WaitingOnNodeClaimTerminationEvent(nodeClass *v1.EC2NodeClass, names []stri
 	}
 }
 
-// InPlaceUpgradeInactiveEvent reports that amiDriftAction ReplaceRootVolume has no effect without RebootForDrift.
+// InPlaceUpgradeInactiveEvent reports that amiDriftAction ReplaceRootVolume has no effect without the ReplaceRootVolume
+// AWS feature gate.
 func InPlaceUpgradeInactiveEvent(nodeClass *v1.EC2NodeClass) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClass,
 		Type:           corev1.EventTypeWarning,
 		Reason:         "InPlaceUpgradeInactive",
-		Message:        "amiDriftAction ReplaceRootVolume has no effect while the RebootForDrift feature gate is disabled, so drifted nodes are replaced",
+		Message:        "amiDriftAction ReplaceRootVolume has no effect while the ReplaceRootVolume AWS feature gate is disabled, so drifted nodes are replaced",
 		DedupeValues:   []string{string(nodeClass.UID)},
 		DedupeTimeout:  time.Hour,
 	}

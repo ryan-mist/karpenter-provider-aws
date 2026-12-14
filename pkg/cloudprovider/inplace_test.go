@@ -36,7 +36,6 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/events"
-	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
@@ -261,13 +260,13 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 	}
 
-	// withRebootForDrift sets core's RebootForDrift feature gate, which every in-place answer requires.
-	withRebootForDrift := func(enabled bool) {
-		ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{ReservedCapacity: lo.ToPtr(true), RebootForDrift: lo.ToPtr(enabled)}}))
+	// withReplaceRootVolume sets the ReplaceRootVolume AWS feature gate, which every in-place answer requires.
+	withReplaceRootVolume := func(enabled bool) {
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(enabled)}}))
 	}
 
 	BeforeEach(func() {
-		withRebootForDrift(true)
+		withReplaceRootVolume(true)
 		sg, subnet = fake.SecurityGroupID(), fake.SubnetID()
 		fakeRecorder = record.NewFakeRecorder(100)
 		rootVolumes = awsEnv.RootVolumeProvider
@@ -352,9 +351,9 @@ var _ = Describe("In-place AMI drift", func() {
 			apply()
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 		})
-		Context("with the RebootForDrift feature gate disabled", func() {
+		Context("with the ReplaceRootVolume AWS feature gate disabled", func() {
 			BeforeEach(func() {
-				withRebootForDrift(false)
+				withReplaceRootVolume(false)
 				// The EC2NodeClass controller clears the in-place results while the gate is disabled.
 				for i := range nodeClass.Status.AMIs {
 					nodeClass.Status.AMIs[i].InPlaceUpgrade = nil
@@ -1009,14 +1008,14 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(1))
 		})
-		It("should fail the reboot without replacing the root volume when the RebootForDrift feature gate is disabled", func() {
-			withRebootForDrift(false)
+		It("should fail the reboot without replacing the root volume when the ReplaceRootVolume AWS feature gate is disabled", func() {
+			withReplaceRootVolume(false)
 			expectRebootFailed(cloudprovider.InPlaceGateReplaceNodeAction)
 			Expect(creates()).To(BeEmpty())
 		})
-		It("should leave this operation's task to finish when the RebootForDrift feature gate is disabled", func() {
+		It("should leave this operation's task to finish when the ReplaceRootVolume AWS feature gate is disabled", func() {
 			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
-			withRebootForDrift(false)
+			withReplaceRootVolume(false)
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
 			Expect(creates()).To(BeEmpty())
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))

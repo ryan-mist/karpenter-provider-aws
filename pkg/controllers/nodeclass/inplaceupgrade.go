@@ -33,12 +33,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/karpenter/pkg/events"
-	karpoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
+	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 )
@@ -77,7 +77,7 @@ var errSnapshotsDenied = errors.New("not authorized to call ec2:DescribeSnapshot
 
 // InPlaceUpgrade fills status.amis[].inPlaceUpgrade for ReplaceRootVolume EC2NodeClasses with what is known about each
 // AMI. It never sets a condition or fails the reconcile, so it can't block launches; a check that can't complete reports
-// Unknown. It doesn't run while RebootForDrift is disabled. Permissions are reported by InPlaceUpgradeAuthorization.
+// Unknown. It doesn't run while the ReplaceRootVolume AWS feature gate is disabled. Permissions are reported by InPlaceUpgradeAuthorization.
 type InPlaceUpgrade struct {
 	clk                clock.Clock
 	recorder           events.Recorder
@@ -148,9 +148,9 @@ func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeCla
 }
 
 // enabled reports whether the checks run for the EC2NodeClass. When they don't, it clears every result, and warns when
-// the action is set but the RebootForDrift feature gate is disabled.
+// the action is set but the ReplaceRootVolume AWS feature gate is disabled.
 func (u *InPlaceUpgrade) enabled(ctx context.Context, nodeClass *v1.EC2NodeClass) bool {
-	gated := !karpoptions.FromContext(ctx).FeatureGates.RebootForDrift
+	gated := !options.FromContext(ctx).FeatureGates.ReplaceRootVolume
 	if gated && nodeClass.ReplacesRootVolumeOnAMIDrift() {
 		u.recorder.Publish(InPlaceUpgradeInactiveEvent(nodeClass))
 	}

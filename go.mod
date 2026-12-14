@@ -157,4 +157,4 @@ require (
 
 replace github.com/google/cel-go v0.31.0 => cel.dev/cel-go v0.31.0
 
-replace sigs.k8s.io/karpenter => github.com/ryan-mist/karpenter v0.0.0-20261204215018-d6f7b0f954cc
+replace sigs.k8s.io/karpenter => github.com/ryan-mist/karpenter v0.0.0-20261214215635-1a424e449427

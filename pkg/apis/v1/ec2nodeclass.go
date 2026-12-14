@@ -178,7 +178,7 @@ type EC2NodeClassSpec struct {
 	// AMIDriftAction controls how Karpenter resolves AMI drift. ReplaceNode, the default, replaces the node.
 	// ReplaceRootVolume replaces the instance's root volume from the new AMI in place, keeping instance store and data
 	// volumes, when AMI drift is the only drift and every in-place check passes; otherwise the node is replaced. It
-	// requires the RebootForDrift feature gate. Changing this field doesn't drift nodes. Replacing the root volume
+	// requires the ReplaceRootVolume AWS feature gate. Changing this field doesn't drift nodes. Replacing the root volume
 	// resets NitroTPM state, so anything sealed to the TPM, such as Bottlerocket TPM-backed storage encryption, is lost.
 	// +kubebuilder:validation:Enum:={ReplaceNode,ReplaceRootVolume}
 	// +optional
