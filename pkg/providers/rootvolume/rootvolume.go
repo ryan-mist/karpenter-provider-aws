@@ -34,6 +34,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 
+	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	sdk "github.com/aws/karpenter-provider-aws/pkg/aws"
 	"github.com/aws/karpenter-provider-aws/pkg/batcher"
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
@@ -46,6 +47,13 @@ func Token(operationID string) string {
 	sum := sha256.Sum256([]byte(operationID))
 	return hex.EncodeToString(sum[:])
 }
+
+// Actions EC2 names when it denies a call.
+const (
+	actionCreateReplaceRootVolumeTask    = "ec2:CreateReplaceRootVolumeTask"
+	actionDescribeReplaceRootVolumeTasks = "ec2:DescribeReplaceRootVolumeTasks"
+	actionCreateTags                     = "ec2:CreateTags"
+)
 
 // ErrDescribeDenied is returned by Latest while DescribeReplaceRootVolumeTasks is denied. No task's outcome can be read
 // then, so in-place AMI updates are unavailable and nodes are replaced.
@@ -93,10 +101,6 @@ type DefaultProvider struct {
 	rejections       *cache.Cache
 	describeDeniedAt time.Time
 }
-
-// unreadableSnapshotKey is the rejection cache key for an image whose root snapshot a real swap found unreadable. Denials
-// are keyed by the bare image ID.
-func unreadableSnapshotKey(imageID string) string { return "snapshot/" + imageID }
 
 // NewDefaultProvider returns a provider caching tasks in instanceCache and rejections in rejectionCache. Entries
 // expire on clk after awscache.RootVolumeTasksTTL and awscache.ValidationTTL; the caches' own expiry only cleans up.
@@ -243,9 +247,10 @@ func (p *DefaultProvider) createError(imageID string, err error) error {
 	if code, ok := awserrors.IsReplaceRootVolumeRejected(err); ok {
 		switch {
 		case awserrors.IsUnauthorizedOperationError(err):
-			p.recordUnauthorized(imageID, awserrors.DeniedAction(err, "ec2:CreateReplaceRootVolumeTask"))
+			p.rejections.SetDefault(imageID, Rejection{Reason: v1.InPlaceUpgradeReasonUnauthorized,
+				Message: UnauthorizedMessage(awserrors.DeniedAction(err, actionCreateReplaceRootVolumeTask)), At: p.clk.Now()})
 		case awserrors.IsSnapshotNotFound(err):
-			p.rejections.SetDefault(unreadableSnapshotKey(imageID), p.clk.Now())
+			p.rejections.SetDefault(imageID, Rejection{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: SnapshotNotReadableMessage, At: p.clk.Now()})
 		}
 		return &rejectedError{Code: code, err: wrapped}
 	}
@@ -255,28 +260,24 @@ func (p *DefaultProvider) createError(imageID string, err error) error {
 	return wrapped
 }
 
-func (p *DefaultProvider) recordUnauthorized(imageID, action string) {
-	p.rejections.SetDefault(imageID, Denial{Action: action, At: p.clk.Now()})
-}
-
-func (p *DefaultProvider) Unauthorized(imageID string) (Denial, bool) {
+func (p *DefaultProvider) Rejection(imageID string) (Rejection, bool) {
 	if at, ok := p.describeDeniedSince(); ok {
 		// No swap can be followed to its outcome, so every image is refused.
-		return Denial{Action: "ec2:DescribeReplaceRootVolumeTasks", At: at}, true
+		return Rejection{Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: UnauthorizedMessage(actionDescribeReplaceRootVolumeTasks), At: at}, true
 	}
 	v, ok := p.rejections.Get(imageID)
-	if !ok || p.clk.Since(v.(Denial).At) >= awscache.ValidationTTL {
-		return Denial{}, false
+	if !ok || p.clk.Since(v.(Rejection).At) >= awscache.ValidationTTL {
+		return Rejection{}, false
 	}
-	return v.(Denial), true
+	return v.(Rejection), true
 }
 
-func (p *DefaultProvider) UnreadableSnapshot(imageID string) (time.Time, bool) {
-	v, ok := p.rejections.Get(unreadableSnapshotKey(imageID))
-	if !ok || p.clk.Since(v.(time.Time)) >= awscache.ValidationTTL {
-		return time.Time{}, false
+// UnauthorizedMessage names the denied call, and for ec2:CreateTags the tag-on-create permission the task needs.
+func UnauthorizedMessage(action string) string {
+	if action == actionCreateTags {
+		return fmt.Sprintf("Controller isn't authorized to call %s to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)", actionCreateTags)
 	}
-	return v.(time.Time), true
+	return fmt.Sprintf("Controller isn't authorized to call %s", action)
 }
 
 // describe stores the instance's Karpenter tasks and when it was checked. An UnauthorizedOperation is logged once

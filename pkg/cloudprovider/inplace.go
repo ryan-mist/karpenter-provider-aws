@@ -218,15 +218,10 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 
 // inPlaceNodeGate returns the first failed AMI or node gate, or "" when every gate passes.
 func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2NodeClass, inst *instance.Instance, target *v1.AMI, currentImageID string) (string, error) {
-	if _, ok := c.rootVolumeProvider.Unauthorized(target.ID); ok {
-		// EC2 just refused a real swap toward the AMI. The EC2NodeClass reports it on its next reconcile; until then,
+	if r, ok := c.rootVolumeProvider.Rejection(target.ID); ok {
+		// EC2 just refused a real call toward the AMI. The EC2NodeClass persists it on its next reconcile; until then,
 		// no other node is drained for a swap that would be refused the same way.
-		return string(v1.InPlaceUpgradeReasonUnauthorized), nil
-	}
-	if _, ok := c.rootVolumeProvider.UnreadableSnapshot(target.ID); ok {
-		// EC2 just failed a real swap toward the AMI because the account can't read its root snapshot. The
-		// EC2NodeClass persists it on its next reconcile.
-		return string(v1.InPlaceUpgradeReasonSnapshotNotReadable), nil
+		return string(r.Reason), nil
 	}
 	switch {
 	case target.InPlaceUpgrade == nil:

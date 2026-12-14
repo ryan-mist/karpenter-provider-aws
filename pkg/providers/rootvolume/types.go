@@ -21,6 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/samber/lo"
+
+	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 )
 
 // TokenTagKey tags every replace root volume task Karpenter creates with the SHA-256 of its operationID. EC2 does
@@ -106,12 +108,14 @@ func (t *Task) Detached() bool {
 	return t != nil && (t.State == TaskStateFailingDetached || t.State == ec2types.ReplaceRootVolumeTaskStateFailedDetached)
 }
 
-// Denial is a real CreateReplaceRootVolumeTask or DescribeReplaceRootVolumeTasks that EC2 refused with
-// UnauthorizedOperation.
-type Denial struct {
-	// Action is the action EC2 named as denied, such as ec2:CreateReplaceRootVolumeTask or ec2:CreateTags.
-	Action string
-	At     time.Time
+// Rejection is a real call EC2 refused in a way a retry can't fix, remembered so no other node is drained toward the
+// same refusal.
+type Rejection struct {
+	// Reason is the status.amis[].inPlaceUpgrade reason the refusal maps to.
+	Reason v1.InPlaceUpgradeReason
+	// Message is fixed per refusal, so a repeated one doesn't rewrite the status.
+	Message string
+	At      time.Time
 }
 
 // Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches what it reads.
@@ -119,20 +123,18 @@ type Provider interface {
 	// Replace replaces the instance's root volume from imageID for the operation. EC2's client token is the operation's
 	// Token, so a retry returns the operation's task in its current state instead of starting another; a failed one
 	// comes with a NodeRebootFailedError. The task carries tags plus the cluster tag and TokenTagKey. An EC2 rejection
-	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code. A denial is remembered for
-	// Unauthorized, and an unreadable root snapshot for UnreadableSnapshot. A terminated instance returns a NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the
+	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code. A denial or an unreadable root
+	// snapshot is remembered for Rejection. A terminated instance returns a NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the
 	// operation's task exists with another image or other tags, and IncorrectInstanceState are retryable, and make the
 	// next Latest describe the instance.
 	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)
 	// Latest returns the most recent task Karpenter created on the instance, or nil. The cache answers only when it
 	// read the instance at or after since, so a task another leader created since is found; an unfinished task is read
-	// again after a few seconds. While describe is denied it returns ErrDescribeDenied, and Unauthorized refuses
+	// again after a few seconds. While describe is denied it returns ErrDescribeDenied, and Rejection refuses
 	// every image for awscache.RootVolumeDescribeDeniedTTL.
 	Latest(ctx context.Context, instanceID string, since time.Time) (*Task, error)
-	// Unauthorized returns the denial Replace got toward imageID within the last awscache.ValidationTTL, if any, or
-	// a describe denial for any image within the last awscache.RootVolumeDescribeDeniedTTL.
-	Unauthorized(imageID string) (Denial, bool)
-	// UnreadableSnapshot returns when Replace toward imageID last failed with awserrors.SnapshotNotFoundErrorCode, if within the
-	// last awscache.ValidationTTL.
-	UnreadableSnapshot(imageID string) (time.Time, bool)
+	// Rejection returns what EC2 last refused toward imageID: a denied create or an unreadable root snapshot within
+	// the last awscache.ValidationTTL, or, for any image, a denied describe within the last
+	// awscache.RootVolumeDescribeDeniedTTL.
+	Rejection(imageID string) (Rejection, bool)
 }

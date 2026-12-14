@@ -241,8 +241,8 @@ var _ = Describe("In-place AMI drift", func() {
 		return out
 	}
 	denied := func(imageID string) bool {
-		_, ok := rootVolumes.Unauthorized(imageID)
-		return ok
+		r, ok := rootVolumes.Rejection(imageID)
+		return ok && r.Reason == v1.InPlaceUpgradeReasonUnauthorized
 	}
 	// refuseSwap has EC2 refuse a real swap toward the image, as a drift reboot of another node would see it.
 	refuseSwap := func(imageID string) {
@@ -1125,8 +1125,8 @@ var _ = Describe("In-place AMI drift", func() {
 		It("should record the action EC2 denied so other nodes aren't drained toward the AMI", func() {
 			awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "User is not authorized to perform: ec2:CreateTags on resource: arn"})
 			expectRebootFailed("UnauthorizedOperation")
-			d, _ := rootVolumes.Unauthorized(newStandardAMI)
-			Expect(d.Action).To(Equal("ec2:CreateTags"))
+			r, _ := rootVolumes.Rejection(newStandardAMI)
+			Expect(r.Message).To(ContainSubstring("ec2:CreateTags"))
 			// Another node drifting to the same AMI is replaced instead of drained.
 			other := nodeClaim.DeepCopy()
 			_ = other.StatusConditions().Clear(karpv1.ConditionTypeRebooting)
@@ -1135,7 +1135,7 @@ var _ = Describe("In-place AMI drift", func() {
 			expectFallback(string(v1.InPlaceUpgradeReasonUnauthorized))
 		})
 		It("should fail the reboot when EC2 can't read the target's root snapshot and replace other nodes drifting to the AMI", func() {
-			// An AMI shared with launch permission only: the dry run passes, the real call fails.
+			// An AMI shared with launch permission only: the real call fails.
 			awsEnv.EC2API.SetReplaceRootVolumeTaskSnapshotUnreadable(newStandardAMI)
 			drifting := nodeClaim.DeepCopy()
 			drainEvents()
@@ -1147,9 +1147,10 @@ var _ = Describe("In-place AMI drift", func() {
 			// The fallback event names the cause, since other nodes drifting to the AMI are replaced too.
 			Expect(drainEvents()).To(ConsistOf(And(ContainSubstring("InPlaceUpgradeFallback"), ContainSubstring(newStandardAMI),
 				ContainSubstring(fmt.Sprintf("SnapshotNotReadable (%s)", rootvolume.SnapshotNotReadableMessage)))))
-			at, ok := rootVolumes.UnreadableSnapshot(newStandardAMI)
+			r, ok := rootVolumes.Rejection(newStandardAMI)
 			Expect(ok).To(BeTrue())
-			Expect(at).To(Equal(clk.Now()))
+			Expect(r.Reason).To(Equal(v1.InPlaceUpgradeReasonSnapshotNotReadable))
+			Expect(r.At).To(Equal(clk.Now()))
 			Expect(denied(newStandardAMI)).To(BeFalse())
 			// Another node drifting to the same AMI is replaced instead of drained, before the EC2NodeClass reconciles.
 			_ = drifting.StatusConditions().Clear(karpv1.ConditionTypeRebooting)

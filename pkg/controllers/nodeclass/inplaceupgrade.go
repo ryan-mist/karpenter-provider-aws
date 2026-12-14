@@ -69,9 +69,6 @@ const (
 	inPlaceUpgradeMessageSnapshot    = "checking the root snapshot's permissions failed"
 )
 
-// actionCreateTags is the action EC2 names when the task can't be tagged on create.
-const actionCreateTags = "ec2:CreateTags"
-
 // snapshotsDeniedKey is the snapshot cache key holding when DescribeSnapshots was last denied.
 const snapshotsDeniedKey = "describe-snapshots-denied"
 
@@ -230,7 +227,11 @@ func (u *InPlaceUpgrade) checkSnapshotReadable(_ context.Context, s *inPlaceScop
 // learnedSnapshotNotReadable returns when a real swap toward the AMI last failed because its root snapshot isn't
 // readable: the root volume provider's memory, or the result persisted in status, whichever is later.
 func (u *InPlaceUpgrade) learnedSnapshotNotReadable(nodeClass *v1.EC2NodeClass, imageID string) (time.Time, bool) {
-	at, ok := u.rootVolumeProvider.UnreadableSnapshot(imageID)
+	var at time.Time
+	r, ok := u.rootVolumeProvider.Rejection(imageID)
+	if ok = ok && r.Reason == v1.InPlaceUpgradeReasonSnapshotNotReadable; ok {
+		at = r.At
+	}
 	for _, ami := range nodeClass.Status.AMIs {
 		if r := ami.InPlaceUpgrade; ami.ID == imageID && r != nil && r.Reason == v1.InPlaceUpgradeReasonSnapshotNotReadable &&
 			r.Message == rootvolume.SnapshotNotReadableMessage {
@@ -244,11 +245,11 @@ func snapshotNotReadableLearned() *v1.InPlaceUpgrade {
 	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable, Message: rootvolume.SnapshotNotReadableMessage}
 }
 
-// checkKnownRejection persists a denial EC2 returned for a real swap toward the AMI, or for describing tasks, while the
-// root volume provider remembers it. The AMI is supported again once it lapses, and the next real swap decides.
+// checkKnownRejection persists what EC2 refused for a real call toward the AMI while the root volume provider
+// remembers it. The AMI is supported again once it lapses, and the next real swap decides.
 func (u *InPlaceUpgrade) checkKnownRejection(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
-	if d, ok := u.rootVolumeProvider.Unauthorized(image.AmiID); ok {
-		return unauthorized(d.Action), false
+	if r, ok := u.rootVolumeProvider.Rejection(image.AmiID); ok {
+		return &v1.InPlaceUpgrade{Supported: false, Reason: r.Reason, Message: r.Message}, false
 	}
 	return nil, false
 }
@@ -259,19 +260,6 @@ func unsupported(reason v1.InPlaceUpgradeReason) *v1.InPlaceUpgrade {
 
 func unknown(message string) *v1.InPlaceUpgrade {
 	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnknown, Message: message}
-}
-
-func unauthorized(action string) *v1.InPlaceUpgrade {
-	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonUnauthorized, Message: unauthorizedMessage(action)}
-}
-
-// unauthorizedMessage names the denied call, and for ec2:CreateTags the tag-on-create permission the task needs. It is
-// fixed per action, so a repeated denial doesn't rewrite the status.
-func unauthorizedMessage(action string) string {
-	if action == actionCreateTags {
-		return fmt.Sprintf("Controller isn't authorized to call %s to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)", actionCreateTags)
-	}
-	return fmt.Sprintf("Controller isn't authorized to call %s", action)
 }
 
 func (u *InPlaceUpgrade) apply(nodeClass *v1.EC2NodeClass, results map[string]*v1.InPlaceUpgrade) {
