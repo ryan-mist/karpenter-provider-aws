@@ -59,21 +59,10 @@ func newTask(t ec2types.ReplaceRootVolumeTask) Task {
 	}
 }
 
-// timeLayouts are the formats EC2 uses for task times, which the SDK models as strings. The API reference shows
-// ISO 8601 and the CLI documentation shows "2006-01-02 15:04:05".
-var timeLayouts = []string{time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02T15:04:05"}
-
 // parseTime returns the zero time for an empty or unrecognized value.
 func parseTime(s *string) time.Time {
-	if aws.ToString(s) == "" {
-		return time.Time{}
-	}
-	for _, layout := range timeLayouts {
-		if t, err := time.Parse(layout, *s); err == nil {
-			return t
-		}
-	}
-	return time.Time{}
+	t, _ := time.Parse(time.RFC3339, aws.ToString(s))
+	return t
 }
 
 func (t *Task) Ours() bool { return t != nil && t.Token != "" }

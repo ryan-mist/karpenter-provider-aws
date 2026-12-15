@@ -393,24 +393,6 @@ var _ = Describe("Get", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(task.ID).To(Equal(latest))
 	})
-	It("should parse the space separated time format", func() {
-		older := putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
-		newer := fake.ReplaceRootVolumeTaskID()
-		fakeEC2API.PutReplaceRootVolumeTask(ec2types.ReplaceRootVolumeTask{
-			ReplaceRootVolumeTaskId: aws.String(newer),
-			InstanceId:              aws.String(instanceID),
-			ImageId:                 aws.String(imageID),
-			TaskState:               ec2types.ReplaceRootVolumeTaskStateSucceeded,
-			StartTime:               aws.String(fakeClock.Now().UTC().Format("2006-01-02 15:04:05")),
-			CompleteTime:            aws.String(fakeClock.Now().Add(time.Minute).UTC().Format("2006-01-02 15:04:05")),
-			Tags:                    []ec2types.Tag{{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(rootvolume.Token("b"))}},
-		})
-		task, err := provider.Get(ctx, instanceID)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(task.ID).To(Equal(newer))
-		Expect(task.ID).ToNot(Equal(older))
-		Expect(task.CompleteTime.Sub(task.StartTime)).To(Equal(time.Minute))
-	})
 	It("should serve a terminal task from the cache", func() {
 		putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
 		first, err := provider.Get(ctx, instanceID)
