@@ -27,6 +27,11 @@ import (
 // not return a task's client token, so the tag is how Karpenter recognizes its own tasks.
 const TokenTagKey = "karpenter.k8s.aws/replace-root-volume-token" //nolint:gosec // a tag key, not a credential
 
+// TaskStateFailingDetached is a task that is failing after EC2 detached the original root volume, a state the SDK
+// enum doesn't declare (https://github.com/aws/aws-sdk-go-v2/issues/3691). EC2 takes about 30 minutes to mark it
+// failed, and the instance is unreachable from this state until it does.
+const TaskStateFailingDetached = ec2types.ReplaceRootVolumeTaskState("failing-detached")
+
 // Task is a replace root volume task on an instance.
 type Task struct {
 	ID         string
@@ -70,13 +75,6 @@ func parseTime(s *string) time.Time {
 	}
 	return time.Time{}
 }
-
-// EC2 task states the SDK enum doesn't declare (https://github.com/aws/aws-sdk-go-v2/issues/3691).
-const (
-	// TaskStateFailingDetached is a task that is failing after EC2 detached the original root volume. EC2 takes about
-	// 30 minutes to mark it failed, and the instance is unreachable from this state until it does.
-	TaskStateFailingDetached = ec2types.ReplaceRootVolumeTaskState("failing-detached")
-)
 
 func (t *Task) Ours() bool { return t != nil && t.Token != "" }
 
