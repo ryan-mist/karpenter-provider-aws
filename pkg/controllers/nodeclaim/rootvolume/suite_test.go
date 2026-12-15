@@ -123,24 +123,17 @@ var _ = Describe("InScope", func() {
 		Entry("failed", conditionFalse, karpv1.RebootReasonFailed),
 		Entry("other", conditionFalse, "SomethingElse"),
 	)
-	It("should exclude a NodeClaim that never rebooted", func() {
-		Expect(rootvolume.InScope(withConditions(nodeClaim, nil, "", now))).To(BeFalse())
-	})
-	It("should exclude a NodeClaim that is not launched", func() {
-		withConditions(nodeClaim, conditionTrue, karpv1.RebootReasonIssued, now)
-		nodeClaim.Status.Conditions[0].Status = metav1.ConditionFalse
-		Expect(rootvolume.InScope(nodeClaim)).To(BeFalse())
-	})
-	It("should exclude a NodeClaim without a provider ID", func() {
-		withConditions(nodeClaim, conditionTrue, karpv1.RebootReasonIssued, now)
-		nodeClaim.Status.ProviderID = ""
-		Expect(rootvolume.InScope(nodeClaim)).To(BeFalse())
-	})
-	It("should exclude a deleting NodeClaim", func() {
-		withConditions(nodeClaim, conditionTrue, karpv1.RebootReasonIssued, now)
-		nodeClaim.DeletionTimestamp = lo.ToPtr(metav1.NewTime(now))
-		Expect(rootvolume.InScope(nodeClaim)).To(BeFalse())
-	})
+	DescribeTable("should exclude a NodeClaim out of scope",
+		func(rebooting *metav1.ConditionStatus, mutate func(*karpv1.NodeClaim)) {
+			withConditions(nodeClaim, rebooting, karpv1.RebootReasonIssued, now)
+			mutate(nodeClaim)
+			Expect(rootvolume.InScope(nodeClaim)).To(BeFalse())
+		},
+		Entry("that never rebooted", nil, func(*karpv1.NodeClaim) {}),
+		Entry("that is not launched", conditionTrue, func(nc *karpv1.NodeClaim) { nc.Status.Conditions[0].Status = metav1.ConditionFalse }),
+		Entry("without a provider ID", conditionTrue, func(nc *karpv1.NodeClaim) { nc.Status.ProviderID = "" }),
+		Entry("that is deleting", conditionTrue, func(nc *karpv1.NodeClaim) { nc.DeletionTimestamp = lo.ToPtr(metav1.NewTime(now)) }),
+	)
 })
 
 var _ = Describe("Controller", func() {
