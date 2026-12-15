@@ -108,19 +108,6 @@ var _ = Describe("DescribeReplaceRootVolumeTasks Batcher", func() {
 		Expect(outputs[1].ReplaceRootVolumeTasks).To(HaveLen(1))
 		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Len()).To(Equal(2))
 	})
-	It("should return the error to every caller when a page fails", func() {
-		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
-		var wg sync.WaitGroup
-		for _, id := range []string{"i-1", "i-2"} {
-			wg.Go(func() {
-				defer GinkgoRecover()
-				out, err := b.DescribeReplaceRootVolumeTasks(ctx, byInstance(id))
-				Expect(err).To(HaveOccurred())
-				Expect(out).To(BeNil())
-			})
-		}
-		wg.Wait()
-	})
 	It("should fail only the caller whose instance ID EC2 can't decode", func() {
 		// The bad ID shares a chunk with 199 good ones and the next chunks hold the rest.
 		instanceIDs := lo.Times(450, func(i int) string { return fmt.Sprintf("i-%d", i) })
@@ -151,17 +138,19 @@ var _ = Describe("DescribeReplaceRootVolumeTasks Batcher", func() {
 		})
 		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeNumerically("<=", 10+200))
 	})
-	It("should not describe instances one at a time when the call is throttled", func() {
+	It("should return the error to every caller, without describing instances one at a time, when the call is throttled", func() {
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Error.Set(&smithy.GenericAPIError{Code: "RequestLimitExceeded"})
 		instanceIDs := []string{"i-1", "i-2", "i-3"}
 		errs := make([]error, len(instanceIDs))
+		outputs := make([]*ec2.DescribeReplaceRootVolumeTasksOutput, len(instanceIDs))
 		var wg sync.WaitGroup
 		for i, id := range instanceIDs {
-			wg.Go(func() { _, errs[i] = b.DescribeReplaceRootVolumeTasks(ctx, byInstance(id)) })
+			wg.Go(func() { outputs[i], errs[i] = b.DescribeReplaceRootVolumeTasks(ctx, byInstance(id)) })
 		}
 		wg.Wait()
-		for _, err := range errs {
-			Expect(err).To(HaveOccurred())
+		for i := range instanceIDs {
+			Expect(errs[i]).To(HaveOccurred())
+			Expect(outputs[i]).To(BeNil())
 		}
 		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(1))
 	})
@@ -179,18 +168,4 @@ var _ = Describe("DescribeReplaceRootVolumeTasks Batcher", func() {
 			Filters: []ec2types.Filter{{Name: aws.String("task-state"), Values: []string{"pending"}}},
 		}),
 	)
-	It("should batch more instances than fit in one call across several calls", func() {
-		instanceIDs := lo.Times(450, func(i int) string { return fmt.Sprintf("i-%d", i) })
-		for _, id := range instanceIDs {
-			fakeEC2API.PutReplaceRootVolumeTask(task(id))
-		}
-		outputs := describeConcurrently(instanceIDs)
-		for i := range instanceIDs {
-			Expect(outputs[i].ReplaceRootVolumeTasks).To(HaveLen(1))
-		}
-		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.Len()).To(BeNumerically(">=", 2))
-		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.CalledWithInput.ForEach(func(call *ec2.DescribeReplaceRootVolumeTasksInput) {
-			Expect(len(call.Filters[0].Values)).To(BeNumerically("<=", 200))
-		})
-	})
 })
