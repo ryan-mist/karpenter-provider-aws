@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/api/errors"
 
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -271,13 +272,16 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	case t.Of(operationID):
 		return nil
 	}
-	nodeClass, err := c.resolveNodePoolNodeClass(ctx, nodeClaim)
+	nodeClass, err := c.resolveNodeClassFromNodeClaim(ctx, nodeClaim)
 	switch {
-	case err != nil:
-		return err
-	case nodeClass == nil:
-		// The NodePool or EC2NodeClass is gone or terminating, so drift can't be evaluated. The drained node is replaced.
+	case errors.IsNotFound(err):
+		// The EC2NodeClass is gone or terminating, so drift can't be evaluated. The drained node is replaced.
+		if err := c.publishNodeClassNotFound(ctx, nodeClaim); err != nil {
+			return err
+		}
 		return rebootFailed(InPlaceGateNodeClassNotFound, nil)
+	case err != nil:
+		return fmt.Errorf("resolving nodeclass, %w", err)
 	case replacesRootVolume(ctx, nodeClass):
 		return c.replaceRootVolume(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
 	}

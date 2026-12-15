@@ -316,6 +316,7 @@ var _ = Describe("In-place AMI drift", func() {
 					v1.AnnotationEC2NodeClassHashVersion: v1.EC2NodeClassHashVersion,
 				},
 			},
+			Spec: karpv1.NodeClaimSpec{NodeClassRef: nodePool.Spec.Template.Spec.NodeClassRef},
 			Status: karpv1.NodeClaimStatus{
 				ProviderID: fake.ProviderID(aws.ToString(instance.InstanceId)),
 				ImageID:    oldStandardAMI,
@@ -335,6 +336,34 @@ var _ = Describe("In-place AMI drift", func() {
 			expectNoTaskReads()
 			Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 			Expect(fakeRecorder.Events).ToNot(Receive())
+		})
+		DescribeTable("should report an EC2NodeClass that can't be resolved on the NodePool, without drift",
+			func(remove func()) {
+				apply()
+				remove()
+				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
+				Expect(drainEvents()).To(ConsistOf(And(ContainSubstring("Warning"), ContainSubstring("Failed resolving NodeClass"))))
+			},
+			Entry("deleted", func() { ExpectDeleted(ctx, env.Client, nodeClass) }),
+			Entry("terminating", func() { ExpectDeletionTimestampSet(ctx, env.Client, nodeClass) }),
+		)
+		It("should report no drift and no event when the EC2NodeClass and the NodePool are gone", func() {
+			apply()
+			ExpectDeleted(ctx, env.Client, nodeClass, nodePool)
+			Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
+			Expect(drainEvents()).To(BeEmpty())
+		})
+		It("should judge drift against the NodeClaim's EC2NodeClass, not the NodePool's", func() {
+			apply()
+			other := test.EC2NodeClass()
+			other.Status = *nodeClass.Status.DeepCopy()
+			other.Status.AMIs = []v1.AMI{{ID: oldStandardAMI, Requirements: standardReqs}}
+			ExpectApplied(ctx, env.Client, other)
+			nodePool.Spec.Template.Spec.NodeClassRef.Name = other.Name
+			ExpectApplied(ctx, env.Client, nodePool)
+			useInstanceType("m5.large", newStandardAMI)
+			syncInstance()
+			Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 		})
 		It("should replace AMI drift when amiDriftAction is unset", func() {
 			nodeClass.Spec.AMIDriftAction = nil
@@ -964,6 +993,7 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(err.Error()).To(ContainSubstring(cloudprovider.InPlaceGateNodeClassNotFound))
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 			Expect(creates()).To(BeEmpty())
+			Expect(drainEvents()).To(ContainElement(ContainSubstring("Failed resolving NodeClass")))
 		})
 		It("should fail a reissued reboot when this operation's task failed", func() {
 			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, token))

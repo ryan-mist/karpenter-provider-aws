@@ -335,9 +335,13 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 // Karpenter started is unconfirmed it returns a DriftOperationInProgressError, so core neither reboots again nor clears
 // drift. A succeeded task counts as the node's image before status.imageID catches up, under either action.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
-	nodeClass, err := c.resolveNodePoolNodeClass(ctx, nodeClaim)
-	if err != nil || nodeClass == nil {
-		return cloudprovider.NotDrifted, err
+	nodeClass, err := c.resolveNodeClassFromNodeClaim(ctx, nodeClaim)
+	if errors.IsNotFound(err) {
+		// We can't determine the drift status for the NodeClaim if we can no longer resolve the NodeClass
+		return cloudprovider.NotDrifted, c.publishNodeClassNotFound(ctx, nodeClaim)
+	}
+	if err != nil {
+		return cloudprovider.DriftStatus{}, fmt.Errorf("resolving nodeclass, %w", err)
 	}
 	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
 	switch {
@@ -568,31 +572,19 @@ func (c *CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 	}
 }
 
-// resolveNodePoolNodeClass returns the EC2NodeClass the NodeClaim's NodePool references. It returns nil, not an error,
-// when the NodePool or EC2NodeClass is gone or terminating, which drift treats as not drifted.
-func (c *CloudProvider) resolveNodePoolNodeClass(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*v1.EC2NodeClass, error) {
-	// Not needed when GetInstanceTypes removes nodepool dependency
+// publishNodeClassNotFound reports a NodeClaim whose EC2NodeClass is gone or terminating on its NodePool, as drift
+// always has. A missing NodePool gets no event.
+func (c *CloudProvider) publishNodeClassNotFound(ctx context.Context, nodeClaim *karpv1.NodeClaim) error {
 	nodePoolName, ok := nodeClaim.Labels[karpv1.NodePoolLabelKey]
 	if !ok {
-		return nil, nil
+		return nil
 	}
 	nodePool := &karpv1.NodePool{}
 	if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: nodePoolName}, nodePool); err != nil {
-		return nil, client.IgnoreNotFound(err)
+		return client.IgnoreNotFound(err)
 	}
-	if nodePool.Spec.Template.Spec.NodeClassRef == nil {
-		return nil, nil
-	}
-	nodeClass, err := c.resolveNodeClassFromNodePool(ctx, nodePool)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			// We can't determine the drift status for the NodeClaim if we can no longer resolve the NodeClass
-			c.recorder.Publish(cloudproviderevents.NodePoolFailedToResolveNodeClass(nodePool))
-			return nil, nil
-		}
-		return nil, fmt.Errorf("resolving nodeclass, %w", err)
-	}
-	return nodeClass, nil
+	c.recorder.Publish(cloudproviderevents.NodePoolFailedToResolveNodeClass(nodePool))
+	return nil
 }
 
 func (c *CloudProvider) resolveNodeClassFromNodeClaim(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*v1.EC2NodeClass, error) {
