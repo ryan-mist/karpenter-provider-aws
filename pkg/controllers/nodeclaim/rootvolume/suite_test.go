@@ -371,16 +371,6 @@ var _ = Describe("Controller", func() {
 			Entry("failing-detached, before EC2 fails it", rootvolumeprovider.TaskStateFailingDetached),
 			Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached),
 		)
-		DescribeTable("should leave a detached task from an earlier reboot alone",
-			func(state ec2types.ReplaceRootVolumeTaskState) {
-				apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
-				putTask(targetImageID, token, state)
-				ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
-				Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
-			},
-			Entry("failing-detached", rootvolumeprovider.TaskStateFailingDetached),
-			Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached),
-		)
 		It("should keep polling a failing task that still has its root volume attached", func() {
 			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now().Add(-10*time.Minute))
 			putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateFailing)

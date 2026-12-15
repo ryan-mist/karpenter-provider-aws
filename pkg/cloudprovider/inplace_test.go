@@ -200,7 +200,7 @@ var _ = Describe("In-place AMI drift", func() {
 		Expect(corecloudprovider.IsDriftOperationInProgressError(err)).To(BeFalse(), err.Error())
 		Expect(err.Error()).To(ContainSubstring(substr))
 	}
-	// task returns a task that started a minute before the spec, and so before any Rebooting condition the spec sets.
+	// task returns a task that started a minute before the spec.
 	task := func(imageID string, state ec2types.ReplaceRootVolumeTaskState, token string) *rootvolume.Task {
 		return &rootvolume.Task{
 			ID:           "replacevol-" + coretest.RandomName(),
@@ -664,11 +664,11 @@ var _ = Describe("In-place AMI drift", func() {
 				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "earlier"))
 				expectInProgress("waiting for its root volume replacement outcome")
 			})
-			It("should confirm this reboot's succeeded task while still rebooting", func() {
+			It("should confirm this reboot's succeeded task once the reboot ends", func() {
 				setRebooting(karpv1.RebootReasonIssued, metav1.ConditionTrue)
-				t := task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token")
-				t.StartTime = time.Now().Add(time.Minute)
-				addTask(t)
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateSucceeded, "token"))
+				expectInProgress("waiting for its root volume replacement outcome")
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
 				Expect(driftStatus()).To(Equal(corecloudprovider.NotDrifted))
 			})
 			It("should return an error while the task is still running after the reboot ended", func() {

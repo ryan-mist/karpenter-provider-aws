@@ -18,7 +18,6 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
-	"time"
 
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -51,19 +50,12 @@ const (
 
 const rootVolumeReplacementOperationPrefix = "replacing root volume"
 
-// rootVolumeTask is the instance's latest Karpenter task, read for NodeClaims in rootvolume.LookupSince's scope.
+// rootVolumeTask is the instance's latest Karpenter task, read for NodeClaims that have rebooted.
 type rootVolumeTask struct {
 	// task is the latest task, or nil when there is none or the NodeClaim is out of scope
 	task      *rootvolume.Task
 	inScope   bool
 	rebooting bool
-	since     time.Time
-}
-
-// ofThisReboot reports whether the task was created during the reboot in progress. EC2 and Karpenter clocks may
-// disagree by a few seconds, which can only make this reboot's task look older, so the answer waits instead.
-func (r rootVolumeTask) ofThisReboot() bool {
-	return r.rebooting && r.task != nil && !r.task.StartTime.Before(r.since)
 }
 
 // replacesRootVolume reports whether AMI drift on the EC2NodeClass is resolved in place. amiDriftAction
@@ -78,10 +70,11 @@ func taskInProgressError(task *rootvolume.Task) error {
 	return cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State))
 }
 
-// lookupRootVolumeTask reads the instance's latest Karpenter task when the NodeClaim is in rootvolume.LookupSince's scope.
+// lookupRootVolumeTask reads the instance's latest Karpenter task when the NodeClaim has rebooted.
 func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *karpv1.NodeClaim) (rootVolumeTask, error) {
-	since, ok := rootvolume.LookupSince(nodeClaim)
-	if !ok {
+	// Only a drift reboot creates a task, so a NodeClaim that never rebooted has none and EC2 isn't asked.
+	cond := nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting)
+	if cond == nil {
 		return rootVolumeTask{}, nil
 	}
 	instanceID, err := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
@@ -92,12 +85,7 @@ func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *kar
 	if err != nil {
 		return rootVolumeTask{}, fmt.Errorf("getting root volume replacement task, %w", err)
 	}
-	return rootVolumeTask{
-		task:      task,
-		inScope:   true,
-		rebooting: nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue(),
-		since:     since,
-	}, nil
+	return rootVolumeTask{task: task, inScope: true, rebooting: cond.IsTrue()}, nil
 }
 
 // image returns the image the node runs and whether Karpenter's latest swap on it failed. It is checked before any
@@ -110,9 +98,9 @@ func (r rootVolumeTask) image(nodeClaim *karpv1.NodeClaim, reboot bool) (string,
 	if r.task != nil && !r.task.Terminal() {
 		return "", false, taskInProgressError(r.task)
 	}
-	if !reboot && r.rebooting && !r.ofThisReboot() {
-		// The reboot may be swapping the root volume and not have created its task yet. Its outcome is only known
-		// once this reboot's task finishes, or the reboot ends.
+	if !reboot && r.rebooting {
+		// The latest task may predate this reboot, which may still be creating its own. The outcome is known once the
+		// reboot ends, and core doesn't disrupt a rebooting node meanwhile.
 		return "", false, cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("node is rebooting, waiting for its root volume replacement outcome"))
 	}
 	return imageAfter(nodeClaim.Status.ImageID, r.task), r.task != nil && r.task.Failed(), nil

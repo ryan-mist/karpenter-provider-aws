@@ -80,7 +80,6 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 		log.FromContext(ctx).Error(err, "failed parsing instance id")
 		return reconcile.Result{}, nil
 	}
-	since, _ := rootvolume.LookupSince(nodeClaim)
 	task, err := c.task(ctx, id)
 	if err != nil {
 		// While describe is denied nothing can be learned from the task, and drift replaces the node instead.
@@ -89,7 +88,7 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	if task == nil {
 		return reconcile.Result{}, nil
 	}
-	if detachedThisReboot(nodeClaim, task, since) {
+	if detachedWhileRebooting(nodeClaim, task) {
 		return reconcile.Result{}, c.failReboot(ctx, nodeClaim, task)
 	}
 	if !task.Terminal() {
@@ -119,11 +118,10 @@ func (c *Controller) task(ctx context.Context, id string) (*rootvolume.Task, err
 	return c.provider.Get(ctx, id, rootvolume.SkipCache)
 }
 
-// detachedThisReboot reports whether the reboot in progress created the task and it detached the root volume.
-func detachedThisReboot(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task, since time.Time) bool {
-	return task.Detached() &&
-		nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue() &&
-		!task.StartTime.Before(since)
+// detachedWhileRebooting reports whether the task detached the root volume during a reboot. A detached root ends the
+// NodeClaim, so the task is this reboot's.
+func detachedWhileRebooting(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task) bool {
+	return task.Detached() && nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue()
 }
 
 // failReboot deletes the NodeClaim, as the reboot lifecycle does when a reboot fails, bounding its termination by the
@@ -159,12 +157,11 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Complete(reconcile.AsReconciler(m.GetClient(), c))
 }
 
-// InScope returns whether the NodeClaim is launched, not deleting, and in rootvolume.LookupSince's scope. Any reboot
-// reason qualifies, since the reboot lifecycle doesn't record which kind of reboot it ran.
+// InScope returns whether the NodeClaim is launched, not deleting, and has rebooted, as only a drift reboot creates a
+// task. Any reboot reason qualifies, because the reboot lifecycle doesn't record which kind of reboot it ran.
 func InScope(nc *karpv1.NodeClaim) bool {
 	if !nc.DeletionTimestamp.IsZero() || nc.Status.ProviderID == "" || !nc.StatusConditions().Get(karpv1.ConditionTypeLaunched).IsTrue() {
 		return false
 	}
-	_, ok := rootvolume.LookupSince(nc)
-	return ok
+	return nc.StatusConditions().Get(karpv1.ConditionTypeRebooting) != nil
 }
