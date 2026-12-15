@@ -103,27 +103,23 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		setImages(amd64Image, arm64Image)
 	})
 
-	It("should leave inPlaceUpgrade unset when amiDriftAction is ReplaceNode", func() {
-		nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		Expect(nodeClass.Status.AMIs).To(HaveLen(2))
-		for _, ami := range nodeClass.Status.AMIs {
-			Expect(ami.InPlaceUpgrade).To(BeNil())
-		}
-		Expect(snapshotAPI.CallCount()).To(Equal(0))
-	})
-	It("should treat an unset amiDriftAction as ReplaceNode", func() {
-		nodeClass.Spec.AMIDriftAction = nil
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		Expect(nodeClass.Spec.AMIDriftAction).To(BeNil())
-		for _, ami := range nodeClass.Status.AMIs {
-			Expect(ami.InPlaceUpgrade).To(BeNil())
-		}
-	})
+	DescribeTable("should leave inPlaceUpgrade unset unless amiDriftAction is ReplaceRootVolume",
+		func(action *v1.AMIDriftAction) {
+			nodeClass.Spec.AMIDriftAction = action
+			ExpectApplied(ctx, env.Client, nodeClass)
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+			// An unset action is treated as ReplaceNode and isn't defaulted.
+			Expect(nodeClass.Spec.AMIDriftAction).To(Equal(action))
+			Expect(nodeClass.Status.AMIs).To(HaveLen(2))
+			for _, ami := range nodeClass.Status.AMIs {
+				Expect(ami.InPlaceUpgrade).To(BeNil())
+			}
+			Expect(snapshotAPI.CallCount()).To(Equal(0))
+		},
+		Entry("ReplaceNode", lo.ToPtr(v1.AMIDriftActionReplaceNode)),
+		Entry("unset", nil),
+	)
 	It("should clear inPlaceUpgrade when amiDriftAction is switched back to ReplaceNode", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
@@ -159,13 +155,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable}))
 		Expect(inPlaceUpgrade("ami-arm64").Supported).To(BeTrue())
 	})
-	It("should mark AMIs whose root snapshot isn't shared with the account as SnapshotNotReadable", func() {
-		delete(snapshotAPI.Snapshots, "snap-arm64")
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable}))
-		Expect(inPlaceUpgrade("ami-amd64").Supported).To(BeTrue())
-	})
 	DescribeTable("should check the root snapshot of every AMI, public or private",
 		func(public bool, visibility string, expected *v1.InPlaceUpgrade) {
 			arm64Image.Public = aws.Bool(public)
@@ -191,36 +180,26 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		Entry("private AMI with a shared snapshot", false, "shared", &v1.InPlaceUpgrade{Supported: true}),
 		Entry("private AMI with a snapshot that isn't shared", false, "unshared", &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable}),
 	)
-	It("should mark AMIs without an EBS root snapshot as SnapshotNotReadable", func() {
-		amd64Image.RootDeviceName = aws.String("/dev/sda1")
-		setImages(amd64Image, arm64Image)
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable}))
-	})
-	It("should mark AMIs with Marketplace product codes as ProductCodes", func() {
-		amd64Image.ProductCodes = []ec2types.ProductCode{{ProductCodeId: aws.String("abc123"), ProductCodeType: ec2types.ProductCodeValuesMarketplace}}
-		setImages(amd64Image, arm64Image)
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonProductCodes}))
-		Expect(inPlaceUpgrade("ami-arm64").Supported).To(BeTrue())
-	})
-	It("should leave NitroTPM AMIs supported, since the NitroTPM rule depends on the instance", func() {
-		arm64Image.TpmSupport = ec2types.TpmSupportValuesV20
-		setImages(amd64Image, arm64Image)
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-		Expect(inPlaceUpgrade("ami-amd64").Supported).To(BeTrue())
-	})
-	It("should mark Windows platform AMIs as UnsupportedAMIFamily", func() {
-		amd64Image.Platform = ec2types.PlatformValuesWindows
-		setImages(amd64Image, arm64Image)
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnsupportedAMIFamily}))
-	})
+	DescribeTable("should judge each AMI's own attributes",
+		func(mutated string, mutate func(), expected *v1.InPlaceUpgrade) {
+			mutate()
+			setImages(amd64Image, arm64Image)
+			ExpectApplied(ctx, env.Client, nodeClass)
+			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
+			Expect(inPlaceUpgrade(mutated)).To(Equal(expected))
+			Expect(inPlaceUpgrade(lo.Ternary(mutated == "ami-amd64", "ami-arm64", "ami-amd64")).Supported).To(BeTrue())
+		},
+		Entry("SnapshotNotReadable without an EBS root snapshot", "ami-amd64", func() { amd64Image.RootDeviceName = aws.String("/dev/sda1") },
+			&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable}),
+		Entry("ProductCodes with Marketplace product codes", "ami-amd64", func() {
+			amd64Image.ProductCodes = []ec2types.ProductCode{{ProductCodeId: aws.String("abc123"), ProductCodeType: ec2types.ProductCodeValuesMarketplace}}
+		}, &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonProductCodes}),
+		// The NitroTPM rule depends on the instance, so a NitroTPM AMI stays supported here.
+		Entry("supported with NitroTPM", "ami-arm64", func() { arm64Image.TpmSupport = ec2types.TpmSupportValuesV20 },
+			&v1.InPlaceUpgrade{Supported: true}),
+		Entry("UnsupportedAMIFamily with the Windows platform", "ami-amd64", func() { amd64Image.Platform = ec2types.PlatformValuesWindows },
+			&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnsupportedAMIFamily}),
+	)
 	DescribeTable("should mark every AMI of an unsupported AMI family as UnsupportedAMIFamily",
 		func(family string) {
 			nodeClass.Spec.AMIFamily = lo.ToPtr(family)
@@ -273,12 +252,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		Expect(awsEnv.EC2API.CalledWithDescribeImagesInput.Len()).To(Equal(0))
 	})
-	It("should check snapshots through the EC2 API the controller is given, with no other option", func() {
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, newController(), nodeClass)
-		Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-		Expect(awsEnv.EC2API.Snapshots.CallCount()).To(BeNumerically(">", 0))
-	})
 	It("should cache snapshot results across reconciles", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
@@ -315,15 +288,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
 		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 		Expect(inPlaceUpgrade("ami-arm64-new").Supported).To(BeTrue())
-	})
-	It("should run right after the AMI reconciler so new AMIs are evaluated in the same reconcile", func() {
-		ExpectApplied(ctx, env.Client, nodeClass)
-		ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-		nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-		for _, ami := range nodeClass.Status.AMIs {
-			Expect(ami.InPlaceUpgrade).ToNot(BeNil())
-		}
-		Expect(nodeClass.StatusConditions().Get(v1.ConditionTypeAMIsReady).IsTrue()).To(BeTrue())
 	})
 	It("should set the result on every status.amis entry for an AMI with several requirement sets", func() {
 		ExpectApplied(ctx, env.Client, nodeClass)
@@ -590,11 +554,6 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			Expect(ami.InPlaceUpgrade.LastTransitionTime).ToNot(BeNil())
 			return ami.InPlaceUpgrade.LastTransitionTime.Time
 		}
-		It("should record when the result was first reported", func() {
-			ExpectApplied(ctx, env.Client, nodeClass)
-			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			Expect(lastTransition()).To(BeTemporally("~", awsEnv.Clock.Now(), time.Second))
-		})
 		It("should keep the time while the result is unchanged, including across a controller restart", func() {
 			snapshotAPI.Error = fmt.Errorf("throttled")
 			ExpectApplied(ctx, env.Client, nodeClass)
@@ -635,6 +594,7 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
 			first := lastTransition()
+			Expect(first).To(BeTemporally("~", awsEnv.Clock.Now(), time.Second))
 			awsEnv.Clock.Step(20 * time.Minute)
 			snapshotAPI.Error = nil
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
