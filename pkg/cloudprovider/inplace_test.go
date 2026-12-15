@@ -462,6 +462,12 @@ var _ = Describe("In-place AMI drift", func() {
 			apply()
 			expectFallback(cloudprovider.InPlaceGateNoTargetAMI)
 		})
+		It("should report AMI drift when no AMI is compatible, even with another drift reason", func() {
+			nodeClass.Status.AMIs = lo.Filter(nodeClass.Status.AMIs, func(a v1.AMI, _ int) bool { return a.ID == newArmAMI })
+			instance.SubnetId = aws.String(fake.SubnetID())
+			apply()
+			expectFallback(cloudprovider.InPlaceGateNoTargetAMI)
+		})
 		It("should dedupe the fallback event", func() {
 			target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonSnapshotNotReadable}
 			apply()

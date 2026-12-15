@@ -29,7 +29,6 @@ import (
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
-	"github.com/aws/karpenter-provider-aws/pkg/providers/instance"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
@@ -117,8 +116,10 @@ func imageAfter(current string, task *rootvolume.Task) string {
 
 // inPlaceEvaluation is the outcome of evaluating a NodeClaim on a ReplaceRootVolume EC2NodeClass.
 type inPlaceEvaluation struct {
-	// reasons holds every drift reason, with AMIDrift last. It is empty when the NodeClaim has not drifted.
-	reasons []cloudprovider.DriftReason
+	// reason is the drift reason to report, other than AMIDrift when there is one. It is empty when not drifted.
+	reason cloudprovider.DriftReason
+	// amiDrifted reports whether the AMI drifted, alone or with reason
+	amiDrifted bool
 	// target is the AMI a new node of the instance type would launch with, or nil when none is compatible
 	target *v1.AMI
 	// gate names the check that rules out an in-place replacement. It is empty when the node can move in place.
@@ -133,8 +134,14 @@ func (e inPlaceEvaluation) cause() string {
 	return fmt.Sprintf("%s (%s)", e.gate, e.target.InPlaceUpgrade.Message)
 }
 
-func (e inPlaceEvaluation) amiOnly() bool {
-	return len(e.reasons) == 1 && e.reasons[0] == AMIDrift
+// withImage returns the NodeClaim as if it ran imageID.
+func withImage(nodeClaim *karpv1.NodeClaim, imageID string) *karpv1.NodeClaim {
+	if nodeClaim.Status.ImageID == imageID {
+		return nodeClaim
+	}
+	nodeClaim = nodeClaim.DeepCopy()
+	nodeClaim.Status.ImageID = imageID
+	return nodeClaim
 }
 
 func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) (cloudprovider.DriftStatus, error) {
@@ -142,7 +149,7 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 	if err != nil {
 		return cloudprovider.DriftStatus{}, err
 	}
-	if len(e.reasons) == 0 {
+	if e.reason == "" {
 		return cloudprovider.NotDrifted, nil
 	}
 	switch e.gate {
@@ -152,13 +159,13 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 		// The EC2NodeClass controller retries the checks and reports ChecksIncomplete after its grace period.
 		return cloudprovider.DriftStatus{}, fmt.Errorf("in-place upgrade checks for ami %s couldn't complete (%s)", e.target.ID, e.target.InPlaceUpgrade.Message)
 	}
-	if lo.Contains(e.reasons, AMIDrift) {
+	if e.amiDrifted {
 		c.recorder.Publish(cloudproviderevents.NodeClaimInPlaceUpgradeFallback(nodeClaim, lo.FromPtr(e.target).ID, e.cause()))
 	}
-	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: e.reasons[0]}, nil
+	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: e.reason}, nil
 }
 
-// evaluateInPlace returns every drift reason and, when AMI drift is the only one, the first in-place gate that fails.
+// evaluateInPlace returns the drift reason and, when AMI drift is the only drift, the first in-place gate that fails.
 // It makes no uncached EC2 calls. A *DriftOperationInProgressError means a swap Karpenter started is unconfirmed; a
 // plain error means the answer has to wait (a read failed, the checks haven't run, a zonal shift). Callers answer
 // detached tasks and this operation's own task first. reboot is set from Reboot, where the NodeClaim is rebooting.
@@ -167,23 +174,29 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 	if err != nil {
 		return inPlaceEvaluation{}, err
 	}
-	reasons, target, err := c.driftReasons(ctx, nodeClaim, nodeClass, imageID, true)
-	if err != nil {
+	nodeClaim = withImage(nodeClaim, imageID)
+	reason, err := c.isNodeClassDrifted(ctx, nodeClaim, nodeClass)
+	if err != nil || reason == "" {
 		return inPlaceEvaluation{}, err
 	}
-	// AMIDrift goes last, so a NodeClaim with other drift reports the other reason.
-	e := inPlaceEvaluation{reasons: reasons, target: target}
-	if lo.Contains(reasons, AMIDrift) {
-		e.reasons = append(lo.Without(reasons, AMIDrift), AMIDrift)
+	if reason != AMIDrift {
+		return inPlaceEvaluation{reason: reason, gate: InPlaceGateNotAMIOnly}, nil
 	}
-	switch {
-	case len(e.reasons) == 0:
-		return e, nil
-	case !e.amiOnly():
-		e.gate = InPlaceGateNotAMIOnly
-		return e, nil
-	case target == nil:
+	e := inPlaceEvaluation{reason: AMIDrift, amiDrifted: true}
+	if e.target, err = c.targetAMI(ctx, nodeClaim, nodeClass); err != nil {
+		return inPlaceEvaluation{}, err
+	}
+	if e.target == nil {
 		e.gate = InPlaceGateNoTargetAMI
+		return e, nil
+	}
+	// AMI drift is the only drift when the node wouldn't be drifted running the target.
+	other, err := c.isNodeClassDrifted(ctx, withImage(nodeClaim, e.target.ID), nodeClass)
+	switch {
+	case err != nil:
+		return inPlaceEvaluation{}, err
+	case other != "":
+		e.reason, e.gate = other, InPlaceGateNotAMIOnly
 		return e, nil
 	case failed:
 		// Karpenter's latest swap on the instance failed, toward this target or an earlier one. The node is being
@@ -191,14 +204,7 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 		e.gate = InPlaceGatePreviousAttemptFailed
 		return e, nil
 	}
-	inst, err := c.getInstance(ctx, nodeClaim.Status.ProviderID)
-	if err != nil {
-		return inPlaceEvaluation{}, err
-	}
-	if c.instanceProvider.IsZonalShifted(ctx, inst) {
-		return inPlaceEvaluation{}, fmt.Errorf("instance %s is in zonally shifted availability zone %s (%s), skipping in-place drift", inst.ID, inst.Zone, inst.ZoneID)
-	}
-	e.gate, err = c.inPlaceNodeGate(ctx, nodeClass, inst, target, imageID)
+	e.gate, err = c.inPlaceNodeGate(ctx, nodeClaim, nodeClass, e.target, imageID)
 	if err != nil {
 		return inPlaceEvaluation{}, err
 	}
@@ -206,7 +212,14 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 }
 
 // inPlaceNodeGate returns the first failed AMI or node gate, or "" when every gate passes.
-func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClass *v1.EC2NodeClass, inst *instance.Instance, target *v1.AMI, currentImageID string) (string, error) {
+func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, target *v1.AMI, currentImageID string) (string, error) {
+	inst, err := c.getInstance(ctx, nodeClaim.Status.ProviderID)
+	if err != nil {
+		return "", err
+	}
+	if c.instanceProvider.IsZonalShifted(ctx, inst) {
+		return "", fmt.Errorf("instance %s is in zonally shifted availability zone %s (%s), skipping in-place drift", inst.ID, inst.Zone, inst.ZoneID)
+	}
 	if cond := nodeClass.StatusConditions().Get(v1.ConditionTypeInPlaceUpgradeAuthorized); cond.IsFalse() {
 		return cond.Reason, nil
 	}
@@ -282,11 +295,7 @@ func (c *CloudProvider) replaceNodeDriftStatus(ctx context.Context, nodeClaim *k
 	if task != nil && !task.Terminal() {
 		return cloudprovider.DriftStatus{}, taskInProgressError(task)
 	}
-	if image := imageAfter(nodeClaim.Status.ImageID, task); image != nodeClaim.Status.ImageID {
-		nodeClaim = nodeClaim.DeepCopy()
-		nodeClaim.Status.ImageID = image
-	}
-	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+	return c.replaceDriftStatus(ctx, withImage(nodeClaim, imageAfter(nodeClaim.Status.ImageID, task)), nodeClass)
 }
 
 // detachedDriftStatus replaces the node: the instance is unreachable even while EC2 still reports failing-detached.
@@ -304,7 +313,7 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}
 	switch {
-	case len(e.reasons) == 0:
+	case e.reason == "":
 		// The drift resolved itself after the commit, for example because the EC2NodeClass was reverted. The node is
 		// already drained, so it is replaced.
 		return rebootFailed(InPlaceGateNoLongerDrifted, nil)
