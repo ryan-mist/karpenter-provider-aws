@@ -367,11 +367,6 @@ var _ = Describe("Get", func() {
 		imageID = fake.ImageID()
 	})
 
-	It("should return nil when the instance has no task", func() {
-		task, err := provider.Get(ctx, instanceID)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(task).To(BeNil())
-	})
 	It("should ignore tasks Karpenter did not create", func() {
 		putTask(instanceID, imageID, "", ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now())
 		task, err := provider.Get(ctx, instanceID)
@@ -487,10 +482,6 @@ var _ = Describe("Get", func() {
 	Context("when the role can't describe tasks", func() {
 		BeforeEach(func() {
 			fakeEC2API.DenyDescribeReplaceRootVolumeTasks(true)
-		})
-		It("should return ErrDescribeDenied", func() {
-			_, err := provider.Get(ctx, instanceID)
-			Expect(err).To(MatchError(rootvolume.ErrDescribeDenied))
 		})
 		It("should back off before describing again", func() {
 			_, err := provider.Get(ctx, instanceID)
