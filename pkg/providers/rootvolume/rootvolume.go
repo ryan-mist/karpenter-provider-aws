@@ -50,12 +50,6 @@ func Token(operationID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-const actionCreateTags = "ec2:CreateTags"
-
-// describeDeniedKey holds, in the task cache, when DescribeReplaceRootVolumeTasks was last denied. Instance IDs can't
-// collide with it.
-const describeDeniedKey = "describe-denied"
-
 // ErrDescribeDenied is returned by Get while DescribeReplaceRootVolumeTasks is denied. No task's outcome can be read
 // then, so in-place AMI updates are unavailable and nodes are replaced.
 var ErrDescribeDenied = errors.New("not authorized to call ec2:DescribeReplaceRootVolumeTasks")
@@ -156,6 +150,9 @@ func (p *DefaultProvider) createInput(instanceID, imageID, token string, tags ma
 }
 
 func (p *DefaultProvider) Get(ctx context.Context, instanceID string, opts ...Options) (*Task, error) {
+	// describeDeniedKey holds, in the task cache, when DescribeReplaceRootVolumeTasks was last denied. Instance IDs
+	// can't collide with it.
+	const describeDeniedKey = "describe-denied"
 	// Without describe permission a cached task's outcome can't be read, so nothing is answered from the cache either.
 	if v, ok := p.taskCache.Get(describeDeniedKey); ok && p.clk.Since(v.(time.Time)) < awscache.RootVolumeDescribeDeniedTTL {
 		return nil, fmt.Errorf("getting replace root volume task, %w", ErrDescribeDenied)
@@ -190,8 +187,8 @@ func UnauthorizedReason(action string) string {
 
 // UnauthorizedMessage names the denied call, and for ec2:CreateTags the tag-on-create permission the task needs.
 func UnauthorizedMessage(action string) string {
-	if action == actionCreateTags {
-		return fmt.Sprintf("Controller isn't authorized to call %s to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)", actionCreateTags)
+	if action == "ec2:CreateTags" {
+		return "Controller isn't authorized to call ec2:CreateTags to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)"
 	}
 	return fmt.Sprintf("Controller isn't authorized to call %s", action)
 }

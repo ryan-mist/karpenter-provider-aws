@@ -144,7 +144,28 @@ func withImage(nodeClaim *karpv1.NodeClaim, imageID string) *karpv1.NodeClaim {
 	return nodeClaim
 }
 
-func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) (cloudprovider.DriftStatus, error) {
+// inPlaceDriftStatus answers drift when a root volume replacement applies to the NodeClaim: its instance has a Karpenter
+// task, or the EC2NodeClass resolves AMI drift in place. handled is false otherwise, and GetDriftStatus takes the
+// replace path. A detached task replaces the node under either action. A ReplaceRootVolume EC2NodeClass always answers
+// here, since its in-place evaluation also decides the fallbacks. On a ReplaceNode EC2NodeClass a task from before
+// still holds drift while unfinished, and a succeeded one's image counts as the node's.
+func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) (cloudprovider.DriftStatus, bool, error) {
+	switch {
+	case rv.task.Detached():
+		return c.detachedDriftStatus(nodeClaim, rv.task), true, nil
+	case replacesRootVolume(ctx, nodeClass):
+		status, err := c.replaceRootVolumeDriftStatus(ctx, nodeClaim, nodeClass, rv)
+		return status, true, err
+	case rv.task != nil:
+		status, err := c.taskDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
+		return status, true, err
+	}
+	return cloudprovider.DriftStatus{}, false, nil
+}
+
+// replaceRootVolumeDriftStatus answers drift on a ReplaceRootVolume EC2NodeClass: RebootNode when AMI drift is the only
+// drift and every in-place gate passes, and ReplaceNode with a fallback event otherwise.
+func (c *CloudProvider) replaceRootVolumeDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) (cloudprovider.DriftStatus, error) {
 	e, err := c.evaluateInPlace(ctx, nodeClaim, nodeClass, rv, false)
 	if err != nil {
 		return cloudprovider.DriftStatus{}, err
@@ -290,8 +311,10 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	return c.finishDriftRebootAfterActionChange(ctx, nodeClaim, nodeClass, rv)
 }
 
-// replaceNodeDriftStatus answers drift on a ReplaceNode EC2NodeClass, which may still have a task from before.
-func (c *CloudProvider) replaceNodeDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
+// taskDriftStatus answers drift on a ReplaceNode EC2NodeClass whose instance may still have a task from before: an
+// unfinished task holds drift, and a succeeded one's image counts as the node's on the replace path. Without a task it
+// is the replace path.
+func (c *CloudProvider) taskDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
 	if task != nil && !task.Terminal() {
 		return cloudprovider.DriftStatus{}, taskInProgressError(task)
 	}
@@ -333,7 +356,7 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 // disabled during the drain. The drained node is replaced whether or not it is still drifted.
 func (c *CloudProvider) finishDriftRebootAfterActionChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) error {
 	// Waits on any unfinished task and credits a succeeded one's image, like GetDriftStatus.
-	s, err := c.replaceNodeDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
+	s, err := c.taskDriftStatus(ctx, nodeClaim, nodeClass, rv.task)
 	if err != nil {
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}
