@@ -301,6 +301,21 @@ var _ = Describe("Replace", func() {
 		Entry("another image", true, map[string]string{"team": "a"}),
 		Entry("other tags", false, map[string]string{"team": "b"}),
 	)
+	It("should describe on the next Get when a create errors after EC2 started the operation's task", func() {
+		Expect(provider.Get(ctx, instanceID)).To(BeNil())
+		// The first create reached EC2, but its response was lost, so the retry's error is all Replace sees.
+		id := putTask(instanceID, imageID, token, ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
+		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "InternalError", Message: "An internal error has occurred."})
+		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+		Expect(err).To(HaveOccurred())
+		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeFalse())
+		calls := describeCalls()
+		latest, err := provider.Get(ctx, instanceID)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(describeCalls()).To(Equal(calls + 1))
+		Expect(latest.ID).To(Equal(id))
+		Expect(latest.Of(operationID)).To(BeTrue())
+	})
 	DescribeTable("should fail the reboot on errors a retry can't fix, naming EC2's code",
 		func(code string) {
 			fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: code, Message: "nope"})

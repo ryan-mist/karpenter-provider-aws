@@ -74,7 +74,9 @@ type DefaultProvider struct {
 
 	// mu serializes writes to an instance's entry. Entries are replaced, never modified, so reads don't take it.
 	mu sync.Mutex
-	// taskCache maps an instance ID to its Karpenter tasks, a map[string]Task keyed by task ID
+	// taskCache maps an instance ID to its Karpenter tasks, a map[string]Task keyed by task ID. An empty map means the
+	// instance was described and has no Karpenter task; a missing key means it hasn't been described since the entry
+	// expired or was dropped, so Get describes it.
 	taskCache *cache.Cache
 }
 
@@ -97,7 +99,9 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 	token := Token(operationID)
 	out, err := p.ec2api.CreateReplaceRootVolumeTask(ctx, p.createInput(instanceID, imageID, token, tags))
 	if err != nil {
-		// The outcome may be a task the cache doesn't hold, so the next Get describes instead of trusting it.
+		// The entry says this operation has no task. After a timeout or an IdempotentParameterMismatch EC2 may hold one
+		// anyway, so the entry is dropped and the next Get describes the instance instead of serving that claim for up
+		// to an hour.
 		p.taskCache.Delete(instanceID)
 		if code, ok := awserrors.IsReplaceRootVolumeRejected(err); ok {
 			log.FromContext(ctx).Error(err, "failed replacing root volume")
