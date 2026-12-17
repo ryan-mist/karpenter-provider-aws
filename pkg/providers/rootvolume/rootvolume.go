@@ -108,13 +108,10 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 		}
 		return nil, fmt.Errorf("replacing root volume, %w", err)
 	}
-	if out.ReplaceRootVolumeTask == nil {
-		return nil, fmt.Errorf("replacing root volume, empty response")
+	if out.ReplaceRootVolumeTask == nil || aws.ToString(out.ReplaceRootVolumeTask.ReplaceRootVolumeTaskId) == "" {
+		return nil, fmt.Errorf("replacing root volume, response has no task")
 	}
 	task := newTask(*out.ReplaceRootVolumeTask)
-	if task.ID == "" {
-		return nil, fmt.Errorf("replacing root volume, response has no task ID")
-	}
 	task.Token, task.InstanceID, task.ImageID = token, instanceID, imageID
 	p.update(instanceID, []Task{task})
 	if task.Failed() || task.Detached() {
