@@ -351,8 +351,11 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 		}
 		return cloudprovider.DriftStatus{}, err
 	}
-	if status, handled, err := c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, rv); handled {
-		return status, err
+	if rv.task != nil {
+		return c.taskDriftStatus(ctx, nodeClaim, nodeClass, rv)
+	}
+	if replacesRootVolume(ctx, nodeClass) {
+		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, rv)
 	}
 	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
 }
