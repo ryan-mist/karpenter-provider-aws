@@ -117,10 +117,6 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 	}
 	task := newTask(*out.ReplaceRootVolumeTask)
 	p.update(instanceID, []Task{task})
-	if task.Failed() || task.Detached() {
-		// A retry got back the operation's task, which has failed.
-		return &task, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, task %s %s", task.ID, task.State))
-	}
 	log.FromContext(ctx).V(1).WithValues("task-id", task.ID, "state", task.State).Info("replacing root volume")
 	return &task, nil
 }

@@ -240,12 +240,13 @@ var _ = Describe("Replace", func() {
 		Expect(describeCalls()).To(Equal(0))
 	})
 	DescribeTable("should return the operation's task in its current state on a retry without starting another",
-		func(state ec2types.ReplaceRootVolumeTaskState, failed bool) {
+		func(state ec2types.ReplaceRootVolumeTaskState) {
 			created, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 			Expect(err).ToNot(HaveOccurred())
 			fakeEC2API.SetReplaceRootVolumeTaskState(created.ID, state)
+			// What a finished task means for the reboot is the caller's decision.
 			task, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
-			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(Equal(failed), "got %v", err)
+			Expect(err).ToNot(HaveOccurred())
 			Expect(task.ID).To(Equal(created.ID))
 			Expect(task.State).To(Equal(state))
 			out, err := fakeEC2API.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{})
@@ -253,13 +254,13 @@ var _ = Describe("Replace", func() {
 			Expect(out.ReplaceRootVolumeTasks).To(HaveLen(1))
 			Expect(describeCalls()).To(Equal(1))
 		},
-		Entry("pending", ec2types.ReplaceRootVolumeTaskStatePending, false),
-		Entry("in-progress", ec2types.ReplaceRootVolumeTaskStateInProgress, false),
-		Entry("failing", ec2types.ReplaceRootVolumeTaskStateFailing, false),
-		Entry("failing-detached", ec2types.ReplaceRootVolumeTaskState("failing-detached"), true),
-		Entry("succeeded", ec2types.ReplaceRootVolumeTaskStateSucceeded, false),
-		Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed, true),
-		Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached, true),
+		Entry("pending", ec2types.ReplaceRootVolumeTaskStatePending),
+		Entry("in-progress", ec2types.ReplaceRootVolumeTaskStateInProgress),
+		Entry("failing", ec2types.ReplaceRootVolumeTaskStateFailing),
+		Entry("failing-detached", ec2types.ReplaceRootVolumeTaskState("failing-detached")),
+		Entry("succeeded", ec2types.ReplaceRootVolumeTaskStateSucceeded),
+		Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed),
+		Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached),
 	)
 	It("should create when the instance's other tasks are finished", func() {
 		putTask(instanceID, imageID, rootvolume.Token("another-operation"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))

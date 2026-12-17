@@ -96,9 +96,9 @@ func (t *Task) Detached() bool {
 // Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches what it reads.
 type Provider interface {
 	// Replace replaces the instance's root volume from imageID for the operation. EC2's client token is the operation's
-	// Token, so a retry returns the operation's task in its current state instead of starting another; a failed one
-	// comes with a NodeRebootFailedError. The task carries tags plus the cluster tag and TokenTagKey. An EC2 rejection
-	// a retry can't fix returns a NodeRebootFailedError naming EC2's error code, and a terminated instance returns a
+	// Token, so a retry returns the operation's task in its current state, failed or not, with a nil error instead of
+	// starting another. The task carries tags plus the cluster tag and TokenTagKey. An EC2 rejection a retry can't fix
+	// returns a NodeRebootFailedError naming EC2's error code, and a terminated instance returns a
 	// NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the operation's task exists with another image or
 	// other tags, and IncorrectInstanceState are retryable, and make the next Get describe the instance.
 	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)

@@ -267,13 +267,8 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	case err != nil:
 		return fmt.Errorf("%s, %w", rootVolumeReplacementOperationPrefix, err)
 	}
-	switch t := rv.task; {
-	case t.Detached():
-		return rebootFailed(InPlaceGateRootVolumeDetached, nil)
-	case t.Of(operationID) && t.Failed():
-		return rebootFailed(InPlaceGatePreviousAttemptFailed, nil)
-	case t.Of(operationID):
-		return nil
+	if decided, err := operationOutcome(rv.task, operationID); decided {
+		return err
 	}
 	nodeClass, err := c.resolveNodeClassFromNodeClaim(ctx, nodeClaim)
 	switch {
@@ -315,8 +310,8 @@ func (c *CloudProvider) detachedDriftStatus(nodeClaim *karpv1.NodeClaim, task *r
 }
 
 // replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. When
-// the drift is gone, a gate fails or EC2 rejects the task, it returns NodeRebootFailedError and core replaces the
-// drained node. A drift reboot either swaps the root volume or fails; it never falls back to a plain RebootInstances.
+// the drift is gone, a gate fails, EC2 rejects the task or the create returns this operation's failed or detached task,
+// it returns NodeRebootFailedError and core replaces the drained node. A drift reboot either swaps the root volume or fails; it never falls back to a plain RebootInstances.
 func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, instanceID, operationID string, rv rootVolumeTask) error {
 	e, err := c.evaluateInPlace(ctx, nodeClaim, nodeClass, rv, true)
 	if err != nil {
@@ -334,8 +329,28 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 	if err != nil {
 		return rebootFailed("InvalidTags", err)
 	}
-	_, err = c.rootVolumeProvider.Replace(ctx, instanceID, e.target.ID, operationID, tags)
+	task, err := c.rootVolumeProvider.Replace(ctx, instanceID, e.target.ID, operationID, tags)
+	if err != nil {
+		return err
+	}
+	// A retry gets back the operation's task in its current state, which may have failed.
+	_, err = operationOutcome(task, operationID)
 	return err
+}
+
+// operationOutcome answers a drift reboot from the instance's latest task. A detached root volume or this operation's
+// failed task fails the reboot, and this operation's other tasks need nothing more. decided is false when the task
+// isn't this operation's and the reboot still has to be evaluated.
+func operationOutcome(t *rootvolume.Task, operationID string) (decided bool, err error) {
+	switch {
+	case t.Detached():
+		return true, rebootFailed(InPlaceGateRootVolumeDetached, nil)
+	case t.Of(operationID) && t.Failed():
+		return true, rebootFailed(InPlaceGatePreviousAttemptFailed, nil)
+	case t.Of(operationID):
+		return true, nil
+	}
+	return false, nil
 }
 
 // finishDriftRebootAfterActionChange issues a drift reboot that core committed while the EC2NodeClass used

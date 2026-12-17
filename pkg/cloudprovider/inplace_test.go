@@ -1036,6 +1036,23 @@ var _ = Describe("In-place AMI drift", func() {
 				apply()
 			}),
 		)
+		DescribeTable("should fail the reboot and name the gate when the create returns this operation's finished task",
+			func(state ec2types.ReplaceRootVolumeTaskState, cause string) {
+				Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
+				created, err := rootVolumes.Get(ctx, aws.ToString(instance.InstanceId))
+				Expect(err).ToNot(HaveOccurred())
+				awsEnv.EC2API.SetReplaceRootVolumeTaskState(created.ID, state)
+				// A new process whose describe doesn't list the task yet reaches the create, and EC2 answers the token
+				// with the task.
+				awsEnv.RootVolumeTaskCache.Flush()
+				awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{})
+				expectRebootFailed(cause)
+				Expect(creates()).To(HaveLen(2))
+			},
+			Entry("failed", ec2types.ReplaceRootVolumeTaskStateFailed, cloudprovider.InPlaceGatePreviousAttemptFailed),
+			Entry("failing-detached", rootvolume.TaskStateFailingDetached, cloudprovider.InPlaceGateRootVolumeDetached),
+			Entry("failed-detached", ec2types.ReplaceRootVolumeTaskStateFailedDetached, cloudprovider.InPlaceGateRootVolumeDetached),
+		)
 		It("should plainly reboot when the reboot isn't for drift", func() {
 			nodeClaim.StatusConditions().SetTrueWithReason(karpv1.ConditionTypeDisruptionReason, string(karpv1.DisruptionReasonUnhealthy), string(karpv1.DisruptionReasonUnhealthy))
 			Expect(provider.Reboot(ctx, nodeClaim, operationID)).To(Succeed())
