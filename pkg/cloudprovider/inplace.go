@@ -69,10 +69,9 @@ func taskInProgressError(task *rootvolume.Task) error {
 	return cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State))
 }
 
-// lookupRootVolumeTask reads the instance's latest Karpenter task while it can still change the NodeClaim's drift. While
-// the ReplaceRootVolume AWS feature gate is disabled the provider reads no task and answers that there is none: drift
-// is answered from status.imageID, and a drift reboot core committed before the gate was turned off fails, so the
-// drained node is replaced.
+// lookupRootVolumeTask reads the instance's latest Karpenter task while it can still change the NodeClaim's drift. It is
+// only called with the ReplaceRootVolume AWS feature gate enabled. The provider answers that there is no task while the
+// gate is disabled, so no caller can describe one then.
 func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *karpv1.NodeClaim) (rootVolumeTask, error) {
 	if !rootvolume.TaskMatters(nodeClaim) {
 		return rootVolumeTask{}, nil
@@ -260,6 +259,11 @@ func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2No
 // driftReboot issues a reboot core committed to resolve drift. The task is checked before the EC2NodeClass, so nothing
 // that changed since the commit reboots or replaces the instance over this operation's swap.
 func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, instanceID, operationID string) error {
+	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
+		// Core committed this reboot before a restart disabled the gate. No task is read, so a swap this operation started
+		// before the restart isn't seen, and the drained node is replaced.
+		return rebootFailed(InPlaceGateReplaceNodeAction, rootvolume.ErrDisabled)
+	}
 	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
 	switch {
 	case stderrors.Is(err, rootvolume.ErrDescribeDenied):
@@ -285,8 +289,7 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	case replacesRootVolume(ctx, nodeClass):
 		return c.replaceRootVolume(ctx, nodeClaim, nodeClass, instanceID, operationID, rv)
 	}
-	// Rare: amiDriftAction was changed to ReplaceNode, or the gate turned off across a restart, after core committed this
-	// reboot. With the gate off no task was read, so a swap this operation started before the restart isn't seen either.
+	// Rare: amiDriftAction was changed to ReplaceNode after core committed this reboot.
 	return c.finishDriftRebootAfterActionChange(ctx, nodeClaim, nodeClass, rv)
 }
 
@@ -357,9 +360,8 @@ func operationOutcome(t *rootvolume.Task, operationID string) (decided bool, err
 }
 
 // finishDriftRebootAfterActionChange issues a drift reboot that core committed while the EC2NodeClass used
-// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceNode or the ReplaceRootVolume AWS feature gate was
-// disabled during the drain. The drained node is replaced whether or not it is still drifted. Only with the gate enabled
-// is the task read, so only then does an unfinished one hold the reboot.
+// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceNode during the drain. The drained node is replaced
+// whether or not it is still drifted, once any unfinished task has finished.
 func (c *CloudProvider) finishDriftRebootAfterActionChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, rv rootVolumeTask) error {
 	// Waits on any unfinished task and credits a succeeded one's image, like GetDriftStatus.
 	s, err := c.taskDriftStatus(ctx, nodeClaim, nodeClass, rv)

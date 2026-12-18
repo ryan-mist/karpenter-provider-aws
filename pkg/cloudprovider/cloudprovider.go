@@ -333,8 +333,8 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 // GetDriftStatus answers ReplaceNode for drift, except AMI-only drift on a ReplaceRootVolume EC2NodeClass that passes
 // the in-place gates while the ReplaceRootVolume AWS feature gate is enabled, which answers RebootNode. While a swap
 // Karpenter started is unconfirmed it returns a DriftOperationInProgressError, so core neither reboots again nor clears
-// drift. A succeeded task counts as the node's image before status.imageID catches up, under either action. Tasks are
-// read only while the gate is enabled.
+// drift. A succeeded task counts as the node's image before status.imageID catches up, under either action. With the
+// gate disabled it is drift as it was before in-place updates, and no task is read.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
 	nodeClass, err := c.resolveNodeClassFromNodeClaim(ctx, nodeClaim)
 	if errors.IsNotFound(err) {
@@ -343,6 +343,9 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	}
 	if err != nil {
 		return cloudprovider.DriftStatus{}, fmt.Errorf("resolving nodeclass, %w", err)
+	}
+	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
+		return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
 	}
 	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
 	if err != nil {
