@@ -1054,8 +1054,8 @@ spec:
 
 Changing `amiDriftAction` doesn't drift nodes on its own.
 
-`ReplaceRootVolume` requires the `ReplaceRootVolume` [AWS feature gate]({{<ref "../reference/settings#aws-specific-feature-gates" >}}) (Helm: `settings.awsFeatureGates.replaceRootVolume`).
-While the gate is disabled, Karpenter replaces drifted nodes as it does for `ReplaceNode`, runs none of the checks below, leaves `inPlaceUpgrade` unset in [`status.amis`]({{< ref "#statusamis" >}}), and records an `InPlaceUpgradeInactive` warning event on the EC2NodeClass.
+`ReplaceRootVolume` requires both the `ReplaceRootVolume` [AWS feature gate]({{<ref "../reference/settings#aws-specific-feature-gates" >}}) (`--aws-feature-gates ReplaceRootVolume=true`, Helm: `settings.awsFeatureGates.replaceRootVolume`) and the `InPlaceDrift` [feature gate]({{<ref "../reference/settings#feature-gates" >}}) (`--feature-gates InPlaceDrift=true`, Helm: `settings.featureGates.inPlaceDrift`).
+While either gate is disabled, Karpenter replaces drifted nodes as it does for `ReplaceNode`, runs none of the checks below, leaves `inPlaceUpgrade` unset in [`status.amis`]({{< ref "#statusamis" >}}), and records an `InPlaceUpgradeInactive` warning event on the EC2NodeClass.
 
 {{% alert title="Note" color="warning" %}}
 Replacing the root volume keeps the instance at the cost of a longer pod outage.
@@ -2027,7 +2027,7 @@ status:
 
 [`status.amis`]({{< ref "#statusamis" >}}) contains the resolved `id`, `name`, `requirements`, and the `deprecated` status of either the default AMIs for the [`spec.amiFamily`]({{< ref "#specamifamily" >}}) or the AMIs selected by the [`spec.amiSelectorTerms`]({{< ref "#specamiselectorterms" >}}) if this field is specified. The `deprecated` status will be shown for resolved AMIs that are deprecated.
 
-When [`spec.amiDriftAction`]({{< ref "#specamidriftaction" >}}) is `ReplaceRootVolume` and the `ReplaceRootVolume` AWS feature gate is enabled, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which; after 15 minutes it becomes `ChecksIncomplete`.
+When [`spec.amiDriftAction`]({{< ref "#specamidriftaction" >}}) is `ReplaceRootVolume` and the `ReplaceRootVolume` and `InPlaceDrift` feature gates are enabled, each AMI also reports `inPlaceUpgrade`: whether nodes can move to it by replacing their root volume, and the `reason` naming the check it failed when they can't. `Unknown` means a check couldn't complete, and `message` says which; after 15 minutes it becomes `ChecksIncomplete`.
 
 ```yaml
 status:
@@ -2197,7 +2197,7 @@ NodeClasses have the following status conditions:
 | ValidationSucceeded  | EC2NodeClass validation succeeded.                                                                                                                                                                                                |
 | PlacementGroupReady  | Referenced placement groups are discovered.                                                                                                                                                                                       |
 | CapacityReservationsReady | Referenced capacity reservations are discovered. Only present when the capacity reservation feature is enabled.                                                                                                                   |
-| InPlaceUpgradeAuthorized | The controller may replace root volumes to resolve AMI drift. Only present when [`spec.amiDriftAction`]({{< ref "#specamidriftaction" >}}) is `ReplaceRootVolume` and the `ReplaceRootVolume` AWS feature gate is enabled. Not part of `Ready`; see [Permissions](#permissions). |
+| InPlaceUpgradeAuthorized | The controller may replace root volumes to resolve AMI drift. Only present when [`spec.amiDriftAction`]({{< ref "#specamidriftaction" >}}) is `ReplaceRootVolume` and the `ReplaceRootVolume` and `InPlaceDrift` feature gates are enabled. Not part of `Ready`; see [Permissions](#permissions). |
 | Ready                | Top level condition that indicates if the nodeClass is ready. If any of the underlying conditions is `False` then this condition is set to `False` and `Message` on the condition indicates the dependency that was not resolved. |
 
 The following `ValidationSucceeded=False` reasons are specific to [`spec.kubelet`]({{< ref "#speckubelet" >}}):

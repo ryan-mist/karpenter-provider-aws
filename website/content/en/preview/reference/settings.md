@@ -28,7 +28,7 @@ Karpenter surfaces environment variables and CLI parameters to allow you to conf
 | EKS_CONTROL_PLANE | \-\-eks-control-plane | Marking this true means that your cluster is running with an EKS control plane and Karpenter should attempt to discover cluster details from the DescribeCluster API |
 | ENABLE_PROFILING | \-\-enable-profiling | Enable the profiling on the metric endpoint|
 | ENABLE_ZONAL_SHIFT | \-\-enable-zonal-shift | If true, then enable zonal shifting feature.|
-| FEATURE_GATES | \-\-feature-gates | Optional features can be enabled / disabled using feature gates. Current options are: NodeRepair, ReservedCapacity, SpotToSpotConsolidation, NodeOverlay, StaticCapacity, CapacityBuffer, TerminateFirstDrift, TerminateFirstRepair, PodDeletionCostManagement, PredictionEnabled, and NodePoolDriftBackoff. (default = NodeRepair=false,ReservedCapacity=true,SpotToSpotConsolidation=false,NodeOverlay=false,StaticCapacity=false,CapacityBuffer=false,TerminateFirstDrift=false,TerminateFirstRepair=false,PodDeletionCostManagement=false,PredictionEnabled=false,NodePoolDriftBackoff=false)|
+| FEATURE_GATES | \-\-feature-gates | Optional features can be enabled / disabled using feature gates. Current options are: NodeRepair, ReservedCapacity, SpotToSpotConsolidation, NodeOverlay, StaticCapacity, CapacityBuffer, TerminateFirstDrift, TerminateFirstRepair, PodDeletionCostManagement, PredictionEnabled, NodePoolDriftBackoff, and InPlaceDrift. (default = NodeRepair=false,ReservedCapacity=true,SpotToSpotConsolidation=false,NodeOverlay=false,StaticCapacity=false,CapacityBuffer=false,TerminateFirstDrift=false,TerminateFirstRepair=false,PodDeletionCostManagement=false,PredictionEnabled=false,NodePoolDriftBackoff=false,InPlaceDrift=false)|
 | HEALTH_PROBE_PORT | \-\-health-probe-port | The port the health probe endpoint binds to for reporting controller health (default = 8081)|
 | IGNORE_DRA_REQUESTS | \-\-ignore-dra-requests | When set, Karpenter will ignore pods' DRA requests during scheduling simulations. NOTE: This flag will be removed once formal DRA support is GA in Karpenter.|
 | INTERRUPTION_QUEUE | \-\-interruption-queue | Interruption queue is the name of the SQS queue used for processing interruption events from EC2. Interruption handling is disabled if not specified. Enabling interruption handling may require additional permissions on the controller service account. Additional permissions are outlined in the docs.|
@@ -74,6 +74,7 @@ Karpenter uses [feature gates](https://kubernetes.io/docs/reference/command-line
 | TerminateFirstRepair    | false   | Alpha  | v1.15.x |         |
 | PodDeletionCostManagement | false | Alpha  | v1.15.x |         |
 | PredictionEnabled       | false   | Alpha  | v1.16.x |         |
+| InPlaceDrift            | false   | Alpha  | v1.16.x |         |
 
 {{% alert title="Note" color="primary" %}}
 In v1, drift has been promoted to stable and the feature gate removed. Users can continue to control drift by using disruption budgets by reason.
@@ -119,7 +120,7 @@ Some features are specific to the AWS provider and are configured separately fro
 
 `RebootForRepair` makes [Node Auto Repair]({{<ref "../concepts/disruption#node-auto-repair" >}}) reboot a node in place for reboot-clearable GPU faults instead of replacing it. It has no effect without the `NodeRepair` feature gate. When it's disabled, those faults are replaced on the same toleration and termination grace period. Enabling it requires the `ec2:RebootInstances` permission on the controller role.
 
-`ReplaceRootVolume` lets EC2NodeClasses with [`amiDriftAction: ReplaceRootVolume`]({{<ref "../concepts/nodeclasses#specamidriftaction" >}}) resolve AMI drift by replacing a node's root volume in place instead of replacing the node. Without it, that setting has no effect and drifted nodes are replaced. Enabling it requires the `ec2:CreateReplaceRootVolumeTask`, `ec2:DescribeReplaceRootVolumeTasks` and `ec2:DescribeSnapshots` permissions, and `ec2:CreateTags` on replace root volume tasks, on the controller role.
+`ReplaceRootVolume` lets EC2NodeClasses with [`amiDriftAction: ReplaceRootVolume`]({{<ref "../concepts/nodeclasses#specamidriftaction" >}}) resolve AMI drift by replacing a node's root volume in place instead of replacing the node. It has no effect without the `InPlaceDrift` feature gate, which lets disruption resolve drift in place, so enable both: `--aws-feature-gates ReplaceRootVolume=true` and `--feature-gates InPlaceDrift=true` (Helm: `settings.awsFeatureGates.replaceRootVolume` and `settings.featureGates.inPlaceDrift`). Unless both are enabled, `amiDriftAction: ReplaceRootVolume` has no effect and drifted nodes are replaced. Enabling it requires the `ec2:CreateReplaceRootVolumeTask`, `ec2:DescribeReplaceRootVolumeTasks` and `ec2:DescribeSnapshots` permissions, and `ec2:CreateTags` on replace root volume tasks, on the controller role.
 
 ### Batching Parameters
 

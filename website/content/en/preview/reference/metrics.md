@@ -362,11 +362,6 @@ Number of node reboots carried out by Karpenter, labeled by terminal result (suc
     - `drifted` — The node drifted from its desired specification.
     - `unhealthy` — The node failed a node-repair health check.
 
-### `karpenter_nodes_reboot_uninitialized_total`
-Number of successful reboots whose node had not initialized one observation window after the reboot succeeded. Such a node keeps counting against disruption budgets.
-- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
-- Stability Level: BETA
-
 ### `karpenter_nodes_reboot_recovery_duration_seconds`
 Time from issuing a reboot until the node proved a new boot and rejoined (bootID changed + Ready), labeled by the disruption reason that committed the reboot. Recorded on successful reboots only.
 - Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
