@@ -48,7 +48,6 @@ type AMI struct {
 	HasProductCodes bool
 	// UsageOperation is the AMI's billing code, such as RunInstances for Linux/UNIX.
 	UsageOperation string
-	// RootSnapshotID is the snapshot behind the AMI's root device, or empty if the AMI has none.
 	RootSnapshotID string
 }
 

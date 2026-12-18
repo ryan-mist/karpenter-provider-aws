@@ -195,7 +195,6 @@ var _ = Describe("In-place AMI drift", func() {
 		Expect(corecloudprovider.IsDriftOperationInProgressError(err)).To(BeTrue(), err.Error())
 		Expect(err.Error()).To(ContainSubstring(substr))
 	}
-	// expectPlainError expects an error that isn't an in-place operation in progress.
 	expectPlainError := func(substr string) {
 		GinkgoHelper()
 		_, err := provider.GetDriftStatus(ctx, nodeClaim)
@@ -216,7 +215,6 @@ var _ = Describe("In-place AMI drift", func() {
 		}
 	}
 
-	// addTask stores the task in EC2 as DescribeReplaceRootVolumeTasks returns it.
 	// poll reads the instance's tasks as the nodeclaim rootvolume controller's poll does, refreshing the cache.
 	poll := func() error {
 		_, err := rootVolumes.Get(ctx, aws.ToString(instance.InstanceId), rootvolume.SkipCache)
@@ -260,7 +258,6 @@ var _ = Describe("In-place AMI drift", func() {
 		})
 	}
 
-	// withReplaceRootVolume sets the ReplaceRootVolume AWS feature gate, which every in-place answer requires.
 	withReplaceRootVolume := func(enabled bool) {
 		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(enabled)}}))
 	}

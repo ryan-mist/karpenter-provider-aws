@@ -120,7 +120,6 @@ var _ = AfterSuite(func() {
 	Expect(env.Stop()).To(Succeed(), "Failed to stop environment")
 })
 
-// driftReason returns the reason GetDriftStatus reports, which is empty when the NodeClaim hasn't drifted.
 func driftReason(ctx context.Context, nodeClaim *karpv1.NodeClaim) (corecloudprovider.DriftReason, error) {
 	s, err := cloudProvider.GetDriftStatus(ctx, nodeClaim)
 	return s.Reason, err

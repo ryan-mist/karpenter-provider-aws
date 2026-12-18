@@ -36,8 +36,6 @@ func WaitingOnNodeClaimTerminationEvent(nodeClass *v1.EC2NodeClass, names []stri
 	}
 }
 
-// InPlaceUpgradeInactiveEvent reports that amiDriftAction ReplaceRootVolume has no effect without the ReplaceRootVolume
-// AWS feature gate.
 func InPlaceUpgradeInactiveEvent(nodeClass *v1.EC2NodeClass) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClass,

@@ -47,11 +47,9 @@ type describeTasksDryRun struct {
 	at           time.Time
 }
 
-// InPlaceUpgradeAuthorization sets the InPlaceUpgradeAuthorized condition on ReplaceRootVolume EC2NodeClasses while
-// the ReplaceRootVolume AWS feature gate is enabled, and clears it otherwise. The condition isn't part of Ready, so a
-// missing permission makes AMI drift replace nodes without blocking launches. It follows a
-// DescribeReplaceRootVolumeTasks dry run made once per controller role and cache period, and --disable-dry-run leaves it
-// Unknown.
+// InPlaceUpgradeAuthorization sets InPlaceUpgradeAuthorized from a DescribeReplaceRootVolumeTasks dry run. The
+// condition isn't part of Ready, so a missing permission makes AMI drift replace nodes without blocking launches.
+// --disable-dry-run leaves it Unknown.
 type InPlaceUpgradeAuthorization struct {
 	clk    clock.Clock
 	ec2api sdk.EC2API

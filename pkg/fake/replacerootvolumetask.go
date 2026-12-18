@@ -211,7 +211,6 @@ func (e *EC2API) CreateReplaceRootVolumeTask(_ context.Context, input *ec2.Creat
 	})
 }
 
-// unauthorizedOperation is the error EC2 returns when the caller's role doesn't allow action on resource.
 func unauthorizedOperation(action, resource string) error {
 	return &smithy.GenericAPIError{
 		Code: "UnauthorizedOperation",
@@ -221,8 +220,8 @@ func unauthorizedOperation(action, resource string) error {
 	}
 }
 
-// DescribeReplaceRootVolumeTasks supports task IDs and the instance-id, tag: and tag-key filters, the same as EC2. It returns every match
-// on one page, sorted by task ID so results are stable.
+// DescribeReplaceRootVolumeTasks supports task IDs and the instance-id, tag: and tag-key filters, like EC2. It returns
+// every match on one page, sorted by task ID so results are stable.
 func (e *EC2API) DescribeReplaceRootVolumeTasks(_ context.Context, input *ec2.DescribeReplaceRootVolumeTasksInput, _ ...func(*ec2.Options)) (*ec2.DescribeReplaceRootVolumeTasksOutput, error) {
 	b := &e.ReplaceRootVolumeTaskBehavior
 	return b.DescribeReplaceRootVolumeTasksBehavior.Invoke(input, func(input *ec2.DescribeReplaceRootVolumeTasksInput) (*ec2.DescribeReplaceRootVolumeTasksOutput, error) {

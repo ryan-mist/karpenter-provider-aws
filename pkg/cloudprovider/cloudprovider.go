@@ -330,11 +330,9 @@ func (c *CloudProvider) DisruptionReasons() []karpv1.DisruptionReason {
 	return nil
 }
 
-// GetDriftStatus answers ReplaceNode for drift, except AMI-only drift on a ReplaceRootVolume EC2NodeClass that passes
-// the in-place gates while the ReplaceRootVolume AWS feature gate is enabled, which answers RebootNode. While a swap
-// Karpenter started is unconfirmed it returns a DriftOperationInProgressError, so core neither reboots again nor clears
-// drift. A succeeded task counts as the node's image before status.imageID catches up, under either action. With the
-// gate disabled it is drift as it was before in-place updates, and no task is read.
+// GetDriftStatus answers RebootNode only for AMI-only drift on a ReplaceRootVolume EC2NodeClass that passes the in-place
+// gates. While a swap Karpenter started is unconfirmed it returns a DriftOperationInProgressError, so core neither
+// reboots again nor clears drift.
 func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim) (cloudprovider.DriftStatus, error) {
 	nodeClass, err := c.resolveNodeClassFromNodeClaim(ctx, nodeClaim)
 	if errors.IsNotFound(err) {
@@ -576,8 +574,6 @@ func (c *CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 	}
 }
 
-// publishNodeClassNotFound reports a NodeClaim whose EC2NodeClass is gone or terminating on its NodePool, as drift
-// always has. A missing NodePool gets no event.
 func (c *CloudProvider) publishNodeClassNotFound(ctx context.Context, nodeClaim *karpv1.NodeClaim) error {
 	nodePoolName, ok := nodeClaim.Labels[karpv1.NodePoolLabelKey]
 	if !ok {

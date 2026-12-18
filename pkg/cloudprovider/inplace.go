@@ -33,9 +33,8 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
 
-// Drift gates for an in-place root volume replacement. Each names the check that sent a NodeClaim with AMI-only drift
-// down the replace path. AMI-level gates are reported in status.amis[].inPlaceUpgrade and reuse its reasons, and EC2's
-// requirements on the instance and image are named by rootvolume.UnsupportedReason.
+// Gates that send AMI-only drift down the replace path. AMI-level gates reuse the status.amis[].inPlaceUpgrade reasons,
+// and EC2's instance and image requirements are named by rootvolume.UnsupportedReason.
 const (
 	InPlaceGateNotAMIOnly            = "NotAMIOnlyDrift"
 	InPlaceGateNoTargetAMI           = "NoTargetAMI"
@@ -49,21 +48,17 @@ const (
 
 const rootVolumeReplacementOperationPrefix = "replacing root volume"
 
-// replacesRootVolume reports whether AMI drift on the EC2NodeClass is resolved in place. amiDriftAction
-// ReplaceRootVolume has no effect while the ReplaceRootVolume AWS feature gate is disabled, so the EC2NodeClass is
-// treated as ReplaceNode.
 func replacesRootVolume(ctx context.Context, nodeClass *v1.EC2NodeClass) bool {
 	return options.FromContext(ctx).FeatureGates.ReplaceRootVolume && nodeClass.ReplacesRootVolumeOnAMIDrift()
 }
 
-// taskInProgressError keeps the NodeClaim's drift state while a Karpenter task is unfinished.
 func taskInProgressError(task *rootvolume.Task) error {
 	return cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("root volume replacement task %s is %s", task.ID, task.State))
 }
 
-// lookupRootVolumeTask reads the instance's latest Karpenter task while it can still change the NodeClaim's drift. It is
-// only called with the ReplaceRootVolume AWS feature gate enabled. The provider answers that there is no task while the
-// gate is disabled, so no caller can describe one then.
+// lookupRootVolumeTask returns the instance's latest Karpenter task, or nil without a describe when the task can't
+// change drift. Callers check the ReplaceRootVolume AWS feature gate first, and the provider reads no task while it is
+// disabled.
 func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*rootvolume.Task, error) {
 	if !rootvolume.TaskMatters(nodeClaim) {
 		return nil, nil
@@ -79,23 +74,21 @@ func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *kar
 	return task, nil
 }
 
-// image returns the image the node runs and whether Karpenter's latest swap on it failed. It is checked before any
-// drift: terminating mid-swap would leave the original root behind. A succeeded task means the node runs its image
-// even before status.imageID catches up.
+// nodeImage returns the image the node runs and whether Karpenter's latest swap on it failed. An unfinished task holds
+// drift, since terminating mid-swap would leave the original root volume behind. A succeeded task's image counts before
+// status.imageID catches up.
 func nodeImage(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task, reboot bool) (string, bool, error) {
 	if task != nil && !task.Terminal() {
 		return "", false, taskInProgressError(task)
 	}
 	if !reboot && nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue() {
-		// The latest task may predate this reboot, which may still be creating its own. The outcome is known once the
-		// reboot ends, and core doesn't disrupt a rebooting node meanwhile.
+		// The latest task may predate this reboot, which may still be creating its own. Core doesn't disrupt a rebooting
+		// node, so waiting for the reboot to end costs nothing.
 		return "", false, cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("node is rebooting, waiting for its root volume replacement outcome"))
 	}
 	return imageAfter(nodeClaim.Status.ImageID, task), task != nil && task.Failed(), nil
 }
 
-// imageAfter returns the image the node runs after a finished task: the task's image when it succeeded, and current
-// otherwise or without a task.
 func imageAfter(current string, task *rootvolume.Task) string {
 	if task != nil && task.Succeeded() && task.ImageID != "" {
 		return task.ImageID
@@ -103,19 +96,16 @@ func imageAfter(current string, task *rootvolume.Task) string {
 	return current
 }
 
-// inPlaceEvaluation is the outcome of evaluating a NodeClaim on a ReplaceRootVolume EC2NodeClass.
 type inPlaceEvaluation struct {
-	// reason is the drift reason to report, other than AMIDrift when there is one. It is empty when not drifted.
-	reason cloudprovider.DriftReason
-	// amiDrifted reports whether the AMI drifted, alone or with reason
+	// reason is empty when not drifted, and a non-AMI reason when there is one, even if the AMI also drifted.
+	reason     cloudprovider.DriftReason
 	amiDrifted bool
-	// target is the AMI a new node of the instance type would launch with, or nil when none is compatible
+	// target is the AMI a new node of the instance type would launch with, or nil when none is compatible.
 	target *v1.AMI
-	// gate names the check that rules out an in-place replacement. It is empty when the node can move in place.
+	// gate is empty when the node can move in place.
 	gate string
 }
 
-// cause is the gate, with the target's status message when the gate is the target's status reason.
 func (e inPlaceEvaluation) cause() string {
 	if e.target == nil || e.target.InPlaceUpgrade == nil || e.target.InPlaceUpgrade.Message == "" || string(e.target.InPlaceUpgrade.Reason) != e.gate {
 		return e.gate
@@ -123,7 +113,6 @@ func (e inPlaceEvaluation) cause() string {
 	return fmt.Sprintf("%s (%s)", e.gate, e.target.InPlaceUpgrade.Message)
 }
 
-// withImage returns the NodeClaim as if it ran imageID.
 func withImage(nodeClaim *karpv1.NodeClaim, imageID string) *karpv1.NodeClaim {
 	if nodeClaim.Status.ImageID == imageID {
 		return nodeClaim
@@ -133,8 +122,6 @@ func withImage(nodeClaim *karpv1.NodeClaim, imageID string) *karpv1.NodeClaim {
 	return nodeClaim
 }
 
-// inPlaceDriftStatus answers drift on a ReplaceRootVolume EC2NodeClass: RebootNode when AMI drift is the only
-// drift and every in-place gate passes, and ReplaceNode with a fallback event otherwise.
 func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
 	e, err := c.evaluateInPlace(ctx, nodeClaim, nodeClass, task, false)
 	if err != nil {
@@ -157,9 +144,9 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 }
 
 // evaluateInPlace returns the drift reason and, when AMI drift is the only drift, the first in-place gate that fails.
-// It makes no uncached EC2 calls. A *DriftOperationInProgressError means a swap Karpenter started is unconfirmed; a
-// plain error means the answer has to wait (a read failed, the checks haven't run, a zonal shift). Callers answer
-// detached tasks and this operation's own task first. reboot is set from Reboot, where the NodeClaim is rebooting.
+// It makes no uncached EC2 calls. A DriftOperationInProgressError means a swap Karpenter started is unconfirmed, and a
+// plain error means the answer has to wait. Callers handle detached tasks and this operation's own task first. reboot
+// is set when called from Reboot, where the NodeClaim is rebooting.
 func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task, reboot bool) (inPlaceEvaluation, error) {
 	imageID, failed, err := nodeImage(nodeClaim, task, reboot)
 	if err != nil {
@@ -202,7 +189,6 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 	return e, nil
 }
 
-// inPlaceNodeGate returns the first failed AMI or node gate, or "" when every gate passes.
 func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, target *v1.AMI, currentImageID string) (string, error) {
 	inst, err := c.getInstance(ctx, nodeClaim.Status.ProviderID)
 	if err != nil {
@@ -230,8 +216,8 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.N
 	return rootvolume.UnsupportedReason(inst, targetImage), nil
 }
 
-// imageAttributes reads the attributes status.amis doesn't carry from the AMI provider's cached list. A target missing
-// from it means status.amis is stale, and the node waits for the next AMI reconcile.
+// imageAttributes reads what status.amis doesn't carry from the AMI provider's cached list. A target missing from it
+// means status.amis is stale, so the node waits for the next AMI reconcile.
 func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2NodeClass, imageID string) (amifamily.AMI, error) {
 	amis, err := c.amiProvider.List(ctx, nodeClass)
 	if err != nil {
@@ -267,7 +253,7 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	nodeClass, err := c.resolveNodeClassFromNodeClaim(ctx, nodeClaim)
 	switch {
 	case errors.IsNotFound(err):
-		// The EC2NodeClass is gone or terminating, so drift can't be evaluated. The drained node is replaced.
+		// The drained node is replaced.
 		if err := c.publishNodeClassNotFound(ctx, nodeClaim); err != nil {
 			return err
 		}
@@ -277,14 +263,12 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 	case replacesRootVolume(ctx, nodeClass):
 		return c.replaceRootVolume(ctx, nodeClaim, nodeClass, instanceID, operationID, task)
 	}
-	// Rare: amiDriftAction was changed to ReplaceNode after core committed this reboot.
+	// amiDriftAction changed to ReplaceNode after core committed this reboot.
 	return c.finishDriftRebootAfterActionChange(ctx, nodeClaim, nodeClass, task)
 }
 
-// taskDriftStatus answers drift when the instance may have a Karpenter task. A detached task replaces the node under
-// either action. A ReplaceRootVolume EC2NodeClass answers in place, since its evaluation also reads the task. On a
-// ReplaceNode EC2NodeClass a task from before holds drift while unfinished, and a succeeded one's image counts as the
-// node's on the replace path. Without a task it is the replace path.
+// taskDriftStatus answers drift for an instance with a Karpenter task. On a ReplaceNode EC2NodeClass, a task from
+// before the action changed still holds drift while unfinished, and a succeeded one's image counts as the node's.
 func (c *CloudProvider) taskDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
 	switch {
 	case task.Detached():
@@ -297,15 +281,14 @@ func (c *CloudProvider) taskDriftStatus(ctx context.Context, nodeClaim *karpv1.N
 	return c.replaceDriftStatus(ctx, withImage(nodeClaim, imageAfter(nodeClaim.Status.ImageID, task)), nodeClass)
 }
 
-// detachedDriftStatus replaces the node: the instance is unreachable even while EC2 still reports failing-detached.
+// detachedDriftStatus replaces the node, which is unreachable even while EC2 still reports failing-detached.
 func (c *CloudProvider) detachedDriftStatus(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task) cloudprovider.DriftStatus {
 	c.recorder.Publish(cloudproviderevents.NodeClaimRootVolumeReplacementDetached(nodeClaim, task.ID))
 	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: AMIDrift}
 }
 
-// replaceRootVolume re-evaluates the gates at issue time, since the AMI or node may have changed during the drain. When
-// the drift is gone, a gate fails, EC2 rejects the task or the create returns this operation's failed or detached task,
-// it returns NodeRebootFailedError and core replaces the drained node. A drift reboot either swaps the root volume or fails; it never falls back to a plain RebootInstances.
+// replaceRootVolume re-evaluates the gates, since the AMI or node may have changed during the drain. A drift reboot
+// either swaps the root volume or fails so core replaces the drained node; it never falls back to RebootInstances.
 func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, instanceID, operationID string, task *rootvolume.Task) error {
 	e, err := c.evaluateInPlace(ctx, nodeClaim, nodeClass, task, true)
 	if err != nil {
@@ -313,8 +296,7 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 	}
 	switch {
 	case e.reason == "":
-		// The drift resolved itself after the commit, for example because the EC2NodeClass was reverted. The node is
-		// already drained, so it is replaced.
+		// For example the EC2NodeClass was reverted. The node is already drained, so it is replaced.
 		return rebootFailed(InPlaceGateNoLongerDrifted, nil)
 	case e.gate != "":
 		return rebootFailed(e.gate, nil)
@@ -332,9 +314,8 @@ func (c *CloudProvider) replaceRootVolume(ctx context.Context, nodeClaim *karpv1
 	return err
 }
 
-// operationOutcome answers a drift reboot from the instance's latest task. A detached root volume or this operation's
-// failed task fails the reboot, and this operation's other tasks need nothing more. decided is false when the task
-// isn't this operation's and the reboot still has to be evaluated.
+// operationOutcome answers a drift reboot from the instance's latest task. decided is false when the task isn't this
+// operation's and the reboot still has to be evaluated.
 func operationOutcome(t *rootvolume.Task, operationID string) (decided bool, err error) {
 	switch {
 	case t.Detached():
@@ -347,9 +328,8 @@ func operationOutcome(t *rootvolume.Task, operationID string) (decided bool, err
 	return false, nil
 }
 
-// finishDriftRebootAfterActionChange issues a drift reboot that core committed while the EC2NodeClass used
-// ReplaceRootVolume, after the EC2NodeClass switched to ReplaceNode during the drain. The drained node is replaced
-// whether or not it is still drifted, once any unfinished task has finished.
+// finishDriftRebootAfterActionChange fails a drift reboot committed under ReplaceRootVolume, so the drained node is
+// replaced whether or not it is still drifted. An unfinished task holds it first.
 func (c *CloudProvider) finishDriftRebootAfterActionChange(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) error {
 	// Waits on any unfinished task and credits a succeeded one's image, like GetDriftStatus.
 	s, err := c.taskDriftStatus(ctx, nodeClaim, nodeClass, task)
@@ -362,8 +342,8 @@ func (c *CloudProvider) finishDriftRebootAfterActionChange(ctx context.Context, 
 	return rebootFailed(InPlaceGateNoLongerDrifted, nil)
 }
 
-// rebootFailed fails a drift reboot whose root volume can't be replaced, so core replaces the drained node and reports
-// the cause, a failed gate or EC2's error code, in its RebootFailed event.
+// rebootFailed makes core replace the drained node and report cause, a failed gate or EC2's error code, in its
+// RebootFailed event.
 func rebootFailed(cause string, err error) error {
 	if err == nil {
 		return cloudprovider.NewNodeRebootFailedError(fmt.Errorf("%s, %s", rootVolumeReplacementOperationPrefix, cause))

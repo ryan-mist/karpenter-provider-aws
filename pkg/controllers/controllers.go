@@ -126,8 +126,7 @@ func NewControllers(
 	if !options.FromContext(ctx).IsolatedVPC {
 		controllers = append(controllers, nodeclassgarbagecollection.NewController(kubeClient, cloudProvider, instanceProfileProvider, cfg.Region))
 	}
-	// While the ReplaceRootVolume AWS feature gate is disabled the task provider reads no task, so the controller would
-	// have nothing to do.
+	// With the ReplaceRootVolume AWS feature gate disabled the provider reads no task, so the controller has nothing to do.
 	if options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
 		controllers = append(controllers, nodeclaimrootvolume.NewController(kubeClient, cloudProvider, clk, recorder, rootVolumeProvider))
 	}

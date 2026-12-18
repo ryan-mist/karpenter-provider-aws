@@ -89,7 +89,6 @@ type Provider interface {
 	Delete(context.Context, string) error
 	Reboot(context.Context, string, string) error
 	CreateTags(context.Context, string, map[string]string) error
-	// IsZonalShifted returns whether the instance is in an availability zone that is zonally shifted away from.
 	IsZonalShifted(context.Context, *Instance) bool
 }
 

@@ -64,7 +64,6 @@ var (
 	)
 	replaceRootVolumeRejectedErrorCodePrefixes = []string{"InvalidParameter", "InvalidAMIID."}
 
-	// deniedActionPattern finds the action EC2 names in an UnauthorizedOperation message.
 	deniedActionPattern = regexp.MustCompile(`not authorized to perform:? (ec2:[A-Za-z]+)`)
 
 	reservationCapacityExceededErrorCode = "ReservationCapacityExceeded"
@@ -168,7 +167,6 @@ func DeniedAction(err error, fallback string) string {
 	return fallback
 }
 
-// IsSnapshotNotFound reports an InvalidSnapshot.NotFound error.
 func IsSnapshotNotFound(err error) bool {
 	if err == nil {
 		return false
@@ -196,8 +194,6 @@ func IsReplaceRootVolumeRejected(err error) (string, bool) {
 	return "", false
 }
 
-// IsInvalidParameterValue reports an InvalidParameterValue error, which EC2 describe calls return for the whole call
-// when one of the IDs in it can't be decoded.
 func IsInvalidParameterValue(err error) bool {
 	if err == nil {
 		return false

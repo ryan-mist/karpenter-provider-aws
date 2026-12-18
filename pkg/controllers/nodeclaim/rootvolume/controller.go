@@ -124,8 +124,7 @@ func (c *Controller) task(ctx context.Context, id string) (*rootvolume.Task, err
 	return c.provider.Get(ctx, id, rootvolume.SkipCache)
 }
 
-// detachedWhileRebooting reports whether the task detached the root volume during a reboot. A detached root ends the
-// NodeClaim, so the task is this reboot's.
+// detachedWhileRebooting needs no operation check: a detached root ends the NodeClaim, so the task is this reboot's.
 func detachedWhileRebooting(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task) bool {
 	return task.Detached() && nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting).IsTrue()
 }
@@ -163,9 +162,8 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Complete(reconcile.AsReconciler(m.GetClient(), c))
 }
 
-// InScope returns whether the NodeClaim is launched, not deleting, and its task matters to drift or its reboot ended
-// within ImageIDWindow. Any reboot reason qualifies, because the reboot lifecycle doesn't record which kind of reboot it
-// ran once it ends.
+// InScope includes any reboot that ended within ImageIDWindow, since the reboot lifecycle doesn't record which kind of
+// reboot it ran once it ends.
 func InScope(nc *karpv1.NodeClaim, now time.Time) bool {
 	if !nc.DeletionTimestamp.IsZero() || nc.Status.ProviderID == "" || !nc.StatusConditions().Get(karpv1.ConditionTypeLaunched).IsTrue() {
 		return false

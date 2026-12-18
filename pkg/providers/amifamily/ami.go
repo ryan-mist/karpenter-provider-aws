@@ -280,7 +280,6 @@ func compareAMI(i, j AMI) int {
 	return 0
 }
 
-// rootSnapshotID returns the snapshot behind the image's root device, or "" if the image has none.
 func rootSnapshotID(image ec2types.Image) string {
 	rootDevice := lo.FromPtr(image.RootDeviceName)
 	for _, bdm := range image.BlockDeviceMappings {

@@ -57,7 +57,6 @@ func (s *SnapshotAPI) Reset() {
 	s.PageSize = 0
 }
 
-// SetReadable makes the snapshot restorable by the caller's account.
 func (s *SnapshotAPI) SetReadable(snapshotID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

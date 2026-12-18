@@ -64,9 +64,9 @@ const (
 	inPlaceUpgradeMessageSnapshotDenied = "not authorized to call ec2:DescribeSnapshots"
 )
 
-// InPlaceUpgrade fills status.amis[].inPlaceUpgrade for ReplaceRootVolume EC2NodeClasses with what is known about each
-// AMI. It never sets a condition or fails the reconcile, so it can't block launches; a check that can't complete reports
-// Unknown. It doesn't run while the ReplaceRootVolume AWS feature gate is disabled. Permissions are reported by InPlaceUpgradeAuthorization.
+// InPlaceUpgrade fills status.amis[].inPlaceUpgrade for ReplaceRootVolume EC2NodeClasses. It never sets a condition or
+// fails the reconcile, so it can't block launches; a check that can't complete reports Unknown. Permissions are
+// reported by InPlaceUpgradeAuthorization.
 type InPlaceUpgrade struct {
 	clk           clock.Clock
 	recorder      events.Recorder
@@ -74,8 +74,7 @@ type InPlaceUpgrade struct {
 	ec2api        sdk.EC2API
 	snapshotCache *cache.Cache
 	// unknownSince maps an EC2NodeClass UID to when each of its AMIs' results became Unknown. It is in memory, so a
-	// restart or leader change restarts a grace period that hasn't ended. A ChecksIncomplete result is in status and
-	// survives.
+	// restart or leader change restarts a grace period that hasn't ended.
 	unknownSince *cache.Cache
 }
 
@@ -155,7 +154,6 @@ func (u *InPlaceUpgrade) enabled(ctx context.Context, nodeClass *v1.EC2NodeClass
 	return true
 }
 
-// evaluate runs the checks on the AMI until one fails.
 func (u *InPlaceUpgrade) evaluate(ctx context.Context, s *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
 	var requeue bool
 	for _, check := range []inPlaceCheck{checkImage, checkSnapshotReadable} {
@@ -182,7 +180,6 @@ func (u *InPlaceUpgrade) newScope(ctx context.Context, nodeClass *v1.EC2NodeClas
 	return s
 }
 
-// checkImage applies EC2's requirements on the image alone: its platform, product codes and root snapshot.
 func checkImage(_ context.Context, _ *inPlaceScope, image amifamily.AMI) (*v1.InPlaceUpgrade, bool) {
 	reason := rootvolume.UnsupportedImageReason(image)
 	return lo.Ternary(reason != "", unsupported(reason), nil), false
@@ -238,9 +235,8 @@ func (u *InPlaceUpgrade) apply(nodeClass *v1.EC2NodeClass, results map[string]*v
 	u.unknownSince.SetDefault(key, next)
 }
 
-// checksIncomplete reports an Unknown result as ChecksIncomplete once the AMI has been Unknown since before
-// InPlaceUpgradeUnknownGracePeriod. A ChecksIncomplete result stays while the checks keep failing, including after a
-// restart.
+// checksIncomplete keeps a ChecksIncomplete result while the checks keep failing, even after a restart resets the
+// grace period, so a give-up already in status isn't undone.
 func (u *InPlaceUpgrade) checksIncomplete(current, result *v1.InPlaceUpgrade, since time.Time) *v1.InPlaceUpgrade {
 	if (current == nil || current.Reason != v1.InPlaceUpgradeReasonChecksIncomplete) && u.clk.Since(since) < InPlaceUpgradeUnknownGracePeriod {
 		return result

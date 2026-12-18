@@ -31,8 +31,8 @@ import (
 )
 
 // maxReplaceRootVolumeTasksFilterValues is the most filter values EC2 accepts in one DescribeReplaceRootVolumeTasks
-// call, counted across all filters, and rejects the 201st with InvalidParameterValue. The API reference publishes no
-// limit; this is the cap EC2 enforces.
+// call, counted across all filters. EC2 rejects the 201st with InvalidParameterValue; the API reference publishes no
+// limit.
 const maxReplaceRootVolumeTasksFilterValues = 200
 
 type DescribeReplaceRootVolumeTasksBatcher struct {

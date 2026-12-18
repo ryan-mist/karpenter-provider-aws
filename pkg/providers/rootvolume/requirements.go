@@ -24,8 +24,7 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/providers/instance"
 )
 
-// Requirements EC2 places on CreateReplaceRootVolumeTask for an instance and the image it moves to. Each names the
-// requirement an instance fails in UnsupportedReason.
+// Reasons UnsupportedReason returns, one per requirement EC2 places on CreateReplaceRootVolumeTask.
 const (
 	ReasonInstanceNotRunning   = "InstanceNotRunning"
 	ReasonBareMetal            = "BareMetal"
@@ -39,8 +38,7 @@ const (
 
 const sriovNetSupportSimple = "simple"
 
-// UnsupportedImageReason returns the first requirement the image fails for any instance, or "" when it can be the
-// image of a root volume replacement.
+// UnsupportedImageReason returns the first requirement the image fails whatever the instance, or "".
 func UnsupportedImageReason(image amifamily.AMI) v1.InPlaceUpgradeReason {
 	switch {
 	case image.Platform == ec2types.PlatformValuesWindows:
@@ -53,8 +51,8 @@ func UnsupportedImageReason(image amifamily.AMI) v1.InPlaceUpgradeReason {
 	return ""
 }
 
-// UnsupportedReason returns the first requirement the instance fails for replacing its root volume from the image, or
-// "" when EC2 accepts the replacement. The instance's own requirements come first.
+// UnsupportedReason returns the first EC2 requirement the instance and image fail, or "" when EC2 accepts the
+// replacement.
 func UnsupportedReason(inst *instance.Instance, image amifamily.AMI) string {
 	if reason := unsupportedInstanceReason(inst); reason != "" {
 		return reason
@@ -76,7 +74,6 @@ func UnsupportedReason(inst *instance.Instance, image amifamily.AMI) string {
 	return ""
 }
 
-// unsupportedInstanceReason returns the first requirement the instance fails whatever the image.
 func unsupportedInstanceReason(inst *instance.Instance) string {
 	switch {
 	case inst.State != ec2types.InstanceStateNameRunning:

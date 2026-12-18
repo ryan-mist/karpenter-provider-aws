@@ -83,7 +83,6 @@ type EC2Behavior struct {
 type EC2API struct {
 	sdk.EC2API
 	EC2Behavior
-	// Snapshots backs DescribeSnapshots.
 	Snapshots *SnapshotAPI
 }
 
@@ -91,7 +90,7 @@ func NewEC2API() *EC2API {
 	return &EC2API{Snapshots: NewSnapshotAPI()}
 }
 
-// DescribeSnapshots answers from Snapshots. Without Snapshots, no snapshot is visible to the account.
+// DescribeSnapshots sees no snapshot when Snapshots is nil.
 func (e *EC2API) DescribeSnapshots(ctx context.Context, input *ec2.DescribeSnapshotsInput, opts ...func(*ec2.Options)) (*ec2.DescribeSnapshotsOutput, error) {
 	if e.Snapshots == nil {
 		return &ec2.DescribeSnapshotsOutput{}, nil

@@ -34,18 +34,15 @@ const TokenTagKey = "karpenter.k8s.aws/replace-root-volume-token" //nolint:gosec
 // failed, and the instance is unreachable from this state until it does.
 const TaskStateFailingDetached = ec2types.ReplaceRootVolumeTaskState("failing-detached")
 
-// TaskMatters reports whether the NodeClaim's latest Karpenter task can still change how its drift is resolved, so
-// that drift reads it. Only a drift reboot creates a task, so a NodeClaim that never rebooted has none. A rebooting
-// NodeClaim's task is followed to its outcome. Once the reboot ends, a drifted NodeClaim keeps reading it: a failed swap
-// replaces the node instead of swapping again, and a succeeded one counts as the node's image until status.imageID
-// catches up. A NodeClaim that isn't drifted after its reboot no longer needs it, since status.imageID reflects the swap.
-// Disruption only acts on drifted NodeClaims, so it always reads the task.
+// TaskMatters reports whether the NodeClaim's latest Karpenter task can still change its drift. Only a drift reboot
+// creates a task. After the reboot a drifted NodeClaim still needs it: a failed swap replaces the node instead of
+// swapping again, and a succeeded one counts as the node's image until status.imageID catches up. Disruption only acts
+// on drifted NodeClaims, so it always sees the task.
 func TaskMatters(nodeClaim *karpv1.NodeClaim) bool {
 	rebooting := nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting)
 	return rebooting != nil && (rebooting.IsTrue() || nodeClaim.StatusConditions().Get(karpv1.ConditionTypeDrifted).IsTrue())
 }
 
-// Task is a replace root volume task on an instance.
 type Task struct {
 	ID         string
 	InstanceID string
@@ -80,10 +77,9 @@ func parseTime(s *string) time.Time {
 
 func (t *Task) Ours() bool { return t != nil && t.Token != "" }
 
-// Of reports whether Karpenter created the task for the operation.
 func (t *Task) Of(operationID string) bool { return t != nil && t.Token == Token(operationID) }
 
-// Terminal returns whether the task has finished. Unknown states are not terminal.
+// Terminal is false for unknown states.
 func (t *Task) Terminal() bool {
 	switch t.State {
 	case ec2types.ReplaceRootVolumeTaskStateSucceeded, ec2types.ReplaceRootVolumeTaskStateFailed,
@@ -96,7 +92,6 @@ func (t *Task) Terminal() bool {
 
 func (t *Task) Succeeded() bool { return t.State == ec2types.ReplaceRootVolumeTaskStateSucceeded }
 
-// Failed returns whether the task finished without replacing the root volume.
 func (t *Task) Failed() bool { return t.Terminal() && !t.Succeeded() }
 
 // Detached returns whether the task left the instance without a usable root volume: it is failing-detached, or ended
@@ -106,16 +101,13 @@ func (t *Task) Detached() bool {
 	return t != nil && (t.State == TaskStateFailingDetached || t.State == ec2types.ReplaceRootVolumeTaskStateFailedDetached)
 }
 
-// Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches what it reads.
-// While the ReplaceRootVolume AWS feature gate is disabled it makes none: Get returns no task and Replace returns a
-// NodeRebootFailedError.
+// Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call. While the ReplaceRootVolume
+// AWS feature gate is disabled it makes none: Get returns no task and Replace returns a NodeRebootFailedError.
 type Provider interface {
-	// Replace replaces the instance's root volume from imageID for the operation. EC2's client token is the operation's
-	// Token, so a retry returns the operation's task in its current state, failed or not, with a nil error instead of
-	// starting another. The task carries tags plus the cluster tag and TokenTagKey. An EC2 rejection a retry can't fix
-	// returns a NodeRebootFailedError naming EC2's error code, and a terminated instance returns a
-	// NodeClaimNotFoundError. IdempotentParameterMismatch, meaning the operation's task exists with another image or
-	// other tags, and IncorrectInstanceState are retryable, and make the next Get describe the instance.
+	// Replace uses the operation's Token as EC2's client token, so a retry returns the operation's task in its current
+	// state, failed or not, instead of starting another. An EC2 rejection a retry can't fix returns a
+	// NodeRebootFailedError naming EC2's error code, and a terminated instance a NodeClaimNotFoundError. Other errors are
+	// retryable and make the next Get describe the instance.
 	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)
 	// Get returns the most recent task Karpenter created on the instance, or nil. It answers from the cache, which Get
 	// and Replace fill, unless SkipCache is passed. While describe is denied it returns ErrDescribeDenied for

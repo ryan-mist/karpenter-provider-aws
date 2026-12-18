@@ -98,8 +98,8 @@ func (c *CloudProvider) isAMIDrifted(ctx context.Context, nodeClaim *karpv1.Node
 	return "", nil
 }
 
-// targetAMI returns the status.amis entry a node of this NodeClaim's instance type would launch with today, or nil if
-// none is compatible. AMI drift and in-place root volume replacement both resolve the target through it.
+// targetAMI returns the status.amis entry a new node of this NodeClaim's instance type would launch with, or nil if
+// none is compatible.
 func (c *CloudProvider) targetAMI(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (*v1.AMI, error) {
 	instanceTypeName := nodeClaim.Labels[corev1.LabelInstanceTypeStable]
 	nodeInstanceType, err := c.instanceTypeProvider.Get(ctx, nodeClass, ec2types.InstanceType(instanceTypeName))

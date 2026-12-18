@@ -50,8 +50,8 @@ func Token(operationID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ErrDescribeDenied is returned by Get while DescribeReplaceRootVolumeTasks is denied. No task's outcome can be read
-// then, so in-place AMI updates are unavailable and nodes are replaced.
+// ErrDescribeDenied is returned by Get while DescribeReplaceRootVolumeTasks is denied. No swap can be followed to its
+// outcome then, so callers replace nodes.
 var ErrDescribeDenied = errors.New("not authorized to call ec2:DescribeReplaceRootVolumeTasks")
 
 // ErrDisabled is returned by Replace while the ReplaceRootVolume AWS feature gate is disabled.
@@ -69,10 +69,8 @@ var SkipCache = func(opts *options) {
 
 var _ Provider = (*DefaultProvider)(nil)
 
-// enabled reports whether the ReplaceRootVolume AWS feature gate is enabled. Every replace root volume task Karpenter
-// creates or describes goes through Replace and Get, and both check it before any EC2 call, so while the gate is
-// disabled Karpenter neither creates nor describes a task, whichever caller asks. Get then answers that the instance
-// has no Karpenter task, and Replace fails the reboot.
+// enabled is checked by Replace and Get before any EC2 call. They make every task call Karpenter makes, so with the
+// ReplaceRootVolume AWS feature gate disabled no task is created or described.
 func enabled(ctx context.Context) bool {
 	return karpopts.FromContext(ctx).FeatureGates.ReplaceRootVolume
 }
@@ -91,8 +89,7 @@ type DefaultProvider struct {
 	taskCache *cache.Cache
 }
 
-// NewDefaultProvider returns a provider caching each instance's tasks in taskCache, whose default expiration applies to
-// instances without an unfinished task.
+// NewDefaultProvider uses taskCache's default expiration for instances without an unfinished task.
 func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock, clusterName string, taskCache *cache.Cache) *DefaultProvider {
 	return &DefaultProvider{
 		ec2api:      ec2api,
@@ -103,8 +100,8 @@ func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock,
 	}
 }
 
-// Replace makes one create with the operation's client token. EC2 answers a retry with the operation's task in its
-// current state, finished or not, so nothing is described first; CloudProvider reads the task before calling.
+// Replace describes nothing first: EC2 answers a retry with the operation's task, and CloudProvider reads the task
+// before calling.
 func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error) {
 	if !enabled(ctx) {
 		return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %w", ErrDisabled))
@@ -160,8 +157,7 @@ func (p *DefaultProvider) createInput(instanceID, imageID, token string, tags ma
 }
 
 func (p *DefaultProvider) Get(ctx context.Context, instanceID string, opts ...Options) (*Task, error) {
-	// describeDeniedKey holds, in the task cache, when DescribeReplaceRootVolumeTasks was last denied. Instance IDs
-	// can't collide with it.
+	// describeDeniedKey holds when describe was last denied. No instance ID can collide with it.
 	const describeDeniedKey = "describe-denied"
 	if !enabled(ctx) {
 		return nil, nil
@@ -197,12 +193,10 @@ func (p *DefaultProvider) Get(ctx context.Context, instanceID string, opts ...Op
 	return p.update(instanceID, lo.ToPtr(lo.MaxBy(ours, newer)), false), nil
 }
 
-// UnauthorizedReason is the denied call followed by Unauthorized, such as CreateReplaceRootVolumeTaskUnauthorized.
 func UnauthorizedReason(action string) string {
 	return strings.TrimPrefix(action, "ec2:") + "Unauthorized"
 }
 
-// UnauthorizedMessage names the denied call, and for ec2:CreateTags the tag-on-create permission the task needs.
 func UnauthorizedMessage(action string) string {
 	if action == "ec2:CreateTags" {
 		return "Controller isn't authorized to call ec2:CreateTags to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)"
@@ -233,8 +227,6 @@ func (p *DefaultProvider) update(instanceID string, task *Task, created bool) *T
 	return clone(task)
 }
 
-// keepCached reports whether the cached task stays over task: no task was listed, a described task isn't newer than a
-// different cached one, or the same task would go back from a known outcome to unfinished.
 func keepCached(cached, task *Task, created bool) bool {
 	if task == nil {
 		return true
