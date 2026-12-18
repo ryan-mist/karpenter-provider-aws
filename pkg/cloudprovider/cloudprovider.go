@@ -343,13 +343,13 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 		return cloudprovider.DriftStatus{}, fmt.Errorf("resolving nodeclass, %w", err)
 	}
 	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
-		return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+		return c.replaceDriftStatus(ctx, nodeClaim, nodeClass, nodeClaim.Status.ImageID)
 	}
 	task, err := c.lookupRootVolumeTask(ctx, nodeClaim)
 	if err != nil {
 		if stderrors.Is(err, rootvolume.ErrDescribeDenied) {
 			// No swap could be followed, so AMI drift replaces the node.
-			return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+			return c.replaceDriftStatus(ctx, nodeClaim, nodeClass, nodeClaim.Status.ImageID)
 		}
 		return cloudprovider.DriftStatus{}, err
 	}
@@ -359,11 +359,11 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	if replacesRootVolume(ctx, nodeClass) {
 		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, nil)
 	}
-	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
+	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass, nodeClaim.Status.ImageID)
 }
 
-func (c *CloudProvider) replaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (cloudprovider.DriftStatus, error) {
-	reason, err := c.isNodeClassDrifted(ctx, nodeClaim, nodeClass)
+func (c *CloudProvider) replaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, imageID string) (cloudprovider.DriftStatus, error) {
+	reason, err := c.isNodeClassDrifted(ctx, nodeClaim, nodeClass, imageID)
 	if err != nil {
 		return cloudprovider.DriftStatus{}, err
 	}

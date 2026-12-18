@@ -525,7 +525,7 @@ var _ = Describe("In-place AMI drift", func() {
 				cloudprovider.InPlaceGateNotAMIOnly, cloudprovider.InPlaceGateNoTargetAMI, cloudprovider.InPlaceGatePreviousAttemptFailed,
 				rootvolume.ReasonInstanceNotRunning, rootvolume.ReasonBareMetal, rootvolume.ReasonInstanceProductCodes,
 				rootvolume.ReasonInstanceNitroTPM, rootvolume.ReasonBootMode, rootvolume.ReasonENA,
-				rootvolume.ReasonSriovNet, rootvolume.ReasonUsageOperation, cloudprovider.InPlaceGateTargetIsCurrentImage, cloudprovider.InPlaceGateRootVolumeDetached,
+				rootvolume.ReasonSriovNet, rootvolume.ReasonUsageOperation, cloudprovider.InPlaceGateRootVolumeDetached,
 				cloudprovider.InPlaceGateReplaceNodeAction, cloudprovider.InPlaceGateNoLongerDrifted, cloudprovider.InPlaceGateNodeClassNotFound,
 			}
 			reasons := []v1.InPlaceUpgradeReason{

@@ -43,18 +43,21 @@ const (
 	NodeClassDrift           cloudprovider.DriftReason = "NodeClassDrift"
 )
 
-func (c *CloudProvider) isNodeClassDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (cloudprovider.DriftReason, error) {
+// isNodeClassDrifted returns why a node running imageID is drifted. imageID is status.imageID unless a root volume
+// replacement changed the image first.
+func (c *CloudProvider) isNodeClassDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, imageID string) (cloudprovider.DriftReason, error) {
 	// First check if the node class is statically drifted to save on API calls.
 	if drifted := c.areStaticFieldsDrifted(nodeClaim, nodeClass); drifted != "" {
 		return drifted, nil
 	}
-	amiDrifted, err := c.isAMIDrifted(ctx, nodeClaim, nodeClass)
-	if err != nil {
-		return "", fmt.Errorf("calculating ami drift, %w", err)
+	amiDrifted, _, err := c.isAMIDrifted(ctx, nodeClaim, nodeClass, imageID)
+	if err != nil || amiDrifted != "" {
+		return amiDrifted, err
 	}
-	if amiDrifted != "" {
-		return amiDrifted, nil
-	}
+	return c.isInstanceDrifted(ctx, nodeClaim, nodeClass)
+}
+
+func (c *CloudProvider) isInstanceDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (cloudprovider.DriftReason, error) {
 	instance, err := c.getInstance(ctx, nodeClaim.Status.ProviderID)
 	if err != nil {
 		return "", err
@@ -83,19 +86,20 @@ func (c *CloudProvider) isNodeClassDrifted(ctx context.Context, nodeClaim *karpv
 	return drifted, nil
 }
 
-func (c *CloudProvider) isAMIDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass) (cloudprovider.DriftReason, error) {
+// isAMIDrifted also returns the AMI a new node of the instance type would launch with, or nil when none is compatible.
+func (c *CloudProvider) isAMIDrifted(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, imageID string) (cloudprovider.DriftReason, *v1.AMI, error) {
 	target, err := c.targetAMI(ctx, nodeClaim, nodeClass)
 	if err != nil {
-		return "", err
+		return "", nil, fmt.Errorf("calculating ami drift, %w", err)
 	}
 	// Should never happen as ImageID is resolved when setting Launched status condition
-	if nodeClaim.Status.ImageID == "" {
-		return "", fmt.Errorf("no ami ID found in nodeClaim status")
+	if imageID == "" {
+		return "", nil, fmt.Errorf("calculating ami drift, no ami ID found in nodeClaim status")
 	}
-	if target == nil || target.ID != nodeClaim.Status.ImageID {
-		return AMIDrift, nil
+	if target == nil || target.ID != imageID {
+		return AMIDrift, target, nil
 	}
-	return "", nil
+	return "", target, nil
 }
 
 // targetAMI returns the status.amis entry a new node of this NodeClaim's instance type would launch with, or nil if
