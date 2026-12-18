@@ -347,7 +347,7 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
 		return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
 	}
-	rv, err := c.lookupRootVolumeTask(ctx, nodeClaim)
+	task, err := c.lookupRootVolumeTask(ctx, nodeClaim)
 	if err != nil {
 		if stderrors.Is(err, rootvolume.ErrDescribeDenied) {
 			// No swap could be followed, so AMI drift replaces the node.
@@ -355,11 +355,11 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 		}
 		return cloudprovider.DriftStatus{}, err
 	}
-	if rv.task != nil {
-		return c.taskDriftStatus(ctx, nodeClaim, nodeClass, rv)
+	if task != nil {
+		return c.taskDriftStatus(ctx, nodeClaim, nodeClass, task)
 	}
 	if replacesRootVolume(ctx, nodeClass) {
-		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, rv)
+		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, nil)
 	}
 	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass)
 }
