@@ -35,6 +35,8 @@ helm upgrade --install karpenter "${CHART}" \
   --set settings.featureGates.predictionEnabled=true \
   --set settings.awsFeatureGates.nodeClassCEL=true \
   --set settings.awsFeatureGates.rebootForRepair=true \
+  --set settings.featureGates.inPlaceDrift=true \
+  --set settings.awsFeatureGates.replaceRootVolume=true \
   $DRA_FLAGS \
   --set controller.resources.requests.cpu=5 \
   --set controller.resources.requests.memory=3Gi \
