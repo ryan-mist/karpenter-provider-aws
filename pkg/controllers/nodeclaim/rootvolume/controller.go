@@ -86,7 +86,7 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 		log.FromContext(ctx).Error(err, "failed parsing instance id")
 		return reconcile.Result{}, nil
 	}
-	task, err := c.task(ctx, id)
+	task, err := c.latestTask(ctx, id)
 	if err != nil {
 		// While describe is denied nothing can be learned from the task, and drift replaces the node instead.
 		return reconcile.Result{}, lo.Ternary(errors.Is(err, rootvolume.ErrDescribeDenied), nil, err)
@@ -100,7 +100,7 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	if !task.Terminal() {
 		return reconcile.Result{RequeueAfter: PollInterval}, nil
 	}
-	if !task.Succeeded() || task.ImageID == "" || task.ImageID == nodeClaim.Status.ImageID {
+	if !task.ImageUnrecorded(nodeClaim.Status.ImageID) {
 		return reconcile.Result{}, nil
 	}
 	stored := nodeClaim.DeepCopy()
@@ -114,12 +114,15 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	return reconcile.Result{}, nil
 }
 
-// task returns the instance's latest task. An unfinished one is described again, and this poll is what refreshes it
-// for every reader of the cache.
-func (c *Controller) task(ctx context.Context, id string) (*rootvolume.Task, error) {
+// latestTask describes an unfinished task again instead of answering from the cache, which would serve the same copy
+// for up to a minute. This poll is what refreshes the cache for drift too.
+func (c *Controller) latestTask(ctx context.Context, id string) (*rootvolume.Task, error) {
 	task, err := c.provider.Get(ctx, id)
-	if err != nil || task == nil || task.Terminal() {
-		return task, err
+	if err != nil {
+		return nil, err
+	}
+	if task == nil || task.Terminal() {
+		return task, nil
 	}
 	return c.provider.Get(ctx, id, rootvolume.SkipCache)
 }

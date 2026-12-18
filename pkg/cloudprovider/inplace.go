@@ -80,7 +80,7 @@ func nodeImage(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task) (string, bool
 	if task != nil && !task.Terminal() {
 		return "", false, taskInProgressError(task)
 	}
-	if task != nil && task.Succeeded() && task.ImageID != "" {
+	if task.ImageUnrecorded(nodeClaim.Status.ImageID) {
 		return task.ImageID, false, nil
 	}
 	return nodeClaim.Status.ImageID, task != nil && task.Failed(), nil

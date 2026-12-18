@@ -94,6 +94,11 @@ func (t *Task) Succeeded() bool { return t.State == ec2types.ReplaceRootVolumeTa
 
 func (t *Task) Failed() bool { return t.Terminal() && !t.Succeeded() }
 
+// ImageUnrecorded reports whether the task succeeded with an image that status.imageID doesn't show yet.
+func (t *Task) ImageUnrecorded(statusImageID string) bool {
+	return t != nil && t.Succeeded() && t.ImageID != "" && t.ImageID != statusImageID
+}
+
 // Detached returns whether the task left the instance without a usable root volume: it is failing-detached, or ended
 // failed-detached. A failing-detached task isn't terminal yet, but every one observed ended failed with the instance
 // unreachable meanwhile, so its outcome is treated as known.
