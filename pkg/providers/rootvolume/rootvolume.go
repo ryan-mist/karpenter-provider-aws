@@ -40,6 +40,7 @@ import (
 	"github.com/aws/karpenter-provider-aws/pkg/batcher"
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
+	karpopts "github.com/aws/karpenter-provider-aws/pkg/operator/options"
 )
 
 // Token returns the client token and TokenTagKey value for an operation. EC2 caps client tokens at 64 characters and
@@ -53,6 +54,9 @@ func Token(operationID string) string {
 // then, so in-place AMI updates are unavailable and nodes are replaced.
 var ErrDescribeDenied = errors.New("not authorized to call ec2:DescribeReplaceRootVolumeTasks")
 
+// ErrDisabled is returned by Replace while the ReplaceRootVolume AWS feature gate is disabled.
+var ErrDisabled = errors.New("the ReplaceRootVolume AWS feature gate is disabled")
+
 type options struct {
 	SkipCache bool
 }
@@ -64,6 +68,14 @@ var SkipCache = func(opts *options) {
 }
 
 var _ Provider = (*DefaultProvider)(nil)
+
+// enabled reports whether the ReplaceRootVolume AWS feature gate is enabled. Every replace root volume task Karpenter
+// creates or describes goes through Replace and Get, and both check it before any EC2 call, so while the gate is
+// disabled Karpenter neither creates nor describes a task, whichever caller asks. Get then answers that the instance
+// has no Karpenter task, and Replace fails the reboot.
+func enabled(ctx context.Context) bool {
+	return karpopts.FromContext(ctx).FeatureGates.ReplaceRootVolume
+}
 
 type DefaultProvider struct {
 	ec2api      sdk.EC2API
@@ -94,6 +106,9 @@ func NewDefaultProvider(ctx context.Context, ec2api sdk.EC2API, clk clock.Clock,
 // Replace makes one create with the operation's client token. EC2 answers a retry with the operation's task in its
 // current state, finished or not, so nothing is described first; CloudProvider reads the task before calling.
 func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error) {
+	if !enabled(ctx) {
+		return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %w", ErrDisabled))
+	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("image-id", imageID, "operation-id", operationID))
 	token := Token(operationID)
 	out, err := p.ec2api.CreateReplaceRootVolumeTask(ctx, p.createInput(instanceID, imageID, token, tags))
@@ -148,6 +163,9 @@ func (p *DefaultProvider) Get(ctx context.Context, instanceID string, opts ...Op
 	// describeDeniedKey holds, in the task cache, when DescribeReplaceRootVolumeTasks was last denied. Instance IDs
 	// can't collide with it.
 	const describeDeniedKey = "describe-denied"
+	if !enabled(ctx) {
+		return nil, nil
+	}
 	// Without describe permission a cached task's outcome can't be read, so nothing is answered from the cache either.
 	if v, ok := p.taskCache.Get(describeDeniedKey); ok && p.clk.Since(v.(time.Time)) < awscache.RootVolumeDescribeDeniedTTL {
 		return nil, fmt.Errorf("getting replace root volume task, %w", ErrDescribeDenied)

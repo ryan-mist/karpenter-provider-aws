@@ -109,7 +109,6 @@ func NewControllers(
 		nodeclass.NewController(clk, kubeClient, cloudProvider, recorder, cfg.Region, subnetProvider, securityGroupProvider, amiProvider, instanceProfileProvider, instanceTypeProvider, launchTemplateProvider, capacityReservationProvider, placementGroupProvider, ec2api, validationCache, recreationCache, amiResolver, celEnv, options.FromContext(ctx).DisableDryRun),
 		nodeclaimgarbagecollection.NewController(kubeClient, cloudProvider),
 		nodeclaimtagging.NewController(kubeClient, cloudProvider, instanceProvider),
-		nodeclaimrootvolume.NewController(kubeClient, cloudProvider, clk, recorder, rootVolumeProvider),
 		controllerspricing.NewController(pricingProvider),
 		controllersinstancetype.NewController(instanceTypeProvider),
 		controllersinstancetypecapacity.NewController(kubeClient, cloudProvider, instanceTypeProvider),
@@ -126,6 +125,11 @@ func NewControllers(
 	// in isolated VPC mode to avoid initiating calls to public AWS endpoints that won’t be reachable.
 	if !options.FromContext(ctx).IsolatedVPC {
 		controllers = append(controllers, nodeclassgarbagecollection.NewController(kubeClient, cloudProvider, instanceProfileProvider, cfg.Region))
+	}
+	// While the ReplaceRootVolume AWS feature gate is disabled the task provider reads no task, so the controller would
+	// have nothing to do.
+	if options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
+		controllers = append(controllers, nodeclaimrootvolume.NewController(kubeClient, cloudProvider, clk, recorder, rootVolumeProvider))
 	}
 	// The legacy node repair controller has no EC2StatusReady policy, so status check failures stay on interruption.
 	if coreoptions.FromContext(ctx).FeatureGates.NodeRepair && !coreoptions.FromContext(ctx).LegacyNodeRepair {

@@ -174,6 +174,9 @@ var _ = Describe("In-place AMI drift", func() {
 			nodeClaim.StatusConditions().SetTrueWithReason(karpv1.ConditionTypeRebooting, reason, reason)
 		} else {
 			nodeClaim.StatusConditions().SetFalse(karpv1.ConditionTypeRebooting, reason, reason)
+			// A drift reboot was committed on a drifted NodeClaim, and drift keeps the condition until the task's outcome
+			// resolves it.
+			nodeClaim.StatusConditions().SetTrueWithReason(karpv1.ConditionTypeDrifted, string(cloudprovider.AMIDrift), string(cloudprovider.AMIDrift))
 		}
 	}
 	rebootingSince := func(t time.Time) {
@@ -247,6 +250,13 @@ var _ = Describe("In-place AMI drift", func() {
 	expectNoTaskReads := func() {
 		DeferCleanup(func() {
 			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeZero())
+		})
+	}
+	// expectNoTaskCalls checks that no task is described or created, dry runs included.
+	expectNoTaskCalls := func() {
+		DeferCleanup(func() {
+			Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeZero())
+			Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(BeZero())
 		})
 	}
 
@@ -382,11 +392,18 @@ var _ = Describe("In-place AMI drift", func() {
 				Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 				Expect(fakeRecorder.Events).ToNot(Receive())
 			})
-			It("should wait while a swap's task is still running", func() {
-				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
-				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, "token"))
-				expectInProgress("is in-progress")
-			})
+			DescribeTable("should answer from status.imageID without reading tasks",
+				func(status metav1.ConditionStatus, state ec2types.ReplaceRootVolumeTaskState) {
+					expectNoTaskCalls()
+					setRebooting(karpv1.RebootReasonSucceeded, status)
+					addTask(task(newStandardAMI, state, "token"))
+					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
+				},
+				Entry("while a swap's task is still running after the reboot", metav1.ConditionFalse, ec2types.ReplaceRootVolumeTaskStateInProgress),
+				// The swap reached the target, but status.imageID wasn't updated before the gate was turned off.
+				Entry("after a swap succeeded", metav1.ConditionFalse, ec2types.ReplaceRootVolumeTaskStateSucceeded),
+				Entry("while rebooting", metav1.ConditionTrue, ec2types.ReplaceRootVolumeTaskStateInProgress),
+			)
 		})
 		Context("after the action is switched to ReplaceNode", func() {
 			BeforeEach(func() {
@@ -641,6 +658,19 @@ var _ = Describe("In-place AMI drift", func() {
 				awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Reset()
 				expectNoTaskReads()
 				expectRebootNode()
+			})
+			It("should read tasks after the reboot ended only while the NodeClaim is drifted", func() {
+				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
+				rebootingSince(clk.Now().Add(-2 * time.Hour))
+				addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateFailed, "token"))
+				// Not drifted: status.imageID reflects any swap, so the task isn't read.
+				_ = nodeClaim.StatusConditions().Clear(karpv1.ConditionTypeDrifted)
+				expectRebootNode()
+				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeZero())
+				// Disruption only acts on a drifted NodeClaim, and then the failed swap replaces the node.
+				nodeClaim.StatusConditions().SetTrue(karpv1.ConditionTypeDrifted)
+				expectFallback(cloudprovider.InPlaceGatePreviousAttemptFailed)
+				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeNumerically(">", 0))
 			})
 			It("should keep waiting on a task stuck long after the reboot ended instead of draining the node again", func() {
 				setRebooting(karpv1.RebootReasonSucceeded, metav1.ConditionFalse)
@@ -964,12 +994,20 @@ var _ = Describe("In-place AMI drift", func() {
 				ExpectApplied(ctx, env.Client, nodeClaim)
 			}),
 			Entry("when the EC2NodeClass was deleted since the commit", func() { ExpectDeleted(ctx, env.Client, nodeClass) }),
-			Entry("when the ReplaceRootVolume AWS feature gate is disabled", func() { withReplaceRootVolume(false) }),
 			Entry("when the EC2NodeClass switched to ReplaceNode", func() {
 				nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
 				apply()
 			}),
 		)
+		It("should fail the reboot without reading tasks when the ReplaceRootVolume AWS feature gate was disabled after the commit, even over this operation's running task", func() {
+			expectNoTaskCalls()
+			// The swap may have started before the restart that disabled the gate. It isn't read, so the drained node is
+			// replaced, possibly while the swap runs.
+			addTask(task(newStandardAMI, ec2types.ReplaceRootVolumeTaskStateInProgress, token))
+			withReplaceRootVolume(false)
+			expectRebootFailed(cloudprovider.InPlaceGateReplaceNodeAction)
+			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
+		})
 		It("should fail the reboot when the EC2NodeClass was deleted since the commit and no task exists", func() {
 			ExpectDeleted(ctx, env.Client, nodeClass)
 			err := provider.Reboot(ctx, nodeClaim, operationID)

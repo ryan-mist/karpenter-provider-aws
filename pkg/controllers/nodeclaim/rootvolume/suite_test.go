@@ -39,7 +39,9 @@ import (
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	"github.com/aws/karpenter-provider-aws/pkg/controllers/nodeclaim/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
+	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	rootvolumeprovider "github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
+	"github.com/aws/karpenter-provider-aws/pkg/test"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -64,6 +66,7 @@ func TestAPIs(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 	ctx, stop = context.WithCancel(ctx)
+	ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(true)}}))
 	env = coretest.NewEnvironment(coretest.WithCRDs(apis.CRDs...), coretest.WithCRDs(v1alpha1.CRDs...))
 	fakeEC2API = fake.NewEC2API()
 })
@@ -114,20 +117,30 @@ var _ = Describe("InScope", func() {
 	})
 	now := time.Now()
 
-	DescribeTable("should include a NodeClaim that has rebooted, however long ago",
-		func(status *metav1.ConditionStatus, reason string) {
-			Expect(rootvolume.InScope(withConditions(nodeClaim, status, reason, now.Add(-48*time.Hour)))).To(BeTrue())
+	It("should include a rebooting NodeClaim, however long ago its reboot started", func() {
+		Expect(rootvolume.InScope(withConditions(nodeClaim, conditionTrue, karpv1.RebootReasonIssued, now.Add(-48*time.Hour)), now)).To(BeTrue())
+	})
+	DescribeTable("should include a NodeClaim whose reboot ended within the window",
+		func(reason string) {
+			Expect(rootvolume.InScope(withConditions(nodeClaim, conditionFalse, reason, now.Add(-rootvolume.ImageIDWindow+time.Minute)), now)).To(BeTrue())
 		},
-		Entry("rebooting", conditionTrue, karpv1.RebootReasonIssued),
-		Entry("succeeded", conditionFalse, karpv1.RebootReasonSucceeded),
-		Entry("failed", conditionFalse, karpv1.RebootReasonFailed),
-		Entry("other", conditionFalse, "SomethingElse"),
+		Entry("succeeded", karpv1.RebootReasonSucceeded),
+		Entry("failed", karpv1.RebootReasonFailed),
+		Entry("other", "SomethingElse"),
 	)
+	It("should include a drifted NodeClaim, however long ago its reboot ended", func() {
+		withConditions(nodeClaim, conditionFalse, karpv1.RebootReasonSucceeded, now.Add(-48*time.Hour))
+		nodeClaim.StatusConditions().SetTrue(karpv1.ConditionTypeDrifted)
+		Expect(rootvolume.InScope(nodeClaim, now)).To(BeTrue())
+	})
+	It("should exclude a NodeClaim that isn't drifted and whose reboot ended before the window", func() {
+		Expect(rootvolume.InScope(withConditions(nodeClaim, conditionFalse, karpv1.RebootReasonSucceeded, now.Add(-rootvolume.ImageIDWindow)), now)).To(BeFalse())
+	})
 	DescribeTable("should exclude a NodeClaim out of scope",
 		func(rebooting *metav1.ConditionStatus, mutate func(*karpv1.NodeClaim)) {
 			withConditions(nodeClaim, rebooting, karpv1.RebootReasonIssued, now)
 			mutate(nodeClaim)
-			Expect(rootvolume.InScope(nodeClaim)).To(BeFalse())
+			Expect(rootvolume.InScope(nodeClaim, now)).To(BeFalse())
 		},
 		Entry("that never rebooted", nil, func(*karpv1.NodeClaim) {}),
 		Entry("that is not launched", conditionTrue, func(nc *karpv1.NodeClaim) { nc.Status.Conditions[0].Status = metav1.ConditionFalse }),
@@ -156,12 +169,16 @@ var _ = Describe("Controller", func() {
 		return id
 	}
 	// apply stores the NodeClaim with the given Rebooting state, since ExpectApplied's status write sets conditions
-	apply := func(rebooting *metav1.ConditionStatus, reason string, transitioned time.Time) {
+	drifted := func(nc *karpv1.NodeClaim) { nc.StatusConditions().SetTrue(karpv1.ConditionTypeDrifted) }
+	apply := func(rebooting *metav1.ConditionStatus, reason string, transitioned time.Time, mutate ...func(*karpv1.NodeClaim)) {
 		GinkgoHelper()
 		ExpectApplied(ctx, env.Client, nodeClaim)
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		stored := nodeClaim.DeepCopy()
 		withConditions(nodeClaim, rebooting, reason, transitioned)
+		for _, m := range mutate {
+			m(nodeClaim)
+		}
 		nodeClaim.Status.ImageID = launchImageID
 		Expect(env.Client.Status().Patch(ctx, nodeClaim, client.MergeFrom(stored))).To(Succeed())
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
@@ -179,6 +196,15 @@ var _ = Describe("Controller", func() {
 		Expect(fakeEC2API.DescribeInstancesBehavior.Calls()).To(Equal(0))
 	})
 
+	It("should not read the task while the ReplaceRootVolume AWS feature gate is disabled", func() {
+		apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
+		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+		gateOff := options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(false)}}))
+		result := ExpectObjectReconciled(gateOff, env.Client, controller, nodeClaim)
+		Expect(result.RequeueAfter).To(BeZero())
+		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeZero())
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(launchImageID))
+	})
 	It("should do nothing when the instance has no task", func() {
 		apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
 		result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
@@ -199,7 +225,7 @@ var _ = Describe("Controller", func() {
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
 	})
 	It("should keep requeueing an unfinished task long after the reboot ended and patch the image once it succeeds", func() {
-		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now())
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now(), drifted)
 		id := putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateInProgress)
 		result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(result.RequeueAfter).To(Equal(rootvolume.PollInterval))
@@ -221,7 +247,7 @@ var _ = Describe("Controller", func() {
 		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
 	})
 	It("should read once after a restart for a reboot that ended long ago, then answer from the cache", func() {
-		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-2*time.Hour))
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-2*time.Hour), drifted)
 		// The new process hasn't read this instance, so one describe checks for a task still running from before
 		calls := fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
 		result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
@@ -230,11 +256,24 @@ var _ = Describe("Controller", func() {
 		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls + 1))
 	})
-	It("should patch the image however long ago the reboot finished", func() {
-		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-2*time.Hour))
+	It("should patch the image however long ago the reboot finished while the NodeClaim is drifted", func() {
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-2*time.Hour), drifted)
 		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
 		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
+	})
+	It("should patch the image within the window after the reboot ended though drift was already cleared", func() {
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-rootvolume.ImageIDWindow+time.Minute))
+		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(targetImageID))
+	})
+	It("should not read the task of a NodeClaim that isn't drifted and whose reboot ended before the window", func() {
+		apply(conditionFalse, karpv1.RebootReasonSucceeded, fakeClock.Now().Add(-rootvolume.ImageIDWindow))
+		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+		calls := fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()
+		ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)
+		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(calls))
 	})
 	It("should patch only status.imageID", func() {
 		apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())

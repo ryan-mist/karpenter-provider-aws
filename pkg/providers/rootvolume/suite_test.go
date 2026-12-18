@@ -35,7 +35,9 @@ import (
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
+	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
+	"github.com/aws/karpenter-provider-aws/pkg/test"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -60,6 +62,7 @@ func TestRootVolume(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 	ctx, stop = context.WithCancel(ctx)
+	ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(true)}}))
 	fakeEC2API = fake.NewEC2API()
 })
 
@@ -110,6 +113,40 @@ func finish(id string, state ec2types.ReplaceRootVolumeTaskState) {
 
 func describeCalls() int { return fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls() }
 func createCalls() int   { return fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Calls() }
+
+var _ = Describe("ReplaceRootVolume AWS feature gate disabled", func() {
+	var instanceID, imageID, operationID string
+	var gateOff context.Context
+	BeforeEach(func() {
+		instanceID = fake.InstanceID()
+		imageID = fake.ImageID()
+		operationID = "operation-" + instanceID
+		// The operation's task was started, and cached, before the gate was disabled.
+		putTask(instanceID, imageID, rootvolume.Token(operationID), ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
+		Expect(provider.Get(ctx, instanceID)).ToNot(BeNil())
+		gateOff = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(false)}}))
+		describes, creates := describeCalls(), createCalls()
+		DeferCleanup(func() {
+			Expect(describeCalls()).To(Equal(describes))
+			Expect(createCalls()).To(Equal(creates))
+		})
+	})
+
+	It("should answer Get with no task without describing, cached or not", func() {
+		for _, opts := range [][]rootvolume.Options{nil, {rootvolume.SkipCache}} {
+			task, err := provider.Get(gateOff, instanceID, opts...)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(task).To(BeNil())
+		}
+		Expect(provider.Get(gateOff, fake.InstanceID())).To(BeNil())
+	})
+	It("should fail Replace without creating a task", func() {
+		task, err := provider.Replace(gateOff, instanceID, imageID, operationID, nil)
+		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "got %v", err)
+		Expect(err).To(MatchError(rootvolume.ErrDisabled))
+		Expect(task).To(BeNil())
+	})
+})
 
 var _ = Describe("Token", func() {
 	It("should be the 64 character hex SHA-256 of the operation ID", func() {

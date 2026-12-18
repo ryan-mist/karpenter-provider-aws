@@ -21,6 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/samber/lo"
+
+	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 )
 
 // TokenTagKey tags every replace root volume task Karpenter creates with the SHA-256 of its operationID. EC2 does
@@ -31,6 +33,17 @@ const TokenTagKey = "karpenter.k8s.aws/replace-root-volume-token" //nolint:gosec
 // enum doesn't declare (https://github.com/aws/aws-sdk-go-v2/issues/3691). EC2 takes about 30 minutes to mark it
 // failed, and the instance is unreachable from this state until it does.
 const TaskStateFailingDetached = ec2types.ReplaceRootVolumeTaskState("failing-detached")
+
+// TaskMatters reports whether the NodeClaim's latest Karpenter task can still change how its drift is resolved, so
+// that drift reads it. Only a drift reboot creates a task, so a NodeClaim that never rebooted has none. A rebooting
+// NodeClaim's task is followed to its outcome. Once the reboot ends, a drifted NodeClaim keeps reading it: a failed swap
+// replaces the node instead of swapping again, and a succeeded one counts as the node's image until status.imageID
+// catches up. A NodeClaim that isn't drifted after its reboot no longer needs it, since status.imageID reflects the swap.
+// Disruption only acts on drifted NodeClaims, so it always reads the task.
+func TaskMatters(nodeClaim *karpv1.NodeClaim) bool {
+	rebooting := nodeClaim.StatusConditions().Get(karpv1.ConditionTypeRebooting)
+	return rebooting != nil && (rebooting.IsTrue() || nodeClaim.StatusConditions().Get(karpv1.ConditionTypeDrifted).IsTrue())
+}
 
 // Task is a replace root volume task on an instance.
 type Task struct {
@@ -94,6 +107,8 @@ func (t *Task) Detached() bool {
 }
 
 // Provider makes every CreateReplaceRootVolumeTask and DescribeReplaceRootVolumeTasks call and caches what it reads.
+// While the ReplaceRootVolume AWS feature gate is disabled it makes none: Get returns no task and Replace returns a
+// NodeRebootFailedError.
 type Provider interface {
 	// Replace replaces the instance's root volume from imageID for the operation. EC2's client token is the operation's
 	// Token, so a retry returns the operation's task in its current state, failed or not, with a nil error instead of

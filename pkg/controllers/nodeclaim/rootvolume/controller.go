@@ -38,12 +38,18 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
 
+	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
 
 const PollInterval = 10 * time.Second
+
+// ImageIDWindow is how long after a reboot ends its task is still read, so status.imageID is set from a swap that
+// finished after the node rejoined. Drift reading the task can clear the Drifted condition before that. It matches the
+// task cache's expiration, so the window's reads come from the entry the reboot left.
+const ImageIDWindow = awscache.RootVolumeTasksTTL
 
 // Controller sets status.imageID from Karpenter's replace root volume task, since a swap changes the image without a
 // relaunch. It reads only the task provider; the instance cache never expires and would serve the launch image. It also
@@ -70,7 +76,7 @@ func NewController(kubeClient client.Client, cloudProvider cloudprovider.CloudPr
 func (c *Controller) Reconcile(ctx context.Context, nodeClaim *karpv1.NodeClaim) (reconcile.Result, error) {
 	ctx = injection.WithControllerName(ctx, "nodeclaim.rootvolume")
 	// Requeues bypass the predicate, so check again
-	if !InScope(nodeClaim) {
+	if !InScope(nodeClaim, c.clk.Now()) {
 		return reconcile.Result{}, nil
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("Node", klog.KRef("", nodeClaim.Status.NodeName), "provider-id", nodeClaim.Status.ProviderID))
@@ -147,7 +153,7 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Named("nodeclaim.rootvolume").
 		For(&karpv1.NodeClaim{}, builder.WithPredicates(nodeclaim.IsManagedPredicateFuncs(c.cloudProvider))).
 		WithEventFilter(predicate.NewPredicateFuncs(func(o client.Object) bool {
-			return InScope(o.(*karpv1.NodeClaim))
+			return InScope(o.(*karpv1.NodeClaim), c.clk.Now())
 		})).
 		// Concurrent reconciles let the describe batcher coalesce lookups across NodeClaims
 		WithOptions(controller.Options{
@@ -157,11 +163,16 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Complete(reconcile.AsReconciler(m.GetClient(), c))
 }
 
-// InScope returns whether the NodeClaim is launched, not deleting, and has rebooted, as only a drift reboot creates a
-// task. Any reboot reason qualifies, because the reboot lifecycle doesn't record which kind of reboot it ran.
-func InScope(nc *karpv1.NodeClaim) bool {
+// InScope returns whether the NodeClaim is launched, not deleting, and its task matters to drift or its reboot ended
+// within ImageIDWindow. Any reboot reason qualifies, because the reboot lifecycle doesn't record which kind of reboot it
+// ran once it ends.
+func InScope(nc *karpv1.NodeClaim, now time.Time) bool {
 	if !nc.DeletionTimestamp.IsZero() || nc.Status.ProviderID == "" || !nc.StatusConditions().Get(karpv1.ConditionTypeLaunched).IsTrue() {
 		return false
 	}
-	return nc.StatusConditions().Get(karpv1.ConditionTypeRebooting) != nil
+	if rootvolume.TaskMatters(nc) {
+		return true
+	}
+	rebooting := nc.StatusConditions().Get(karpv1.ConditionTypeRebooting)
+	return rebooting != nil && now.Sub(rebooting.LastTransitionTime.Time) < ImageIDWindow
 }
