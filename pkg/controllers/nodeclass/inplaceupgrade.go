@@ -26,7 +26,6 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -46,6 +45,9 @@ const (
 	snapshotReadableTTL = 5 * time.Minute
 	// inPlaceUpgradeRequeue is how soon checks that could not complete are retried.
 	inPlaceUpgradeRequeue = time.Minute
+	// unknownSinceTTL drops the Unknown start times of a deleted EC2NodeClass. Every reconcile while an AMI is Unknown
+	// refreshes it, and it is longer than the grace period, so a live entry never expires.
+	unknownSinceTTL = time.Hour
 )
 
 // InPlaceUpgradeUnknownGracePeriod is how long an AMI's checks can stay Unknown before they are reported as
@@ -71,6 +73,10 @@ type InPlaceUpgrade struct {
 	amiProvider   amifamily.Provider
 	ec2api        sdk.EC2API
 	snapshotCache *cache.Cache
+	// unknownSince maps an EC2NodeClass UID to when each of its AMIs' results became Unknown. It is in memory, so a
+	// restart or leader change restarts a grace period that hasn't ended. A ChecksIncomplete result is in status and
+	// survives.
+	unknownSince *cache.Cache
 }
 
 func NewInPlaceUpgradeReconciler(clk clock.Clock, recorder events.Recorder, amiProvider amifamily.Provider, ec2api sdk.EC2API) *InPlaceUpgrade {
@@ -80,6 +86,7 @@ func NewInPlaceUpgradeReconciler(clk clock.Clock, recorder events.Recorder, amiP
 		amiProvider:   amiProvider,
 		ec2api:        ec2api,
 		snapshotCache: cache.New(snapshotReadableTTL, time.Minute),
+		unknownSince:  cache.New(unknownSinceTTL, time.Minute),
 	}
 }
 
@@ -95,6 +102,7 @@ type inPlaceScope struct {
 
 func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeClass) (reconcile.Result, error) {
 	if !u.enabled(ctx, nodeClass) || len(nodeClass.Status.AMIs) == 0 {
+		u.unknownSince.Delete(string(nodeClass.UID))
 		return reconcile.Result{}, nil
 	}
 	ids := lo.Uniq(lo.Map(nodeClass.Status.AMIs, func(ami v1.AMI, _ int) string { return ami.ID }))
@@ -205,44 +213,39 @@ func unknown(message string) *v1.InPlaceUpgrade {
 }
 
 func (u *InPlaceUpgrade) apply(nodeClass *v1.EC2NodeClass, results map[string]*v1.InPlaceUpgrade) {
+	key := string(nodeClass.UID)
+	since := map[string]time.Time{}
+	if v, ok := u.unknownSince.Get(key); ok {
+		since = v.(map[string]time.Time)
+	}
+	// Rebuilt each time, so AMIs that left Unknown or status.amis are dropped. It is never modified once stored.
+	next := map[string]time.Time{}
 	for i := range nodeClass.Status.AMIs {
-		current, result := nodeClass.Status.AMIs[i].InPlaceUpgrade, results[nodeClass.Status.AMIs[i].ID]
-		if result != nil {
-			result = u.checksIncomplete(current, result)
+		id := nodeClass.Status.AMIs[i].ID
+		current, result := nodeClass.Status.AMIs[i].InPlaceUpgrade, results[id]
+		if result != nil && result.Reason == v1.InPlaceUpgradeReasonUnknown {
+			next[id] = lo.Ternary(since[id].IsZero(), u.clk.Now(), since[id])
+			result = u.checksIncomplete(current, result, next[id])
 		}
 		if result == nil || current == nil || current.Supported != result.Supported || current.Reason != result.Reason || current.Message != result.Message {
-			if result != nil {
-				result = result.DeepCopy()
-				result.LastTransitionTime = u.transitionTime(current, result)
-			}
-			nodeClass.Status.AMIs[i].InPlaceUpgrade = result
+			nodeClass.Status.AMIs[i].InPlaceUpgrade = result.DeepCopy()
 		}
 	}
+	if len(next) == 0 {
+		u.unknownSince.Delete(key)
+		return
+	}
+	u.unknownSince.SetDefault(key, next)
 }
 
-// checksIncomplete reports an Unknown result as ChecksIncomplete once the AMI has been Unknown for
-// InPlaceUpgradeUnknownGracePeriod. The time comes from the persisted status, so a restart doesn't reset it.
-func (u *InPlaceUpgrade) checksIncomplete(current, result *v1.InPlaceUpgrade) *v1.InPlaceUpgrade {
-	if current == nil || result.Reason != v1.InPlaceUpgradeReasonUnknown {
-		return result
-	}
-	switch {
-	case current.Reason == v1.InPlaceUpgradeReasonChecksIncomplete:
-	case current.Reason == v1.InPlaceUpgradeReasonUnknown &&
-		(current.LastTransitionTime == nil || u.clk.Since(current.LastTransitionTime.Time) >= InPlaceUpgradeUnknownGracePeriod):
-	default:
+// checksIncomplete reports an Unknown result as ChecksIncomplete once the AMI has been Unknown since before
+// InPlaceUpgradeUnknownGracePeriod. A ChecksIncomplete result stays while the checks keep failing, including after a
+// restart.
+func (u *InPlaceUpgrade) checksIncomplete(current, result *v1.InPlaceUpgrade, since time.Time) *v1.InPlaceUpgrade {
+	if (current == nil || current.Reason != v1.InPlaceUpgradeReasonChecksIncomplete) && u.clk.Since(since) < InPlaceUpgradeUnknownGracePeriod {
 		return result
 	}
 	return &v1.InPlaceUpgrade{Supported: false, Reason: v1.InPlaceUpgradeReasonChecksIncomplete, Message: result.Message}
-}
-
-// transitionTime moves only when Supported or Reason changes, so alternating Unknown messages don't extend the grace
-// period.
-func (u *InPlaceUpgrade) transitionTime(current, result *v1.InPlaceUpgrade) *metav1.Time {
-	if current != nil && current.LastTransitionTime != nil && current.Supported == result.Supported && current.Reason == result.Reason {
-		return current.LastTransitionTime
-	}
-	return lo.ToPtr(metav1.NewTime(u.clk.Now()))
 }
 
 // readableSnapshots reports, for each snapshot it could check, whether the account can create a volume from it.

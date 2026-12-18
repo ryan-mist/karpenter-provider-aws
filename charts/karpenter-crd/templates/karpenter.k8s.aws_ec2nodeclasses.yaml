@@ -703,12 +703,6 @@ spec:
                           InPlaceUpgrade reports whether nodes can move to this AMI by replacing their root volume in place.
                           Set only when amiDriftAction is ReplaceRootVolume.
                         properties:
-                          lastTransitionTime:
-                            description: |-
-                              LastTransitionTime is when Supported or Reason last changed. An Unknown result becomes ChecksIncomplete, and
-                              nodes are replaced, 15 minutes after this time.
-                            format: date-time
-                            type: string
                           message:
                             description: Message describes the failed check when Reason is Unknown or ChecksIncomplete.
                             type: string

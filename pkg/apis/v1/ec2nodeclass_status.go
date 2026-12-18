@@ -99,10 +99,6 @@ type InPlaceUpgrade struct {
 	// Message describes the failed check when Reason is Unknown or ChecksIncomplete.
 	// +optional
 	Message string `json:"message,omitempty"`
-	// LastTransitionTime is when Supported or Reason last changed. An Unknown result becomes ChecksIncomplete, and
-	// nodes are replaced, 15 minutes after this time.
-	// +optional
-	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 }
 
 // InPlaceUpgradeReason names the AMI check that failed. It has no enum validation so a newer controller can write a

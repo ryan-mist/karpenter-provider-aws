@@ -152,11 +152,11 @@ var _ = Describe("In-place AMI drift", func() {
 			awsEnv.AMIProvider, awsEnv.SecurityGroupProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider,
 			awsEnv.InstanceTypeStore, testCABundle, rootVolumes)
 	}
-	unknownSince := func(t time.Time) *v1.InPlaceUpgrade {
-		return &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed", LastTransitionTime: lo.ToPtr(metav1.NewTime(t))}
+	unknown := func() *v1.InPlaceUpgrade {
+		return &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnknown, Message: "checking the root snapshot's permissions failed"}
 	}
 	checksIncomplete := func() *v1.InPlaceUpgrade {
-		return &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonChecksIncomplete, Message: "checking the root snapshot's permissions failed", LastTransitionTime: lo.ToPtr(metav1.NewTime(clk.Now()))}
+		return &v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonChecksIncomplete, Message: "checking the root snapshot's permissions failed"}
 	}
 	drainEvents := func() []string {
 		var out []string
@@ -570,7 +570,7 @@ var _ = Describe("In-place AMI drift", func() {
 			})
 			Context("Unknown", func() {
 				It("should wait while the EC2NodeClass retries the checks", func() {
-					target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now().Add(-time.Hour))
+					target(newStandardAMI).InPlaceUpgrade = unknown()
 					apply()
 					// No operation is running, so this wait stays a plain error. The EC2NodeClass controller ends it.
 					expectPlainError("couldn't complete (checking the root snapshot's permissions failed)")
@@ -591,7 +591,7 @@ var _ = Describe("In-place AMI drift", func() {
 					target(newStandardAMI).InPlaceUpgrade = checksIncomplete()
 					apply()
 					Expect(driftStatus().Action).To(Equal(corecloudprovider.ReplaceNode))
-					target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Supported: true, LastTransitionTime: lo.ToPtr(metav1.NewTime(clk.Now()))}
+					target(newStandardAMI).InPlaceUpgrade = &v1.InPlaceUpgrade{Supported: true}
 					apply()
 					expectRebootNode()
 				})
@@ -1062,7 +1062,7 @@ var _ = Describe("In-place AMI drift", func() {
 				apply()
 			}),
 			Entry("while the target AMI's checks are Unknown", string(v1.InPlaceUpgradeReasonUnknown), func() {
-				target(newStandardAMI).InPlaceUpgrade = unknownSince(clk.Now())
+				target(newStandardAMI).InPlaceUpgrade = unknown()
 				apply()
 			}),
 			Entry("when the target AMI's checks are incomplete", string(v1.InPlaceUpgradeReasonChecksIncomplete), func() {
