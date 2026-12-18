@@ -20,7 +20,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -74,9 +73,9 @@ type DefaultProvider struct {
 
 	// mu serializes writes to an instance's entry. Entries are replaced, never modified, so reads don't take it.
 	mu sync.Mutex
-	// taskCache maps an instance ID to its Karpenter tasks, a map[string]Task keyed by task ID. An empty map means the
-	// instance was described and has no Karpenter task; a missing key means it hasn't been described since the entry
-	// expired or was dropped, so Get describes it.
+	// taskCache maps an instance ID to its latest Karpenter task, a *Task. A nil *Task means the instance was described
+	// and has no Karpenter task; a missing key means it hasn't been described since the entry expired or was dropped, so
+	// Get describes it.
 	taskCache *cache.Cache
 }
 
@@ -116,7 +115,7 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 		return nil, fmt.Errorf("replacing root volume, response has no task")
 	}
 	task := newTask(*out.ReplaceRootVolumeTask)
-	p.update(instanceID, []Task{task})
+	p.update(instanceID, &task, true)
 	log.FromContext(ctx).V(1).WithValues("task-id", task.ID, "state", task.State).Info("replacing root volume")
 	return &task, nil
 }
@@ -154,7 +153,7 @@ func (p *DefaultProvider) Get(ctx context.Context, instanceID string, opts ...Op
 		return nil, fmt.Errorf("getting replace root volume task, %w", ErrDescribeDenied)
 	}
 	if v, ok := p.taskCache.Get(instanceID); ok && !option.Resolve(opts...).SkipCache {
-		return latest(v.(map[string]Task)), nil
+		return clone(v.(*Task)), nil
 	}
 	out, err := p.batcher.DescribeReplaceRootVolumeTasks(ctx, &ec2.DescribeReplaceRootVolumeTasksInput{
 		Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{instanceID}}},
@@ -170,10 +169,14 @@ func (p *DefaultProvider) Get(ctx context.Context, instanceID string, opts ...Op
 		return nil, fmt.Errorf("getting replace root volume task, %w", err)
 	}
 	p.taskCache.Delete(describeDeniedKey)
-	return p.update(instanceID, lo.FilterMap(out.ReplaceRootVolumeTasks, func(t ec2types.ReplaceRootVolumeTask, _ int) (Task, bool) {
+	ours := lo.FilterMap(out.ReplaceRootVolumeTasks, func(t ec2types.ReplaceRootVolumeTask, _ int) (Task, bool) {
 		task := newTask(t)
 		return task, task.Ours() && task.ID != ""
-	})), nil
+	})
+	if len(ours) == 0 {
+		return p.update(instanceID, nil, false), nil
+	}
+	return p.update(instanceID, lo.ToPtr(lo.MaxBy(ours, newer)), false), nil
 }
 
 // UnauthorizedReason is the denied call followed by Unauthorized, such as CreateReplaceRootVolumeTaskUnauthorized.
@@ -189,45 +192,60 @@ func UnauthorizedMessage(action string) string {
 	return fmt.Sprintf("Controller isn't authorized to call %s", action)
 }
 
-// update merges tasks into the instance's entry and returns its latest task. A task missing from tasks is kept, since a
-// describe can start before a create or EC2 may not list a new task yet, and a cached terminal task never goes back to
-// unfinished. Every write restarts the entry's expiration: awscache.DefaultTTL while the latest task is unfinished, so a
-// task nobody polls is described again soon, and the cache's default otherwise.
-func (p *DefaultProvider) update(instanceID string, tasks []Task) *Task {
+// update caches the instance's latest task and returns it. A created task is the latest: EC2 creates one only while no
+// task is active, or returns the operation's own, and an instance's operations run one at a time. A described task
+// replaces a different cached one only when it is newer, since a describe can start before a create or EC2 may not list
+// a new task yet. A cached task whose outcome is known never goes back to unfinished. Every write restarts the entry's
+// expiration: awscache.DefaultTTL while the task is unfinished, so a task nobody polls is described again soon, and the
+// cache's default otherwise.
+func (p *DefaultProvider) update(instanceID string, task *Task, created bool) *Task {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	merged := map[string]Task{}
-	if v, ok := p.taskCache.Get(instanceID); ok {
-		maps.Copy(merged, v.(map[string]Task))
-	}
-	for _, task := range tasks {
-		old, seen := merged[task.ID]
-		if seen && old.Terminal() && !task.Terminal() {
-			continue
-		}
-		merged[task.ID] = task
-		// Only a transition this entry saw is counted, so a task described again after its entry expired isn't.
-		if seen && !finished(old) && finished(task) {
-			observe(task)
+	if v, ok := p.taskCache.Get(instanceID); ok && v.(*Task) != nil {
+		switch cached := v.(*Task); {
+		case keepCached(cached, task, created):
+			task = cached
+		case task.ID == cached.ID && !finished(*cached) && finished(*task):
+			// Only a transition this entry saw is counted, so a task described again after its entry expired isn't.
+			observe(*task)
 		}
 	}
-	task := latest(merged)
-	p.taskCache.Set(instanceID, merged, lo.Ternary(task != nil && !task.Terminal(), awscache.DefaultTTL, cache.DefaultExpiration))
-	return task
+	task = clone(task)
+	p.taskCache.Set(instanceID, task, lo.Ternary(task != nil && !task.Terminal(), awscache.DefaultTTL, cache.DefaultExpiration))
+	return clone(task)
+}
+
+// keepCached reports whether the cached task stays over task: no task was listed, a described task isn't newer than a
+// different cached one, or the same task would go back from a known outcome to unfinished.
+func keepCached(cached, task *Task, created bool) bool {
+	if task == nil {
+		return true
+	}
+	if task.ID != cached.ID {
+		return !created && !newer(*task, *cached)
+	}
+	return finished(*cached) && !finished(*task)
+}
+
+// clone copies a task, so callers can't modify the cached one.
+func clone(t *Task) *Task {
+	if t == nil {
+		return nil
+	}
+	return lo.ToPtr(*t)
 }
 
 // finished reports whether the task's outcome is known: it is terminal, or failing-detached, which Karpenter acts on
 // before EC2 fails it.
 func finished(t Task) bool { return t.Terminal() || t.Detached() }
 
-// latest returns a copy of the task with the latest start time, or nil.
-func latest(tasks map[string]Task) *Task {
-	if len(tasks) == 0 {
-		return nil
+// newer reports whether task a on an instance started after task b. Only EC2's start times are compared. Without both,
+// an unfinished task is newer than a terminal one, since EC2 runs one task on an instance at a time.
+func newer(a, b Task) bool {
+	if a.StartTime.IsZero() || b.StartTime.IsZero() {
+		return !a.Terminal() && b.Terminal()
 	}
-	return lo.ToPtr(lo.MaxBy(lo.Values(tasks), func(a, b Task) bool {
-		return a.StartTime.After(b.StartTime) || (a.StartTime.Equal(b.StartTime) && a.ID > b.ID)
-	}))
+	return a.StartTime.After(b.StartTime)
 }
 
 func observe(task Task) {

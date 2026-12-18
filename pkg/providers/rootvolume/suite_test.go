@@ -365,12 +365,59 @@ var _ = Describe("Replace", func() {
 		Expect(again.ID).To(Equal(task.ID))
 		Expect(describeCalls()).To(Equal(0))
 	})
+	It("should keep the created task when a describe that started before the create lists only an older task", func() {
+		older := putTask(instanceID, imageID, rootvolume.Token("earlier"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
+		stale, _ := fakeEC2API.GetReplaceRootVolumeTask(older)
+		created, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+		Expect(err).ToNot(HaveOccurred())
+		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{ReplaceRootVolumeTasks: []ec2types.ReplaceRootVolumeTask{stale}})
+		latest, err := provider.Get(ctx, instanceID, rootvolume.SkipCache)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(latest.ID).To(Equal(created.ID))
+	})
+	DescribeTable("should treat the created task as the latest whatever start time the create response carries",
+		func(start func() *string, staleDescribe bool) {
+			older := putTask(instanceID, imageID, rootvolume.Token("earlier"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
+			stale, _ := fakeEC2API.GetReplaceRootVolumeTask(older)
+			Expect(provider.Get(ctx, instanceID)).To(HaveField("ID", older))
+			fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Output.Set(&ec2.CreateReplaceRootVolumeTaskOutput{ReplaceRootVolumeTask: &ec2types.ReplaceRootVolumeTask{
+				ReplaceRootVolumeTaskId: aws.String(fake.ReplaceRootVolumeTaskID()),
+				InstanceId:              aws.String(instanceID),
+				ImageId:                 aws.String(imageID),
+				TaskState:               ec2types.ReplaceRootVolumeTaskStatePending,
+				StartTime:               start(),
+				Tags:                    []ec2types.Tag{{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(rootvolume.Token(operationID))}},
+			}})
+			created, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(created.Of(operationID)).To(BeTrue())
+			// No local time is stamped on the task: it keeps EC2's start time, or none.
+			want, _ := time.Parse(time.RFC3339, aws.ToString(start()))
+			Expect(created.StartTime).To(Equal(want))
+			latest, err := provider.Get(ctx, instanceID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(latest.ID).To(Equal(created.ID))
+			if !staleDescribe {
+				return
+			}
+			// A describe that started before the create lists only the older, terminal task, which doesn't replace it.
+			fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{ReplaceRootVolumeTasks: []ec2types.ReplaceRootVolumeTask{stale}})
+			latest, err = provider.Get(ctx, instanceID, rootvolume.SkipCache)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(latest.ID).To(Equal(created.ID))
+		},
+		Entry("none", func() *string { return nil }, true),
+		Entry("one before the cached task's", func() *string {
+			return aws.String(fakeClock.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339))
+		}, false),
+	)
 	It("should cache the created task so Get returns it before EC2 lists it", func() {
 		created, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
 		Expect(err).ToNot(HaveOccurred())
 		fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{})
-		latest, err := provider.Get(ctx, instanceID)
+		latest, err := provider.Get(ctx, instanceID, rootvolume.SkipCache)
 		Expect(err).ToNot(HaveOccurred())
+		Expect(describeCalls()).To(Equal(1))
 		Expect(latest).ToNot(BeNil())
 		Expect(latest.ID).To(Equal(created.ID))
 	})
@@ -493,6 +540,38 @@ var _ = Describe("Get", func() {
 			Expect(describeCalls()).To(Equal(2))
 			Expect(task.ID).To(Equal(id))
 			Expect(task.Succeeded()).To(BeTrue())
+		})
+		It("should keep a cached failing-detached task when a later describe returns it as still running", func() {
+			id := putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
+			Expect(provider.Get(ctx, instanceID)).ToNot(BeNil())
+			stale, _ := fakeEC2API.GetReplaceRootVolumeTask(id)
+			fakeEC2API.SetReplaceRootVolumeTaskState(id, rootvolume.TaskStateFailingDetached)
+			task, err := provider.Get(ctx, instanceID, rootvolume.SkipCache)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(task.Detached()).To(BeTrue())
+			fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{ReplaceRootVolumeTasks: []ec2types.ReplaceRootVolumeTask{stale}})
+			task, err = provider.Get(ctx, instanceID, rootvolume.SkipCache)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(task.Detached()).To(BeTrue())
+			fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Reset()
+			_, err = provider.Get(ctx, instanceID, rootvolume.SkipCache)
+			Expect(err).ToNot(HaveOccurred())
+			ExpectMetricCounterValue(rootvolume.TasksTotal, 1, map[string]string{"outcome": "failed_detached"})
+		})
+		It("should take an unfinished task over a cached terminal one when EC2 lists it without a start time", func() {
+			putTask(instanceID, imageID, rootvolume.Token("a"), ec2types.ReplaceRootVolumeTaskStateSucceeded, fakeClock.Now().Add(-time.Hour))
+			Expect(provider.Get(ctx, instanceID)).ToNot(BeNil())
+			id := fake.ReplaceRootVolumeTaskID()
+			fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Output.Set(&ec2.DescribeReplaceRootVolumeTasksOutput{ReplaceRootVolumeTasks: []ec2types.ReplaceRootVolumeTask{{
+				ReplaceRootVolumeTaskId: aws.String(id),
+				InstanceId:              aws.String(instanceID),
+				ImageId:                 aws.String(imageID),
+				TaskState:               ec2types.ReplaceRootVolumeTaskStateInProgress,
+				Tags:                    []ec2types.Tag{{Key: aws.String(rootvolume.TokenTagKey), Value: aws.String(rootvolume.Token("b"))}},
+			}}})
+			task, err := provider.Get(ctx, instanceID, rootvolume.SkipCache)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(task.ID).To(Equal(id))
 		})
 	})
 	Context("when the role can't describe tasks", func() {
