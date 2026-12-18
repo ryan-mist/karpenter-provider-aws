@@ -313,14 +313,14 @@ func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	return err
 }
 
-func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, operationID string) error {
+func (c *CloudProvider) Reboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, operationID string, reason karpv1.DisruptionReason) error {
 	id, err := utils.ParseInstanceID(nodeClaim.Status.ProviderID)
 	if err != nil {
 		return fmt.Errorf("getting instance ID, %w", err)
 	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("id", id))
 	// A reboot to resolve drift can only be a root volume replacement, the one in-place drift action.
-	if cond := nodeClaim.StatusConditions().Get(karpv1.ConditionTypeDisruptionReason); cond.IsTrue() && cond.Reason == string(karpv1.DisruptionReasonDrifted) {
+	if reason == karpv1.DisruptionReasonDrifted {
 		return c.driftReboot(ctx, nodeClaim, id, operationID)
 	}
 	return c.instanceProvider.Reboot(ctx, id, operationID)
@@ -342,7 +342,7 @@ func (c *CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *karpv1.No
 	if err != nil {
 		return cloudprovider.DriftStatus{}, fmt.Errorf("resolving nodeclass, %w", err)
 	}
-	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
+	if !options.ReplaceRootVolumeEnabled(ctx) {
 		return c.replaceDriftStatus(ctx, nodeClaim, nodeClass, nodeClaim.Status.ImageID)
 	}
 	task, err := c.lookupRootVolumeTask(ctx, nodeClaim)

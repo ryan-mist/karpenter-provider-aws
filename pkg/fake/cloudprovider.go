@@ -82,7 +82,7 @@ func (c *CloudProvider) Delete(context.Context, *karpv1.NodeClaim) error {
 	return nil
 }
 
-func (c *CloudProvider) Reboot(context.Context, *karpv1.NodeClaim, string) error {
+func (c *CloudProvider) Reboot(context.Context, *karpv1.NodeClaim, string, karpv1.DisruptionReason) error {
 	return nil
 }
 

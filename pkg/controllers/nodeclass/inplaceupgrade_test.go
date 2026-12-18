@@ -83,11 +83,16 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
 	}
 
-	BeforeEach(func() {
+	withGates := func(ctx context.Context, replaceRootVolume, inPlaceDrift bool) context.Context {
 		ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{
 			ReservedCapacity: lo.ToPtr(true),
+			InPlaceDrift:     lo.ToPtr(inPlaceDrift),
 		}}))
-		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(true)}}))
+		return options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(replaceRootVolume)}}))
+	}
+
+	BeforeEach(func() {
+		ctx = withGates(ctx, true, true)
 		snapshotAPI = awsEnv.EC2API.Snapshots
 		inPlaceController = newController()
 		nodeClass = test.EC2NodeClass(v1.EC2NodeClass{
@@ -377,64 +382,73 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 			ExpectApplied(ctx, env.Client, nodeClass)
 		})
 
-		Context("ReplaceRootVolume AWS feature gate disabled", func() {
-			var recorder *record.FakeRecorder
-			// inactiveEvents drains the events the real recorder let through, which dedupes them.
-			inactiveEvents := func() []string {
-				var out []string
-				for {
-					select {
-					case e := <-recorder.Events:
-						if strings.Contains(e, "InPlaceUpgradeInactive") {
-							out = append(out, e)
+		for _, gate := range []struct {
+			name                            string
+			replaceRootVolume, inPlaceDrift bool
+		}{
+			{"ReplaceRootVolume AWS feature gate", false, true},
+			{"InPlaceDrift feature gate", true, false},
+		} {
+			Context(gate.name+" disabled", func() {
+				var recorder *record.FakeRecorder
+				// inactiveEvents drains the events the real recorder let through, which dedupes them.
+				inactiveEvents := func() []string {
+					var out []string
+					for {
+						select {
+						case e := <-recorder.Events:
+							if strings.Contains(e, "InPlaceUpgradeInactive") {
+								out = append(out, e)
+							}
+						default:
+							return out
 						}
-					default:
-						return out
 					}
 				}
-			}
-			BeforeEach(func() {
-				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(false)}}))
-				recorder = record.NewFakeRecorder(100)
-				nodeClassController = nodeclass.NewController(awsEnv.Clock, env.Client, cloudProvider, events.NewRecorder(recorder), fake.DefaultRegion,
-					awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider,
-					awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.EC2API, awsEnv.ValidationCache,
-					awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
+				BeforeEach(func() {
+					ctx = withGates(ctx, gate.replaceRootVolume, gate.inPlaceDrift)
+					recorder = record.NewFakeRecorder(100)
+					nodeClassController = nodeclass.NewController(awsEnv.Clock, env.Client, cloudProvider, events.NewRecorder(recorder), fake.DefaultRegion,
+						awsEnv.SubnetProvider, awsEnv.SecurityGroupProvider, awsEnv.AMIProvider, awsEnv.InstanceProfileProvider, awsEnv.InstanceTypesProvider,
+						awsEnv.LaunchTemplateProvider, awsEnv.CapacityReservationProvider, awsEnv.PlacementGroupProvider, awsEnv.EC2API, awsEnv.ValidationCache,
+						awsEnv.RecreationCache, awsEnv.AMIResolver, awsEnv.CELEnvironment, options.FromContext(ctx).DisableDryRun)
+				})
+				It("should make no in-place EC2 calls and write no inPlaceUpgrade", func() {
+					ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
+					nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+					Expect(nodeClass.Status.AMIs).To(HaveLen(2))
+					for _, ami := range nodeClass.Status.AMIs {
+						Expect(ami.InPlaceUpgrade).To(BeNil())
+					}
+					Expect(snapshotAPI.CallCount()).To(Equal(0))
+					Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(0))
+					Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(0))
+				})
+				It("should clear inPlaceUpgrade written while the gate was enabled", func() {
+					gateOn := withGates(ctx, true, true)
+					ExpectObjectReconciled(gateOn, env.Client, nodeClassController, nodeClass)
+					Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+					ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
+					Expect(inPlaceUpgrade("ami-amd64")).To(BeNil())
+					Expect(inPlaceUpgrade("ami-arm64")).To(BeNil())
+				})
+				It("should warn once that ReplaceRootVolume is inactive", func() {
+					ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
+					ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
+					warnings := inactiveEvents()
+					Expect(warnings).To(HaveLen(1))
+					Expect(warnings[0]).To(HavePrefix(corev1.EventTypeWarning))
+					Expect(warnings[0]).To(ContainSubstring("ReplaceRootVolume AWS feature gate"))
+					Expect(warnings[0]).To(ContainSubstring("InPlaceDrift feature gate"))
+				})
+				It("should not warn for an EC2NodeClass with amiDriftAction ReplaceNode", func() {
+					nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
+					ExpectApplied(ctx, env.Client, nodeClass)
+					ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
+					Expect(inactiveEvents()).To(BeEmpty())
+				})
 			})
-			It("should make no in-place EC2 calls and write no inPlaceUpgrade", func() {
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-				Expect(nodeClass.Status.AMIs).To(HaveLen(2))
-				for _, ami := range nodeClass.Status.AMIs {
-					Expect(ami.InPlaceUpgrade).To(BeNil())
-				}
-				Expect(snapshotAPI.CallCount()).To(Equal(0))
-				Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(0))
-				Expect(awsEnv.EC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(Equal(0))
-			})
-			It("should clear inPlaceUpgrade written while the gate was enabled", func() {
-				gateOn := options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(true)}}))
-				ExpectObjectReconciled(gateOn, env.Client, nodeClassController, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				Expect(inPlaceUpgrade("ami-amd64")).To(BeNil())
-				Expect(inPlaceUpgrade("ami-arm64")).To(BeNil())
-			})
-			It("should warn once that ReplaceRootVolume is inactive", func() {
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				warnings := inactiveEvents()
-				Expect(warnings).To(HaveLen(1))
-				Expect(warnings[0]).To(HavePrefix(corev1.EventTypeWarning))
-				Expect(warnings[0]).To(ContainSubstring("ReplaceRootVolume AWS feature gate"))
-			})
-			It("should not warn for an EC2NodeClass with amiDriftAction ReplaceNode", func() {
-				nodeClass.Spec.AMIDriftAction = lo.ToPtr(v1.AMIDriftActionReplaceNode)
-				ExpectApplied(ctx, env.Client, nodeClass)
-				ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
-				Expect(inactiveEvents()).To(BeEmpty())
-			})
-		})
+		}
 		It("should mark AMIs supported without a CreateReplaceRootVolumeTask call or a real describe", func() {
 			ExpectObjectReconciled(ctx, env.Client, nodeClassController, nodeClass)
 			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))

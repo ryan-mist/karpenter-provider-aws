@@ -62,7 +62,7 @@ func NewInPlaceUpgradeAuthorizationReconciler(clk clock.Clock, ec2api sdk.EC2API
 
 func (a *InPlaceUpgradeAuthorization) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeClass) (reconcile.Result, error) {
 	conditions := nodeClass.StatusConditions(status.WithClock(a.clk))
-	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume || !nodeClass.ReplacesRootVolumeOnAMIDrift() {
+	if !options.ReplaceRootVolumeEnabled(ctx) || !nodeClass.ReplacesRootVolumeOnAMIDrift() {
 		return reconcile.Result{}, conditions.Clear(v1.ConditionTypeInPlaceUpgradeAuthorized)
 	}
 	if options.FromContext(ctx).DisableDryRun {

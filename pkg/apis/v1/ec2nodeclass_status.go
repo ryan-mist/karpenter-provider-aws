@@ -40,8 +40,9 @@ const (
 	ConditionTypeValidationSucceeded       = "ValidationSucceeded"
 	ConditionTypePlacementGroupReady       = "PlacementGroupReady"
 	// ConditionTypeInPlaceUpgradeAuthorized reports whether the controller may replace root volumes to resolve AMI
-	// drift. It is set only while amiDriftAction is ReplaceRootVolume and the ReplaceRootVolume AWS feature gate is
-	// enabled, and it isn't part of Ready: while it is False, AMI drift replaces nodes and launches are unaffected.
+	// drift. It is set only while amiDriftAction is ReplaceRootVolume and both the ReplaceRootVolume AWS feature gate and
+	// the InPlaceDrift feature gate are enabled, and it isn't part of Ready: while it is False, AMI drift replaces nodes
+	// and launches are unaffected.
 	ConditionTypeInPlaceUpgradeAuthorized = "InPlaceUpgradeAuthorized"
 )
 

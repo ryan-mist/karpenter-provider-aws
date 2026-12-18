@@ -48,7 +48,7 @@ const (
 const rootVolumeReplacementOperationPrefix = "replacing root volume"
 
 func replacesRootVolume(ctx context.Context, nodeClass *v1.EC2NodeClass) bool {
-	return options.FromContext(ctx).FeatureGates.ReplaceRootVolume && nodeClass.ReplacesRootVolumeOnAMIDrift()
+	return options.ReplaceRootVolumeEnabled(ctx) && nodeClass.ReplacesRootVolumeOnAMIDrift()
 }
 
 func taskInProgressError(task *rootvolume.Task) error {
@@ -56,8 +56,8 @@ func taskInProgressError(task *rootvolume.Task) error {
 }
 
 // lookupRootVolumeTask returns the instance's latest Karpenter task, or nil without a describe when the task can't
-// change drift. Callers check the ReplaceRootVolume AWS feature gate first, and the provider reads no task while it is
-// disabled.
+// change drift. Callers check that root volume replacement is enabled first, and the provider reads no task while it
+// is disabled.
 func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*rootvolume.Task, error) {
 	if !rootvolume.TaskMatters(nodeClaim) {
 		return nil, nil
@@ -212,9 +212,9 @@ func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2No
 // driftReboot issues a reboot core committed to resolve drift. The task is checked before the EC2NodeClass, so nothing
 // that changed since the commit reboots or replaces the instance over this operation's swap.
 func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeClaim, instanceID, operationID string) error {
-	if !options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
-		// Core committed this reboot before a restart disabled the gate. No task is read, so a swap this operation started
-		// before the restart isn't seen, and the drained node is replaced.
+	if !options.ReplaceRootVolumeEnabled(ctx) {
+		// Core committed this reboot before a restart disabled either feature gate. No task is read, so a swap this
+		// operation started before the restart isn't seen, and the drained node is replaced.
 		return rebootFailed(InPlaceGateReplaceNodeAction, rootvolume.ErrDisabled)
 	}
 	task, err := c.lookupRootVolumeTask(ctx, nodeClaim)

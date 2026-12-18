@@ -139,9 +139,9 @@ func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeCla
 }
 
 // enabled reports whether the checks run for the EC2NodeClass. When they don't, it clears every result, and warns when
-// the action is set but the ReplaceRootVolume AWS feature gate is disabled.
+// the action is set but root volume replacement is disabled.
 func (u *InPlaceUpgrade) enabled(ctx context.Context, nodeClass *v1.EC2NodeClass) bool {
-	gated := !options.FromContext(ctx).FeatureGates.ReplaceRootVolume
+	gated := !options.ReplaceRootVolumeEnabled(ctx)
 	if gated && nodeClass.ReplacesRootVolumeOnAMIDrift() {
 		u.recorder.Publish(InPlaceUpgradeInactiveEvent(nodeClass))
 	}

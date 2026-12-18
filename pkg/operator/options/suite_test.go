@@ -23,6 +23,7 @@ import (
 
 	"github.com/samber/lo"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
+	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/test"
@@ -212,6 +213,19 @@ var _ = Describe("Options", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(opts.FeatureGates.NodeClassCEL).To(BeTrue())
 		})
+		DescribeTable("should enable root volume replacement only with both ReplaceRootVolume and the core InPlaceDrift feature gate",
+			func(replaceRootVolume, inPlaceDrift, want bool) {
+				awsOpts := test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(replaceRootVolume)}})
+				gateCtx := coreoptions.ToContext(options.ToContext(ctx, awsOpts), coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{InPlaceDrift: lo.ToPtr(inPlaceDrift)}}))
+				Expect(options.ReplaceRootVolumeEnabled(gateCtx)).To(Equal(want))
+				// The AWS option keeps the flag's value.
+				Expect(options.FromContext(gateCtx).FeatureGates.ReplaceRootVolume).To(Equal(replaceRootVolume))
+			},
+			Entry("both enabled", true, true, true),
+			Entry("InPlaceDrift disabled", true, false, false),
+			Entry("ReplaceRootVolume disabled", false, true, false),
+			Entry("both disabled", false, false, false),
+		)
 	})
 
 	Context("Validation", func() {

@@ -54,8 +54,8 @@ func Token(operationID string) string {
 // outcome then, so callers replace nodes.
 var ErrDescribeDenied = errors.New("not authorized to call ec2:DescribeReplaceRootVolumeTasks")
 
-// ErrDisabled is returned by Replace while the ReplaceRootVolume AWS feature gate is disabled.
-var ErrDisabled = errors.New("the ReplaceRootVolume AWS feature gate is disabled")
+// ErrDisabled is returned by Replace while root volume replacement is disabled.
+var ErrDisabled = errors.New("root volume replacement needs the ReplaceRootVolume AWS feature gate and the InPlaceDrift feature gate")
 
 type options struct {
 	SkipCache bool
@@ -69,10 +69,10 @@ var SkipCache = func(opts *options) {
 
 var _ Provider = (*DefaultProvider)(nil)
 
-// enabled is checked by Replace and Get before any EC2 call. They make every task call Karpenter makes, so with the
-// ReplaceRootVolume AWS feature gate disabled no task is created or described.
+// enabled is checked by Replace and Get before any EC2 call. They make every task call Karpenter makes, so with either
+// the ReplaceRootVolume AWS feature gate or the InPlaceDrift feature gate disabled no task is created or described.
 func enabled(ctx context.Context) bool {
-	return karpopts.FromContext(ctx).FeatureGates.ReplaceRootVolume
+	return karpopts.ReplaceRootVolumeEnabled(ctx)
 }
 
 type DefaultProvider struct {

@@ -139,6 +139,13 @@ func ParseFeatureGates(gateStr string) (FeatureGates, error) {
 	return gates, nil
 }
 
+// ReplaceRootVolumeEnabled reports whether root volume replacement is enabled. It needs both the ReplaceRootVolume AWS
+// feature gate and the core InPlaceDrift feature gate, since core never resolves drift in place without the latter.
+// While it is false no root volume task is described or created, and AMI drift replaces the node.
+func ReplaceRootVolumeEnabled(ctx context.Context) bool {
+	return FromContext(ctx).FeatureGates.ReplaceRootVolume && coreoptions.FromContext(ctx).FeatureGates.InPlaceDrift
+}
+
 func (o *Options) ToContext(ctx context.Context) context.Context {
 	return ToContext(ctx, o)
 }

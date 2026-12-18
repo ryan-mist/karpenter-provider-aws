@@ -32,6 +32,7 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudproviderfake "sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/events"
+	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
 
@@ -66,6 +67,7 @@ func TestAPIs(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 	ctx, stop = context.WithCancel(ctx)
+	ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{InPlaceDrift: lo.ToPtr(true)}}))
 	ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(true)}}))
 	env = coretest.NewEnvironment(coretest.WithCRDs(apis.CRDs...), coretest.WithCRDs(v1alpha1.CRDs...))
 	fakeEC2API = fake.NewEC2API()
@@ -196,15 +198,22 @@ var _ = Describe("Controller", func() {
 		Expect(fakeEC2API.DescribeInstancesBehavior.Calls()).To(Equal(0))
 	})
 
-	It("should not read the task while the ReplaceRootVolume AWS feature gate is disabled", func() {
-		apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
-		putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
-		gateOff := options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(false)}}))
-		result := ExpectObjectReconciled(gateOff, env.Client, controller, nodeClaim)
-		Expect(result.RequeueAfter).To(BeZero())
-		Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeZero())
-		Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(launchImageID))
-	})
+	DescribeTable("should not read the task while root volume replacement is disabled",
+		func(gateOff func() context.Context) {
+			apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
+			putTask(targetImageID, token, ec2types.ReplaceRootVolumeTaskStateSucceeded)
+			result := ExpectObjectReconciled(gateOff(), env.Client, controller, nodeClaim)
+			Expect(result.RequeueAfter).To(BeZero())
+			Expect(fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls()).To(BeZero())
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).Status.ImageID).To(Equal(launchImageID))
+		},
+		Entry("by the ReplaceRootVolume AWS feature gate", func() context.Context {
+			return options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(false)}}))
+		}),
+		Entry("by the InPlaceDrift feature gate", func() context.Context {
+			return coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{InPlaceDrift: lo.ToPtr(false)}}))
+		}),
+	)
 	It("should do nothing when the instance has no task", func() {
 		apply(conditionTrue, karpv1.RebootReasonIssued, fakeClock.Now())
 		result := ExpectObjectReconciled(ctx, env.Client, controller, nodeClaim)

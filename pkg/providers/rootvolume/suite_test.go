@@ -31,6 +31,8 @@ import (
 	clock "k8s.io/utils/clock/testing"
 
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
+	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
+	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
 	awserrors "github.com/aws/karpenter-provider-aws/pkg/errors"
@@ -62,6 +64,7 @@ func TestRootVolume(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 	ctx, stop = context.WithCancel(ctx)
+	ctx = coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{InPlaceDrift: lo.ToPtr(true)}}))
 	ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(true)}}))
 	fakeEC2API = fake.NewEC2API()
 })
@@ -114,7 +117,7 @@ func finish(id string, state ec2types.ReplaceRootVolumeTaskState) {
 func describeCalls() int { return fakeEC2API.DescribeReplaceRootVolumeTasksBehavior.Calls() }
 func createCalls() int   { return fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Calls() }
 
-var _ = Describe("ReplaceRootVolume AWS feature gate disabled", func() {
+var _ = Describe("Root volume replacement disabled", func() {
 	var instanceID, imageID, operationID string
 	var gateOff context.Context
 	BeforeEach(func() {
@@ -124,7 +127,6 @@ var _ = Describe("ReplaceRootVolume AWS feature gate disabled", func() {
 		// The operation's task was started, and cached, before the gate was disabled.
 		putTask(instanceID, imageID, rootvolume.Token(operationID), ec2types.ReplaceRootVolumeTaskStateInProgress, fakeClock.Now())
 		Expect(provider.Get(ctx, instanceID)).ToNot(BeNil())
-		gateOff = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(false)}}))
 		describes, creates := describeCalls(), createCalls()
 		DeferCleanup(func() {
 			Expect(describeCalls()).To(Equal(describes))
@@ -132,20 +134,35 @@ var _ = Describe("ReplaceRootVolume AWS feature gate disabled", func() {
 		})
 	})
 
-	It("should answer Get with no task without describing, cached or not", func() {
-		for _, opts := range [][]rootvolume.Options{nil, {rootvolume.SkipCache}} {
-			task, err := provider.Get(gateOff, instanceID, opts...)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(task).To(BeNil())
-		}
-		Expect(provider.Get(gateOff, fake.InstanceID())).To(BeNil())
-	})
-	It("should fail Replace without creating a task", func() {
-		task, err := provider.Replace(gateOff, instanceID, imageID, operationID, nil)
-		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "got %v", err)
-		Expect(err).To(MatchError(rootvolume.ErrDisabled))
-		Expect(task).To(BeNil())
-	})
+	for _, gate := range []struct {
+		name string
+		off  func(context.Context) context.Context
+	}{
+		{"the ReplaceRootVolume AWS feature gate", func(ctx context.Context) context.Context {
+			return options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReplaceRootVolume: lo.ToPtr(false)}}))
+		}},
+		{"the InPlaceDrift feature gate", func(ctx context.Context) context.Context {
+			return coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{InPlaceDrift: lo.ToPtr(false)}}))
+		}},
+	} {
+		Context("with "+gate.name+" disabled", func() {
+			BeforeEach(func() { gateOff = gate.off(ctx) })
+			It("should answer Get with no task without describing, cached or not", func() {
+				for _, opts := range [][]rootvolume.Options{nil, {rootvolume.SkipCache}} {
+					task, err := provider.Get(gateOff, instanceID, opts...)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(task).To(BeNil())
+				}
+				Expect(provider.Get(gateOff, fake.InstanceID())).To(BeNil())
+			})
+			It("should fail Replace without creating a task", func() {
+				task, err := provider.Replace(gateOff, instanceID, imageID, operationID, nil)
+				Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "got %v", err)
+				Expect(err).To(MatchError(rootvolume.ErrDisabled))
+				Expect(task).To(BeNil())
+			})
+		})
+	}
 })
 
 var _ = Describe("Token", func() {

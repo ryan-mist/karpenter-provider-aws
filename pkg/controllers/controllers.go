@@ -20,6 +20,7 @@ import (
 	"github.com/awslabs/operatorpkg/controller"
 	"github.com/awslabs/operatorpkg/status"
 	"github.com/patrickmn/go-cache"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
@@ -126,9 +127,11 @@ func NewControllers(
 	if !options.FromContext(ctx).IsolatedVPC {
 		controllers = append(controllers, nodeclassgarbagecollection.NewController(kubeClient, cloudProvider, instanceProfileProvider, cfg.Region))
 	}
-	// With the ReplaceRootVolume AWS feature gate disabled the provider reads no task, so the controller has nothing to do.
-	if options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
+	// With root volume replacement disabled the provider reads no task, so the controller has nothing to do.
+	if options.ReplaceRootVolumeEnabled(ctx) {
 		controllers = append(controllers, nodeclaimrootvolume.NewController(kubeClient, cloudProvider, clk, recorder, rootVolumeProvider))
+	} else if options.FromContext(ctx).FeatureGates.ReplaceRootVolume {
+		log.FromContext(ctx).Info("the ReplaceRootVolume AWS feature gate has no effect without the InPlaceDrift feature gate")
 	}
 	// The legacy node repair controller has no EC2StatusReady policy, so status check failures stay on interruption.
 	if coreoptions.FromContext(ctx).FeatureGates.NodeRepair && !coreoptions.FromContext(ctx).LegacyNodeRepair {

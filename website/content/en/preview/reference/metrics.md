@@ -390,11 +390,6 @@ Number of node reboots carried out by Karpenter, labeled by terminal result (suc
     - `drifted` — The node drifted from its desired specification.
     - `unhealthy` — The node failed a node-repair health check.
 
-### `karpenter_nodes_reboot_uninitialized_total`
-Number of successful reboots whose node had not initialized one observation window after the reboot succeeded. Such a node keeps counting against disruption budgets.
-- Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
-- Stability Level: BETA
-
 ### `karpenter_nodes_reboot_recovery_duration_seconds`
 Time from issuing a reboot until the node proved a new boot and rejoined (bootID changed + Ready), labeled by the disruption reason that committed the reboot. Recorded on successful reboots only.
 - Type: [Histogram](https://prometheus.io/docs/concepts/metric_types/#histogram)
@@ -1028,7 +1023,7 @@ Duration of the disruption decision evaluation process in seconds. Labeled by re
     - `empty` — Consolidation that removes empty nodes.
 
 ### `karpenter_voluntary_disruption_consolidation_timeouts_total`
-Number of times the Consolidation algorithm has reached a timeout. Labeled by consolidation type.
+Number of times the Consolidation algorithm has reached a timeout. Labeled by consolidation type and which timeout was hit.
 - Type: [Counter](https://prometheus.io/docs/concepts/metric_types/#counter)
 - Stability Level: BETA
 - Dimensions:
@@ -1036,6 +1031,9 @@ Number of times the Consolidation algorithm has reached a timeout. Labeled by co
     - `multi` — Consolidation that considers removing multiple nodes at once.
     - `single` — Consolidation that considers removing a single node.
     - `empty` — Consolidation that removes empty nodes.
+  - `timeout_scope` — Which timeout the consolidation algorithm hit.
+    - `candidate_loop` — The algorithm's overall wall-clock budget was exhausted between candidates, so the remaining candidates were not evaluated.
+    - `scheduling_simulation` — A single candidate's scheduling simulation hit its own deadline before finishing, so that candidate was not evaluated.
 
 ## Scheduler Metrics
 
@@ -1043,8 +1041,6 @@ Number of times the Consolidation algorithm has reached a timeout. Labeled by co
 The number of unschedulable Pods.
 - Type: [Gauge](https://prometheus.io/docs/concepts/metric_types/#gauge)
 - Stability Level: ALPHA
-- Dimensions:
-  - `controller` — The name of the controller that emitted the metric.
 
 ### `karpenter_scheduler_unfinished_work_seconds`
 How many seconds of work has been done that is in progress and hasn't been observed by scheduling_duration_seconds.
