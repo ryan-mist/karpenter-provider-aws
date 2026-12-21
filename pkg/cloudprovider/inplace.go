@@ -136,12 +136,8 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 	if err != nil {
 		return inPlaceEvaluation{}, err
 	}
-	if amiDrifted == "" {
-		reason, err := c.isInstanceDrifted(ctx, nodeClaim, nodeClass)
-		return inPlaceEvaluation{reason: reason, gate: lo.Ternary(reason == "", "", InPlaceGateNotAMIOnly)}, err
-	}
-	e := inPlaceEvaluation{reason: AMIDrift, amiDrifted: true, target: target}
-	if target == nil {
+	e := inPlaceEvaluation{reason: amiDrifted, amiDrifted: amiDrifted != "", target: target}
+	if e.amiDrifted && target == nil {
 		e.gate = InPlaceGateNoTargetAMI
 		return e, nil
 	}
@@ -152,6 +148,7 @@ func (c *CloudProvider) evaluateInPlace(ctx context.Context, nodeClaim *karpv1.N
 		return inPlaceEvaluation{}, err
 	case other != "":
 		e.reason, e.gate = other, InPlaceGateNotAMIOnly
+	case !e.amiDrifted:
 	case failed:
 		// Karpenter's latest swap on the instance failed, toward this target or an earlier one. The node is being
 		// disrupted anyway, so it is replaced rather than risk draining it again for a swap that may fail the same way.

@@ -52,9 +52,8 @@ const PollInterval = 10 * time.Second
 const ImageIDWindow = awscache.RootVolumeTasksTTL
 
 // Controller sets status.imageID from Karpenter's replace root volume task, since a swap changes the image without a
-// relaunch. It reads only the task provider; the instance cache never expires and would serve the launch image. It also
-// fails a reboot as soon as its task is failing-detached, about 30 minutes before EC2 fails it, because the instance is
-// unreachable from then on.
+// relaunch. It also fails a reboot as soon as its task is failing-detached, about 30 minutes before EC2 fails it,
+// because the instance is unreachable from then on.
 type Controller struct {
 	kubeClient    client.Client
 	cloudProvider cloudprovider.CloudProvider
