@@ -869,7 +869,7 @@ var _ = Describe("In-place AMI drift", func() {
 				rebooting.StatusConditions().SetTrueWithReason(karpv1.ConditionTypeRebooting, karpv1.RebootReasonRequested, karpv1.RebootReasonRequested)
 				err := provider.Reboot(ctx, rebooting, operationID, karpv1.DisruptionReasonDrifted)
 				Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "expected NodeRebootFailedError, got %v", err)
-				Expect(err.Error()).To(ContainSubstring("DescribeReplaceRootVolumeTasksUnauthorized"))
+				Expect(err.Error()).To(Equal("replacing root volume, DescribeReplaceRootVolumeTasksUnauthorized, not authorized to call ec2:DescribeReplaceRootVolumeTasks"))
 				Expect(creates()).To(BeEmpty())
 				Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 			})
@@ -935,7 +935,7 @@ var _ = Describe("In-place AMI drift", func() {
 			setRebooting(karpv1.RebootReasonRequested, metav1.ConditionTrue)
 			err := provider.Reboot(ctx, nodeClaim, "operation", karpv1.DisruptionReasonDrifted)
 			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
-			Expect(err.Error()).To(ContainSubstring("UnauthorizedOperation"))
+			Expect(err.Error()).To(Equal("replacing root volume, CreateReplaceRootVolumeTaskUnauthorized, Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask"))
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 	})
@@ -1138,17 +1138,17 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})
 		DescribeTable("should fail the reboot on deterministic EC2 errors and name the error",
-			func(code string) {
+			func(code, cause string) {
 				awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: code, Message: "nope"})
-				expectRebootFailed(code)
+				expectRebootFailed(cause)
 				Expect(awsEnv.EC2API.CreateReplaceRootVolumeTaskBehavior.Calls()).To(Equal(1))
 			},
-			Entry("UnauthorizedOperation", "UnauthorizedOperation"),
-			Entry("InvalidParameterValue", "InvalidParameterValue"),
-			Entry("InvalidParameterCombination", "InvalidParameterCombination"),
-			Entry("InvalidAMIID.NotFound", "InvalidAMIID.NotFound"),
-			Entry("InvalidAMIID.Malformed", "InvalidAMIID.Malformed"),
-			Entry("OperationNotPermitted", "OperationNotPermitted"),
+			Entry("UnauthorizedOperation", "UnauthorizedOperation", "CreateReplaceRootVolumeTaskUnauthorized"),
+			Entry("InvalidParameterValue", "InvalidParameterValue", "InvalidParameterValue"),
+			Entry("InvalidParameterCombination", "InvalidParameterCombination", "InvalidParameterCombination"),
+			Entry("InvalidAMIID.NotFound", "InvalidAMIID.NotFound", "InvalidAMIID.NotFound"),
+			Entry("InvalidAMIID.Malformed", "InvalidAMIID.Malformed", "InvalidAMIID.Malformed"),
+			Entry("OperationNotPermitted", "OperationNotPermitted", "OperationNotPermitted"),
 		)
 		It("should fail the reboot when EC2 can't read the target's root snapshot", func() {
 			// An AMI shared with launch permission only: the real call fails.

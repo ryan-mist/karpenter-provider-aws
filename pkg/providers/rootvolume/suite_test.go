@@ -209,9 +209,9 @@ var _ = Describe("Replace rejections", func() {
 
 var _ = Describe("DeniedAction", func() {
 	It("should name the action from EC2's message or fall back", func() {
-		fakeEC2API.DenyReplaceRootVolumeTask("ec2:CreateTags")
-		_, err := provider.Replace(ctx, fake.InstanceID(), "ami-target", "op", nil)
-		Expect(awserrors.DeniedAction(err, "fallback")).To(Equal("ec2:CreateTags"))
+		err := &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "You are not authorized to perform this operation. User: arn:aws:sts::123456789012:assumed-role/role/session " +
+			"is not authorized to perform: ec2:CreateTags on resource: arn:aws:ec2:us-west-2:123456789012:replace-root-volume-task/* because no identity-based policy allows the ec2:CreateTags action."}
+		Expect(awserrors.DeniedAction(fmt.Errorf("wrapped, %w", err), "fallback")).To(Equal("ec2:CreateTags"))
 		Expect(awserrors.DeniedAction(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "nope"}, "fallback")).To(Equal("fallback"))
 		Expect(awserrors.DeniedAction(fmt.Errorf("not an API error"), "fallback")).To(Equal("fallback"))
 	})
@@ -379,7 +379,6 @@ var _ = Describe("Replace", func() {
 			Expect(err.Error()).To(HavePrefix("replacing root volume, " + code + ", "))
 			Expect(describeCalls()).To(Equal(0))
 		},
-		Entry("UnauthorizedOperation", "UnauthorizedOperation"),
 		Entry("InvalidParameterValue", "InvalidParameterValue"),
 		Entry("InvalidParameterCombination", "InvalidParameterCombination"),
 		Entry("InvalidSnapshot.NotFound", "InvalidSnapshot.NotFound"),
@@ -387,6 +386,25 @@ var _ = Describe("Replace", func() {
 		Entry("InvalidAMIID.Malformed", "InvalidAMIID.Malformed"),
 		Entry("OperationNotPermitted", "OperationNotPermitted"),
 	)
+	DescribeTable("should fail the reboot on a denied create, naming the denied action without EC2's raw message",
+		func(action, reason, message string) {
+			fakeEC2API.DenyReplaceRootVolumeTask(action)
+			_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+			Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue(), "expected a NodeRebootFailedError, got %v", err)
+			Expect(err.Error()).To(Equal("replacing root volume, " + reason + ", " + message))
+			Expect(describeCalls()).To(Equal(0))
+		},
+		Entry("CreateReplaceRootVolumeTask", "ec2:CreateReplaceRootVolumeTask", "CreateReplaceRootVolumeTaskUnauthorized",
+			"Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask"),
+		Entry("CreateTags on create", "ec2:CreateTags", "CreateTagsUnauthorized",
+			"Controller isn't authorized to call ec2:CreateTags to tag the task on create (ec2:CreateAction CreateReplaceRootVolumeTask)"),
+	)
+	It("should name the create when EC2's denial names no action", func() {
+		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "nope"})
+		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)
+		Expect(corecloudprovider.IsNodeRebootFailedError(err)).To(BeTrue())
+		Expect(err.Error()).To(Equal("replacing root volume, CreateReplaceRootVolumeTaskUnauthorized, Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask"))
+	})
 	It("should report a terminated instance as not found", func() {
 		fakeEC2API.CreateReplaceRootVolumeTaskBehavior.Error.Set(&smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"})
 		_, err := provider.Replace(ctx, instanceID, imageID, operationID, nil)

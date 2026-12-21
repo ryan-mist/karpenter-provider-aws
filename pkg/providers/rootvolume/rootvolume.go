@@ -116,6 +116,12 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 		p.taskCache.Delete(instanceID)
 		if code, ok := awserrors.IsReplaceRootVolumeRejected(err); ok {
 			log.FromContext(ctx).Error(err, "failed replacing root volume")
+			if awserrors.IsUnauthorizedOperationError(err) {
+				// EC2's message carries the role session ARN and an encoded authorization failure message, which
+				// stay in the log above. The NodeClaim's RebootFailed event names only the denied action.
+				action := awserrors.DeniedAction(err, "ec2:CreateReplaceRootVolumeTask")
+				return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %s, %s", UnauthorizedReason(action), UnauthorizedMessage(action)))
+			}
 			return nil, cloudprovider.NewNodeRebootFailedError(fmt.Errorf("replacing root volume, %s, %w", code, err))
 		}
 		if awserrors.IsNotFound(err) {

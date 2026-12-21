@@ -112,8 +112,8 @@ func (t *Task) Detached() bool {
 type Provider interface {
 	// Replace uses the operation's Token as EC2's client token, so a retry returns the operation's task in its current
 	// state, failed or not, instead of starting another. An EC2 rejection a retry can't fix returns a
-	// NodeRebootFailedError naming EC2's error code, and a terminated instance a NodeClaimNotFoundError. Other errors are
-	// retryable and make the next Get describe the instance.
+	// NodeRebootFailedError naming EC2's error code, or for a denial only the denied action, and a terminated instance a
+	// NodeClaimNotFoundError. Other errors are retryable and make the next Get describe the instance.
 	Replace(ctx context.Context, instanceID, imageID, operationID string, tags map[string]string) (*Task, error)
 	// Get returns the most recent task Karpenter created on the instance, or nil. It answers from the cache, which Get
 	// and Replace fill, unless SkipCache is passed. While describe is denied it returns ErrDescribeDenied for
