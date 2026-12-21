@@ -456,6 +456,24 @@ var _ = Describe("AMIProvider", func() {
 			"RootSnapshotID":  Equal("snap-root"),
 		}))
 	})
+	It("should get an AMI from the cached list without describing it by ID", func() {
+		nodeClass.Spec.AMISelectorTerms = []v1.AMISelectorTerm{{Tags: map[string]string{"*": "*"}}}
+		awsEnv.EC2API.DescribeImagesOutput.Set(&ec2.DescribeImagesOutput{Images: []ec2types.Image{{
+			Name:         aws.String(coretest.RandomName()),
+			ImageId:      aws.String("ami-123"),
+			CreationDate: aws.String(time.Now().Format(time.RFC3339)),
+			Architecture: "x86_64",
+			State:        ec2types.ImageStateAvailable,
+		}}})
+		_, err := awsEnv.AMIProvider.List(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		awsEnv.EC2API.DescribeImagesOutput.Set(&ec2.DescribeImagesOutput{})
+		ami, err := awsEnv.AMIProvider.Get(ctx, nodeClass, "ami-123")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(ami.AmiID).To(Equal("ami-123"))
+		_, err = awsEnv.AMIProvider.Get(ctx, nodeClass, "ami-456")
+		Expect(err).To(MatchError(ContainSubstring("ami ami-456 not found")))
+	})
 	Context("AMI List requirements", func() {
 		BeforeEach(func() {
 			// Set time using the injectable/fake clock to now

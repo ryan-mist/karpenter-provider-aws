@@ -28,7 +28,6 @@ import (
 	v1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	cloudproviderevents "github.com/aws/karpenter-provider-aws/pkg/cloudprovider/events"
 	"github.com/aws/karpenter-provider-aws/pkg/operator/options"
-	"github.com/aws/karpenter-provider-aws/pkg/providers/amifamily"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/rootvolume"
 	"github.com/aws/karpenter-provider-aws/pkg/utils"
 )
@@ -177,25 +176,13 @@ func (c *CloudProvider) inPlaceNodeGate(ctx context.Context, nodeClaim *karpv1.N
 	case !target.InPlaceUpgrade.Supported:
 		return string(target.InPlaceUpgrade.Reason), nil
 	}
-	targetImage, err := c.imageAttributes(ctx, nodeClass, target.ID)
+	// status.amis doesn't carry the image attributes. A target the AMI provider doesn't list means status.amis is stale,
+	// so the node waits for the next AMI reconcile.
+	targetImage, err := c.amiProvider.Get(ctx, nodeClass, target.ID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("getting image attributes, %w", err)
 	}
 	return rootvolume.UnsupportedReason(inst, targetImage), nil
-}
-
-// imageAttributes reads what status.amis doesn't carry from the AMI provider's cached list. A target missing from it
-// means status.amis is stale, so the node waits for the next AMI reconcile.
-func (c *CloudProvider) imageAttributes(ctx context.Context, nodeClass *v1.EC2NodeClass, imageID string) (amifamily.AMI, error) {
-	amis, err := c.amiProvider.List(ctx, nodeClass)
-	if err != nil {
-		return amifamily.AMI{}, fmt.Errorf("getting image attributes, %w", err)
-	}
-	image, ok := lo.Find(amis, func(ami amifamily.AMI) bool { return ami.AmiID == imageID })
-	if !ok {
-		return amifamily.AMI{}, fmt.Errorf("getting image attributes, ami %s not found", imageID)
-	}
-	return image, nil
 }
 
 // driftReboot issues a reboot core committed to resolve drift. The task is checked before the EC2NodeClass, so nothing
@@ -240,7 +227,9 @@ func (c *CloudProvider) driftReboot(ctx context.Context, nodeClaim *karpv1.NodeC
 func (c *CloudProvider) taskDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
 	switch {
 	case task.Detached():
-		return c.detachedDriftStatus(nodeClaim, task), nil
+		// The node is unreachable even while EC2 still reports failing-detached.
+		c.recorder.Publish(cloudproviderevents.NodeClaimRootVolumeReplacementDetached(nodeClaim, task.ID))
+		return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: AMIDrift}, nil
 	case replacesRootVolume(ctx, nodeClass):
 		return c.inPlaceDriftStatus(ctx, nodeClaim, nodeClass, task)
 	}
@@ -249,12 +238,6 @@ func (c *CloudProvider) taskDriftStatus(ctx context.Context, nodeClaim *karpv1.N
 		return cloudprovider.DriftStatus{}, err
 	}
 	return c.replaceDriftStatus(ctx, nodeClaim, nodeClass, imageID)
-}
-
-// detachedDriftStatus replaces the node, which is unreachable even while EC2 still reports failing-detached.
-func (c *CloudProvider) detachedDriftStatus(nodeClaim *karpv1.NodeClaim, task *rootvolume.Task) cloudprovider.DriftStatus {
-	c.recorder.Publish(cloudproviderevents.NodeClaimRootVolumeReplacementDetached(nodeClaim, task.ID))
-	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: AMIDrift}
 }
 
 // replaceRootVolume re-evaluates the gates, since the AMI or node may have changed during the drain. A drift reboot

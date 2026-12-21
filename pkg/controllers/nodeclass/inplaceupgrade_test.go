@@ -646,3 +646,7 @@ type listedAMIs struct {
 func (l listedAMIs) List(context.Context, *v1.EC2NodeClass) (amifamily.AMIs, error) {
 	return l.amis, nil
 }
+
+func (l listedAMIs) Get(context.Context, *v1.EC2NodeClass, string) (amifamily.AMI, error) {
+	panic("the in-place upgrade reconciler reads every AMI with List")
+}

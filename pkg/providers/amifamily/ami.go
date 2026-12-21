@@ -45,6 +45,9 @@ import (
 
 type Provider interface {
 	List(ctx context.Context, nodeClass *v1.EC2NodeClass) (AMIs, error)
+	// Get returns an AMI the EC2NodeClass resolves to, from the same cached list as List. It never describes an image
+	// by ID, so an AMI outside the EC2NodeClass's selection is not found.
+	Get(ctx context.Context, nodeClass *v1.EC2NodeClass, imageID string) (AMI, error)
 }
 
 type DefaultProvider struct {
@@ -77,6 +80,18 @@ func (p *DefaultProvider) List(ctx context.Context, nodeClass *v1.EC2NodeClass) 
 	}
 	amis.Sort()
 	return amis, nil
+}
+
+func (p *DefaultProvider) Get(ctx context.Context, nodeClass *v1.EC2NodeClass, imageID string) (AMI, error) {
+	amis, err := p.List(ctx, nodeClass)
+	if err != nil {
+		return AMI{}, err
+	}
+	ami, ok := lo.Find(amis, func(ami AMI) bool { return ami.AmiID == imageID })
+	if !ok {
+		return AMI{}, fmt.Errorf("ami %s not found", imageID)
+	}
+	return ami, nil
 }
 
 //nolint:gocyclo
