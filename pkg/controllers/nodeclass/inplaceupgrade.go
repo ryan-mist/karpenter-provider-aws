@@ -106,15 +106,6 @@ func (u *InPlaceUpgrade) Reconcile(ctx context.Context, nodeClass *v1.EC2NodeCla
 	}
 	ids := lo.Uniq(lo.Map(nodeClass.Status.AMIs, func(ami v1.AMI, _ int) string { return ami.ID }))
 	results := map[string]*v1.InPlaceUpgrade{}
-	// Before List, so a List error can't turn these Unknown.
-	switch nodeClass.AMIFamily() {
-	case v1.AMIFamilyCustom, v1.AMIFamilyWindows2019, v1.AMIFamilyWindows2022, v1.AMIFamilyWindows2025:
-		for _, id := range ids {
-			results[id] = unsupported(v1.InPlaceUpgradeReasonUnsupportedAMIFamily)
-		}
-		u.apply(nodeClass, results)
-		return reconcile.Result{}, nil
-	}
 	// The AMI reconciler just listed the EC2NodeClass's AMIs, so this is a cache hit with the same AMIs.
 	amis, err := u.amiProvider.List(ctx, nodeClass)
 	if err != nil {

@@ -40,7 +40,6 @@ type AMI struct {
 	Deprecated   bool
 	Requirements scheduling.Requirements
 	// The attributes below decide whether an instance can move to the AMI by replacing its root volume.
-	Platform        ec2types.PlatformValues
 	BootMode        ec2types.BootModeValues
 	EnaSupport      bool
 	SriovNetSupport string

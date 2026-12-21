@@ -41,8 +41,6 @@ const sriovNetSupportSimple = "simple"
 // UnsupportedImageReason returns the first requirement the image fails whatever the instance, or "".
 func UnsupportedImageReason(image amifamily.AMI) v1.InPlaceUpgradeReason {
 	switch {
-	case image.Platform == ec2types.PlatformValuesWindows:
-		return v1.InPlaceUpgradeReasonUnsupportedAMIFamily
 	case image.HasProductCodes:
 		return v1.InPlaceUpgradeReasonProductCodes
 	case image.RootSnapshotID == "":

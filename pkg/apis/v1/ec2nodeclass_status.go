@@ -103,9 +103,6 @@ type InPlaceUpgrade struct {
 type InPlaceUpgradeReason string
 
 const (
-	// InPlaceUpgradeReasonUnsupportedAMIFamily is set for Windows and Custom AMI families. Windows takes a long first
-	// boot on a fresh root, and Karpenter can't tell which OS a Custom AMI carries.
-	InPlaceUpgradeReasonUnsupportedAMIFamily InPlaceUpgradeReason = "UnsupportedAMIFamily"
 	// InPlaceUpgradeReasonProductCodes is set when the AMI carries Marketplace product codes.
 	InPlaceUpgradeReasonProductCodes InPlaceUpgradeReason = "ProductCodes"
 	// InPlaceUpgradeReasonSnapshotNotReadable is set when the account can't create a volume from the AMI's root

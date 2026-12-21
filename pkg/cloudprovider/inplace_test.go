@@ -542,7 +542,7 @@ var _ = Describe("In-place AMI drift", func() {
 				cloudprovider.InPlaceGateReplaceNodeAction, cloudprovider.InPlaceGateNoLongerDrifted, cloudprovider.InPlaceGateNodeClassNotFound,
 			}
 			reasons := []v1.InPlaceUpgradeReason{
-				v1.InPlaceUpgradeReasonUnsupportedAMIFamily, v1.InPlaceUpgradeReasonProductCodes, v1.InPlaceUpgradeReasonSnapshotNotReadable,
+				v1.InPlaceUpgradeReasonProductCodes, v1.InPlaceUpgradeReasonSnapshotNotReadable,
 				v1.InPlaceUpgradeReasonUnknown, v1.InPlaceUpgradeReasonChecksIncomplete,
 			}
 			for _, r := range reasons {
@@ -558,7 +558,6 @@ var _ = Describe("In-place AMI drift", func() {
 				},
 				Entry("product codes", v1.InPlaceUpgradeReasonProductCodes),
 				Entry("snapshot", v1.InPlaceUpgradeReasonSnapshotNotReadable),
-				Entry("family", v1.InPlaceUpgradeReasonUnsupportedAMIFamily),
 			)
 			It("should replace while the EC2NodeClass reports InPlaceUpgradeAuthorized False, naming its reason", func() {
 				nodeClass.StatusConditions().SetFalse(v1.ConditionTypeInPlaceUpgradeAuthorized, "DescribeReplaceRootVolumeTasksUnauthorized", "denied")

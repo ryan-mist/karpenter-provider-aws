@@ -203,20 +203,21 @@ var _ = Describe("NodeClass InPlaceUpgrade Status Controller", func() {
 		// The NitroTPM rule depends on the instance, so a NitroTPM AMI stays supported here.
 		Entry("supported with NitroTPM", "ami-arm64", func() { arm64Image.TpmSupport = ec2types.TpmSupportValuesV20 },
 			&v1.InPlaceUpgrade{Supported: true}),
-		Entry("UnsupportedAMIFamily with the Windows platform", "ami-amd64", func() { amd64Image.Platform = ec2types.PlatformValuesWindows },
-			&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnsupportedAMIFamily}),
 	)
-	DescribeTable("should mark every AMI of an unsupported AMI family as UnsupportedAMIFamily",
-		func(family string) {
+	DescribeTable("should check AMIs of every AMI family the same way",
+		func(family string, platform ec2types.PlatformValues) {
 			nodeClass.Spec.AMIFamily = lo.ToPtr(family)
+			amd64Image.Platform = platform
+			arm64Image.Platform = platform
+			setImages(amd64Image, arm64Image)
 			ExpectApplied(ctx, env.Client, nodeClass)
 			ExpectObjectReconciled(ctx, env.Client, inPlaceController, nodeClass)
-			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnsupportedAMIFamily}))
-			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Reason: v1.InPlaceUpgradeReasonUnsupportedAMIFamily}))
-			Expect(snapshotAPI.CallCount()).To(Equal(0))
+			Expect(inPlaceUpgrade("ami-amd64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+			Expect(inPlaceUpgrade("ami-arm64")).To(Equal(&v1.InPlaceUpgrade{Supported: true}))
+			Expect(snapshotAPI.CallCount()).To(Equal(1))
 		},
-		Entry("Custom", v1.AMIFamilyCustom),
-		Entry("Windows2022", v1.AMIFamilyWindows2022),
+		Entry("Windows2022 with a Windows image", v1.AMIFamilyWindows2022, ec2types.PlatformValuesWindows),
+		Entry("Custom with a Linux image", v1.AMIFamilyCustom, ec2types.PlatformValues("")),
 	)
 	It("should report Unknown and keep discovering AMIs when DescribeSnapshots fails", func() {
 		snapshotAPI.Error = fmt.Errorf("throttled")

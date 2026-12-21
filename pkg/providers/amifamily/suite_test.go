@@ -433,7 +433,6 @@ var _ = Describe("AMIProvider", func() {
 			Architecture:    "x86_64",
 			State:           ec2types.ImageStateAvailable,
 			Tags:            []ec2types.Tag{{Key: aws.String("rvr"), Value: aws.String("true")}},
-			Platform:        ec2types.PlatformValuesWindows,
 			BootMode:        ec2types.BootModeValuesUefi,
 			EnaSupport:      aws.Bool(true),
 			SriovNetSupport: aws.String("simple"),
@@ -449,7 +448,6 @@ var _ = Describe("AMIProvider", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(amis).To(HaveLen(1))
 		Expect(amis[0]).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
-			"Platform":        Equal(ec2types.PlatformValuesWindows),
 			"BootMode":        Equal(ec2types.BootModeValuesUefi),
 			"EnaSupport":      BeTrue(),
 			"SriovNetSupport": Equal("simple"),

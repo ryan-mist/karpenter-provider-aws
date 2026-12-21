@@ -214,7 +214,6 @@ func (p *DefaultProvider) amis(ctx context.Context, nodeClass *v1.EC2NodeClass) 
 						Deprecated:   candidateDeprecated,
 						Requirements: reqs,
 
-						Platform:        image.Platform,
 						BootMode:        image.BootMode,
 						EnaSupport:      lo.FromPtr(image.EnaSupport),
 						SriovNetSupport: lo.FromPtr(image.SriovNetSupport),

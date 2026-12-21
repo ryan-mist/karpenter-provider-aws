@@ -94,7 +94,6 @@ var _ = Describe("Requirements", func() {
 			Expect(rootvolume.UnsupportedImageReason(image)).To(Equal(reason))
 		},
 		Entry("a Linux image with a root snapshot", func(*amifamily.AMI) {}, v1.InPlaceUpgradeReason("")),
-		Entry("a Windows image", func(a *amifamily.AMI) { a.Platform = ec2types.PlatformValuesWindows }, v1.InPlaceUpgradeReasonUnsupportedAMIFamily),
 		Entry("an image with product codes", func(a *amifamily.AMI) { a.HasProductCodes = true }, v1.InPlaceUpgradeReasonProductCodes),
 		Entry("an image without a root snapshot", func(a *amifamily.AMI) { a.RootSnapshotID = "" }, v1.InPlaceUpgradeReasonSnapshotNotReadable),
 	)
