@@ -1075,7 +1075,6 @@ Karpenter replaces the root volume only when AMI drift is the node's only drift 
 
 The AMI checks are reported per AMI in [`status.amis`]({{< ref "#statusamis" >}}) and run again every time Karpenter refreshes the EC2NodeClass AMIs:
 
-- The AMI family isn't `Custom` or a Windows family (`UnsupportedAMIFamily`). Karpenter can't tell which OS a `Custom` AMI runs; custom AMIs built from AL2023 or Bottlerocket can set that `amiFamily` instead.
 - The AMI has no AWS Marketplace product codes (`ProductCodes`).
 - The account can create a volume from the AMI's root snapshot (`SnapshotNotReadable`). AMIs shared from another account need their snapshots shared too: launch permission on the AMI is not enough. Karpenter checks this with `DescribeSnapshots`. When the controller can't call it, the check can't complete, so the AMI reports `Unknown` and then `ChecksIncomplete`, and nodes drifting to it are replaced. See [Permissions](#permissions).
 
