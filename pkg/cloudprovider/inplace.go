@@ -56,8 +56,7 @@ func taskInProgressError(task *rootvolume.Task) error {
 }
 
 // lookupRootVolumeTask returns the instance's latest Karpenter task, or nil without a describe when the task can't
-// change drift. Callers check that root volume replacement is enabled first, and the provider reads no task while it
-// is disabled.
+// change drift.
 func (c *CloudProvider) lookupRootVolumeTask(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*rootvolume.Task, error) {
 	if !rootvolume.TaskMatters(nodeClaim) {
 		return nil, nil
