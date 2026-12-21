@@ -286,8 +286,8 @@ github.com/robfig/cron/v3 v3.0.1/go.mod h1:eQICP3HwyT7UooqI/z+Ov+PtYAWygg1TEWWzG
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
 github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
-github.com/ryan-mist/karpenter v0.0.0-20261218213213-a4bc79090f8d h1:XPOnQXnwHGEx7CwjQNGcdd3MbxILIA981RL6wzKBbR8=
-github.com/ryan-mist/karpenter v0.0.0-20261218213213-a4bc79090f8d/go.mod h1:EOW4n+R4xFYXQHm+f4cbGw/4PavVMukBEOgsvWc9tCg=
+github.com/ryan-mist/karpenter v0.0.0-20261218223144-2b269ec65601 h1:+cr4pF+9UaPddYEjKJwynQQRPF8B3ZYVOX2kW2dbBWA=
+github.com/ryan-mist/karpenter v0.0.0-20261218223144-2b269ec65601/go.mod h1:EOW4n+R4xFYXQHm+f4cbGw/4PavVMukBEOgsvWc9tCg=
 github.com/samber/lo v1.53.0 h1:t975lj2py4kJPQ6haz1QMgtId2gtmfktACxIXArw3HM=
 github.com/samber/lo v1.53.0/go.mod h1:4+MXEGsJzbKGaUEQFKBq2xtfuznW9oz/WrgyzMzRoM0=
 github.com/sergi/go-diff v1.4.5 h1:3LvhZn2aCAWagLwIhga3BZiEZ82j5+oQ0vKDwkhjHCI=
