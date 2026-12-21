@@ -95,13 +95,6 @@ type inPlaceEvaluation struct {
 	gate string
 }
 
-func (e inPlaceEvaluation) cause() string {
-	if e.target == nil || e.target.InPlaceUpgrade == nil || e.target.InPlaceUpgrade.Message == "" || string(e.target.InPlaceUpgrade.Reason) != e.gate {
-		return e.gate
-	}
-	return fmt.Sprintf("%s (%s)", e.gate, e.target.InPlaceUpgrade.Message)
-}
-
 func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1.EC2NodeClass, task *rootvolume.Task) (cloudprovider.DriftStatus, error) {
 	imageID, failed, err := nodeImage(nodeClaim, task)
 	if err != nil {
@@ -127,7 +120,7 @@ func (c *CloudProvider) inPlaceDriftStatus(ctx context.Context, nodeClaim *karpv
 		return cloudprovider.DriftStatus{}, fmt.Errorf("in-place upgrade checks for ami %s couldn't complete (%s)", e.target.ID, e.target.InPlaceUpgrade.Message)
 	}
 	if e.amiDrifted {
-		c.recorder.Publish(cloudproviderevents.NodeClaimInPlaceUpgradeFallback(nodeClaim, lo.FromPtr(e.target).ID, e.cause()))
+		c.recorder.Publish(cloudproviderevents.NodeClaimInPlaceUpgradeFallback(nodeClaim, lo.FromPtr(e.target).ID, e.gate))
 	}
 	return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: e.reason}, nil
 }

@@ -585,13 +585,13 @@ var _ = Describe("In-place AMI drift", func() {
 					expectPlainError("couldn't complete (checking the root snapshot's permissions failed)")
 					Expect(drainEvents()).To(BeEmpty())
 				})
-				It("should replace once the checks are incomplete and say which check couldn't complete", func() {
+				It("should replace once the checks are incomplete", func() {
 					target(newStandardAMI).InPlaceUpgrade = checksIncomplete()
 					apply()
 					Expect(driftStatus()).To(Equal(corecloudprovider.DriftStatus{Action: corecloudprovider.ReplaceNode, Reason: cloudprovider.AMIDrift}))
 					Expect(drainEvents()).To(ConsistOf(And(
 						ContainSubstring("Normal InPlaceUpgradeFallback"),
-						ContainSubstring("with %s: ChecksIncomplete (checking the root snapshot's permissions failed)", newStandardAMI),
+						ContainSubstring("with %s: ChecksIncomplete", newStandardAMI),
 					)))
 					driftStatus()
 					Expect(drainEvents()).To(BeEmpty())
