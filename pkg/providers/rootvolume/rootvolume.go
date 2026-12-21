@@ -139,27 +139,37 @@ func (p *DefaultProvider) Replace(ctx context.Context, instanceID, imageID, oper
 }
 
 // createInput is Replace's request. The task carries the instance's tags, so IAM policies can scope it like the
-// resources Karpenter launches.
+// resources Karpenter launches. The replacement root volume gets the same tags without the token, as the launch tags
+// every volume of the instance.
 func (p *DefaultProvider) createInput(instanceID, imageID, token string, tags map[string]string) *ec2.CreateReplaceRootVolumeTaskInput {
-	tags = lo.Assign(tags, map[string]string{
+	volumeTags := lo.Assign(lo.OmitByKeys(tags, []string{TokenTagKey}), map[string]string{
 		fmt.Sprintf("kubernetes.io/cluster/%s", p.clusterName): "owned",
-		TokenTagKey: token,
 	})
-	keys := lo.Keys(tags)
-	sort.Strings(keys)
 	return &ec2.CreateReplaceRootVolumeTaskInput{
 		InstanceId: aws.String(instanceID),
 		ImageId:    aws.String(imageID),
 		// EC2 keeps the old root volume as an available, billed volume unless asked to delete it.
 		DeleteReplacedRootVolume: aws.Bool(true),
 		ClientToken:              aws.String(token),
-		TagSpecifications: []ec2types.TagSpecification{{
-			ResourceType: ec2types.ResourceTypeReplaceRootVolumeTask,
-			Tags: lo.Map(keys, func(k string, _ int) ec2types.Tag {
-				return ec2types.Tag{Key: aws.String(k), Value: aws.String(tags[k])}
-			}),
-		}},
+		TagSpecifications: []ec2types.TagSpecification{
+			{
+				ResourceType: ec2types.ResourceTypeReplaceRootVolumeTask,
+				Tags:         sortedTags(lo.Assign(volumeTags, map[string]string{TokenTagKey: token})),
+			},
+			{
+				ResourceType: ec2types.ResourceTypeVolume,
+				Tags:         sortedTags(volumeTags),
+			},
+		},
 	}
+}
+
+func sortedTags(tags map[string]string) []ec2types.Tag {
+	keys := lo.Keys(tags)
+	sort.Strings(keys)
+	return lo.Map(keys, func(k string, _ int) ec2types.Tag {
+		return ec2types.Tag{Key: aws.String(k), Value: aws.String(tags[k])}
+	})
 }
 
 func (p *DefaultProvider) Get(ctx context.Context, instanceID string, opts ...Options) (*Task, error) {

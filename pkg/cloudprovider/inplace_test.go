@@ -962,15 +962,22 @@ var _ = Describe("In-place AMI drift", func() {
 			Expect(aws.ToString(input.InstanceId)).To(Equal(aws.ToString(instance.InstanceId)))
 			Expect(aws.ToString(input.ImageId)).To(Equal(newStandardAMI))
 			Expect(aws.ToString(input.ClientToken)).To(Equal(token))
-			Expect(input.TagSpecifications).To(HaveLen(1))
-			Expect(lo.SliceToMap(input.TagSpecifications[0].Tags, func(t ec2types.Tag) (string, string) { return aws.ToString(t.Key), aws.ToString(t.Value) })).To(Equal(map[string]string{
+			Expect(input.TagSpecifications).To(HaveLen(2))
+			toMap := func(tags []ec2types.Tag) map[string]string {
+				return lo.SliceToMap(tags, func(t ec2types.Tag) (string, string) { return aws.ToString(t.Key), aws.ToString(t.Value) })
+			}
+			volumeTags := map[string]string{
 				"kubernetes.io/cluster/" + options.FromContext(ctx).ClusterName: "owned",
 				v1.EKSClusterNameTagKey: options.FromContext(ctx).ClusterName,
 				karpv1.NodePoolLabelKey: nodePool.Name,
 				v1.LabelNodeClass:       nodeClass.Name,
 				"team":                  "a",
-				rootvolume.TokenTagKey:  token,
-			}))
+			}
+			Expect(input.TagSpecifications[0].ResourceType).To(Equal(ec2types.ResourceTypeReplaceRootVolumeTask))
+			Expect(toMap(input.TagSpecifications[0].Tags)).To(Equal(lo.Assign(volumeTags, map[string]string{rootvolume.TokenTagKey: token})))
+			// The replacement root volume gets the tags CreateFleet puts on the instance's volumes.
+			Expect(input.TagSpecifications[1].ResourceType).To(Equal(ec2types.ResourceTypeVolume))
+			Expect(toMap(input.TagSpecifications[1].Tags)).To(Equal(volumeTags))
 			Expect(token).To(HaveLen(64))
 			Expect(awsEnv.EC2API.RebootInstancesBehavior.CalledWithInput.Len()).To(Equal(0))
 		})

@@ -276,21 +276,26 @@ var _ = Describe("Replace", func() {
 		Expect(aws.ToString(input.ClientToken)).To(Equal(token))
 		Expect(input.SnapshotId).To(BeNil())
 		Expect(input.VolumeId).To(BeNil())
-		Expect(input.TagSpecifications).To(HaveLen(1))
+		Expect(input.TagSpecifications).To(HaveLen(2))
 		Expect(input.TagSpecifications[0].ResourceType).To(Equal(ec2types.ResourceTypeReplaceRootVolumeTask))
-		tags := lo.SliceToMap(input.TagSpecifications[0].Tags, func(t ec2types.Tag) (string, string) {
-			return aws.ToString(t.Key), aws.ToString(t.Value)
-		})
-		Expect(tags).To(Equal(map[string]string{
-			rootvolume.TokenTagKey:                               token,
+		Expect(input.TagSpecifications[1].ResourceType).To(Equal(ec2types.ResourceTypeVolume))
+		volumeTags := map[string]string{
 			fmt.Sprintf("kubernetes.io/cluster/%s", clusterName): "owned",
 			"eks:eks-cluster-name":                               clusterName,
 			"karpenter.sh/nodepool":                              "default",
 			"karpenter.k8s.aws/ec2nodeclass":                     "default",
 			"team":                                               "a",
-		}))
-		keys := lo.Map(input.TagSpecifications[0].Tags, func(t ec2types.Tag, _ int) string { return aws.ToString(t.Key) })
-		Expect(slices.IsSorted(keys)).To(BeTrue())
+		}
+		toMap := func(tags []ec2types.Tag) map[string]string {
+			return lo.SliceToMap(tags, func(t ec2types.Tag) (string, string) { return aws.ToString(t.Key), aws.ToString(t.Value) })
+		}
+		Expect(toMap(input.TagSpecifications[0].Tags)).To(Equal(lo.Assign(volumeTags, map[string]string{rootvolume.TokenTagKey: token})))
+		// The replacement root volume gets the instance's launch tags, without the task's token.
+		Expect(toMap(input.TagSpecifications[1].Tags)).To(Equal(volumeTags))
+		for _, spec := range input.TagSpecifications {
+			keys := lo.Map(spec.Tags, func(t ec2types.Tag, _ int) string { return aws.ToString(t.Key) })
+			Expect(slices.IsSorted(keys)).To(BeTrue())
+		}
 		Expect(describeCalls()).To(Equal(0))
 	})
 	DescribeTable("should return the operation's task in its current state on a retry without starting another",

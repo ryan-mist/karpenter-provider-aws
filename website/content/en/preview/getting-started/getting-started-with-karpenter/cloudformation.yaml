@@ -208,7 +208,10 @@ Resources:
             {
               "Sid": "AllowScopedReplaceRootVolumeTaskTagging",
               "Effect": "Allow",
-              "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+              "Resource": [
+                "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+                "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+              ],
               "Action": "ec2:CreateTags",
               "Condition": {
                 "StringEquals": {
