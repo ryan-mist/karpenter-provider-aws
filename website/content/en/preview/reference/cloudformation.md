@@ -355,13 +355,16 @@ The AllowScopedReplaceRootVolumeTaskWithTags Sid allows CreateReplaceRootVolumeT
 
 #### AllowScopedReplaceRootVolumeTaskTagging
 
-The AllowScopedReplaceRootVolumeTaskTagging Sid allows [CreateTags](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateTags.html) on replace root volume tasks only as part of CreateReplaceRootVolumeTask, with the same request tags as AllowScopedReplaceRootVolumeTaskWithTags.
+The AllowScopedReplaceRootVolumeTaskTagging Sid allows [CreateTags](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateTags.html) on replace root volume tasks and volumes only as part of CreateReplaceRootVolumeTask, with the same request tags as AllowScopedReplaceRootVolumeTaskWithTags. Karpenter tags the replacement root volume with the instance's tags, without the token tag, as the launch does for every volume of the instance.
 
 ```json
 {
   "Sid": "AllowScopedReplaceRootVolumeTaskTagging",
   "Effect": "Allow",
-  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+  "Resource": [
+    "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+    "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+  ],
   "Action": "ec2:CreateTags",
   "Condition": {
     "StringEquals": {
@@ -623,7 +626,7 @@ ResourceDiscoveryPolicy:
 
 The AllowRegionalReadActions Sid allows [DescribeCapacityReservations](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeCapacityReservations.html), [DescribeImages](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html), [DescribeInstances](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstances.html), [DescribeInstanceStatus](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceStatus.html), [DescribeInstanceTypeOfferings](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceTypeOfferings.html), [DescribeInstanceTypes](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceTypes.html), [DescribeLaunchTemplates](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeLaunchTemplates.html), [DescribePlacementGroups](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribePlacementGroups.html), [DescribeReplaceRootVolumeTasks](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeReplaceRootVolumeTasks.html), [DescribeSecurityGroups](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSecurityGroups.html), [DescribeSnapshots](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSnapshots.html), [DescribeSpotPriceHistory](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSpotPriceHistory.html), and [DescribeSubnets](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSubnets.html) actions for the current AWS region.
 This allows the Karpenter controller to do any of those read-only actions across all related resources for that AWS region.
-DescribeSnapshots is only used to find AMIs whose root snapshot the account can't read before draining a node toward them with [`amiDriftAction: ReplaceRootVolume`]({{<ref "../concepts/nodeclasses#permissions" >}}). Without it, the AMI checks can't complete, so drifted nodes are replaced instead of having their root volume replaced.
+DescribeSnapshots is only used to find AMIs whose root snapshot the account can't read before draining a node toward them with [`amiDriftAction: ReplaceRootVolume`]({{<ref "../tasks/managing-amis#permissions-for-in-place-updates" >}}). Without it, the AMI checks can't complete, so drifted nodes are replaced instead of having their root volume replaced.
 
 ```json
 {

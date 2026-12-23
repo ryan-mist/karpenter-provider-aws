@@ -698,7 +698,7 @@ This means that your CNI plugin is out of date. You can find instructions on how
 
 On older AL2023 AMIs, a node with an instance-store RAID0 array (`instanceStorePolicy: RAID0`) doesn't rejoin the cluster after [`amiDriftAction: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftaction" >}}) replaces its root volume.
 The array survives the swap with its data, but the record of it lives on the root volume, so node startup tries to create the array again, fails, and the kubelet never starts.
-The node never becomes `Ready`, and Karpenter deletes the NodeClaim when the reboot doesn't complete in time.
+The node never becomes `Ready`, and Karpenter deletes the NodeClaim when it isn't `Ready` 20 minutes after the replacement started.
 Move to an AL2023 AMI release that reuses the existing array, or add this to the EC2NodeClass `userData` on older AMIs. It runs early on every boot and records the assembled array when the record is missing, so node startup reuses it:
 
 ```bash
@@ -729,14 +729,15 @@ While it is `False`, drifted nodes are replaced, and each NodeClaim's `InPlaceUp
 
 Grant the call named in the message, see [`AllowScopedReplaceRootVolume`]({{<ref "./reference/cloudformation#allowscopedreplacerootvolume" >}}) and the statements after it.
 The dry run's result is kept for 30 minutes, so the condition turns `True` on the next check after that, or right away when the controller restarts.
-A missing `ec2:CreateReplaceRootVolumeTask` or tag-on-create permission doesn't set the condition: each drained node's `RebootFailed` event names `UnauthorizedOperation` and the node is replaced.
+A missing `ec2:CreateReplaceRootVolumeTask` or tag-on-create permission doesn't set the condition: each drained node's `RebootFailed` event names `CreateReplaceRootVolumeTaskUnauthorized` or `CreateTagsUnauthorized`, and the node is replaced.
 
 ### Root volume left behind after a failed replacement
 
 When a replace root volume task started by [`amiDriftAction: ReplaceRootVolume`]({{<ref "./concepts/nodeclasses#specamidriftaction" >}}) fails after EC2 has detached the root volume, EC2 reattaches the original root volume with `DeleteOnTermination` set to `false`.
-The instance is unreachable until EC2 fails the task, about 30 minutes later, so Karpenter deletes the NodeClaim as soon as EC2 reports the task as `failing-detached`.
+The instance is unreachable until EC2 fails the task, about 30 minutes later, so Karpenter replaces the node as soon as EC2 reports the task as `failing-detached`.
 When the instance terminates, the original root volume is left `available` and keeps billing.
-Karpenter doesn't tag, track or delete these volumes, so monitor for them and delete the ones you don't need.
+The same can happen when Karpenter stops waiting on a task that is still unfinished 2 hours after the reboot ended, and records a `RootVolumeReplacementStuck` event.
+Karpenter doesn't track or delete these volumes, so monitor for them and delete the ones you don't need.
 
 Root volumes of instances Karpenter launched carry the same tags as the instance, including `kubernetes.io/cluster/<cluster>` and `karpenter.sh/nodepool`. To list `available` volumes with those tags:
 
@@ -752,7 +753,7 @@ aws ec2 describe-volumes \
 Check each volume before deleting it:
 
 * Volumes you keep on purpose with `deleteOnTermination: false` in [`spec.blockDeviceMappings`]({{<ref "./concepts/nodeclasses#specblockdevicemappings" >}}) match the same filter.
-* A root volume created by an earlier successful replacement carries no tags, because EC2 doesn't tag the replacement volume, so the filter misses it if a later replacement on the same instance fails.
+* Karpenter tags the new root volume of each replacement like the instance, so a root volume created by an earlier successful replacement matches the filter too.
 
 ### Node terminates before ready on failed encrypted EBS volume
 
